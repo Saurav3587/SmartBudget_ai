@@ -1,0 +1,1341 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+
+    <title>SmartBudget AI</title>
+
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/jspdf@2.5.1/dist/jspdf.umd.min.js"></script>
+
+    <script src="https://cdn.jsdelivr.net/npm/jspdf-autotable@3.8.4/dist/jspdf.plugin.autotable.min.js"></script>
+
+    <link rel="stylesheet" href="style.css">
+</head>
+
+<body>
+
+    <div class="background-glow glow-1"></div>
+    <div class="background-glow glow-2"></div>
+
+
+    <!-- AUTH PAGE -->
+
+    <section id="authPage" class="auth-page">
+
+        <div class="auth-card">
+
+            <div class="brand">
+
+                <div class="logo">
+                    ✦
+                </div>
+
+                <div>
+
+                    <h1>
+                        SmartBudget<span>AI</span>
+                    </h1>
+
+                    <p>
+                        Take control of your money
+                    </p>
+
+                </div>
+
+            </div>
+
+
+            <!-- LOGIN -->
+
+            <div id="authLogin">
+
+                <h2>
+                    Welcome back 👋
+                </h2>
+
+                <p class="auth-subtitle">
+                    Login to manage your finances.
+                </p>
+
+
+                <form id="loginForm">
+
+                    <div class="input-group">
+
+                        <label>Email</label>
+
+                        <input type="email" id="loginEmail" placeholder="Enter your email" required>
+
+                    </div>
+
+
+                    <div class="input-group">
+
+                        <label>Password</label>
+
+                        <input type="password" id="loginPassword" placeholder="Enter your password" required>
+
+                    </div>
+
+
+                    <button type="submit" class="primary-btn">
+                        Login
+                        <span>→</span>
+                    </button>
+
+                </form>
+
+
+                <p class="switch-auth">
+
+                    Don't have an account?
+
+                    <button type="button" onclick="showRegister()">
+                        Create account
+                    </button>
+
+                </p>
+
+            </div>
+
+
+            <!-- REGISTER -->
+
+            <div id="authRegister" class="hidden">
+
+                <h2>
+                    Create account ✨
+                </h2>
+
+                <p class="auth-subtitle">
+                    Start managing your money smarter.
+                </p>
+
+
+                <form id="registerForm">
+
+                    <div class="input-group">
+
+                        <label>Full Name</label>
+
+                        <input type="text" id="registerName" placeholder="Enter your name" required>
+
+                    </div>
+
+
+                    <div class="input-group">
+
+                        <label>Email</label>
+
+                        <input type="email" id="registerEmail" placeholder="Enter your email" required>
+
+                    </div>
+
+
+                    <div class="input-group">
+
+                        <label>Password</label>
+
+                        <input type="password" id="registerPassword" placeholder="Create password" required>
+
+                    </div>
+
+
+                    <button type="submit" class="primary-btn">
+                        Create Account
+                        <span>→</span>
+                    </button>
+
+                </form>
+
+
+                <p class="switch-auth">
+
+                    Already have an account?
+
+                    <button type="button" onclick="showLogin()">
+                        Login
+                    </button>
+
+                </p>
+
+            </div>
+
+        </div>
+
+    </section>
+
+
+    <!-- MAIN APP -->
+
+    <div id="app" class="app hidden">
+
+        <!-- SIDEBAR -->
+
+        <aside class="sidebar">
+
+            <div class="sidebar-logo">
+
+                <div class="logo small">
+                    ✦
+                </div>
+
+                <h2>
+                    SmartBudget<span>AI</span>
+                </h2>
+
+            </div>
+
+
+            <nav>
+
+                <button id="dashboardNav" class="nav-item active" type="button" onclick="showDashboard()">
+                    <span>▦</span>
+                    Dashboard
+                </button>
+
+
+                <button class="nav-item" type="button" onclick="openIncomeModal()">
+                    <span>↗</span>
+                    Add Income
+                </button>
+
+
+                <button class="nav-item" type="button" onclick="openExpenseModal()">
+                    <span>↘</span>
+                    Add Expense
+                </button>
+
+
+                <button id="analyticsNav" class="nav-item" type="button" onclick="showAnalytics()">
+                    <span>◈</span>
+                    Analytics
+                </button>
+
+                <button class="nav-item" id="transactionsNav" onclick="showTransactions()">
+                    <span>↕</span>
+                    Transactions
+                </button>
+
+            </nav>
+
+
+            <div class="sidebar-bottom">
+
+                <div class="user-card">
+
+                    <div class="avatar">
+
+                        <span id="userInitial">
+                            S
+                        </span>
+
+                    </div>
+
+
+                    <div>
+
+                        <strong id="sidebarName">
+                            User
+                        </strong>
+
+                        <small>
+                            SmartBudget Member
+                        </small>
+
+                    </div>
+
+                </div>
+
+
+                <button type="button" class="logout-btn" onclick="logout()">
+                    ↪ Logout
+                </button>
+
+            </div>
+
+        </aside>
+
+
+        <!-- MAIN CONTENT -->
+
+        <main class="main-content">
+
+
+            <!-- DASHBOARD -->
+
+            <div id="dashboardPage">
+
+
+                <header class="topbar">
+
+                    <div class="header-left">
+
+                        <p class="welcome">
+                            Your financial command center
+                        </p>
+
+                        <h1>
+
+                            Good
+                            <span id="greeting">Morning</span>,
+
+                            <span id="userName">User</span>
+
+                            👋
+
+                        </h1>
+
+                    </div>
+
+
+                    <div class="month-filter">
+
+                        <span class="month-filter-icon">
+                            📅
+                        </span>
+
+                        <input type="month" id="monthFilter" name="month" aria-label="Select month">
+
+                    </div>
+
+
+                    <div class="date-display">
+
+                        <span>◷</span>
+
+                        <span id="currentDate"></span>
+
+                    </div>
+
+
+                    <button type="button" class="profile-btn">
+
+                        <span id="profileInitial">
+                            S
+                        </span>
+
+                    </button>
+
+                </header>
+
+
+                <!-- QUICK ACTIONS -->
+
+                <section class="quick-actions">
+
+                    <button type="button" class="quick-btn income-btn" onclick="openIncomeModal()">
+
+                        <span class="quick-icon">
+                            +
+                        </span>
+
+                        <div>
+
+                            <strong>
+                                Add Income
+                            </strong>
+
+                            <small>
+                                Record new income
+                            </small>
+
+                        </div>
+
+                    </button>
+
+
+                    <button type="button" class="quick-btn expense-btn" onclick="openExpenseModal()">
+
+                        <span class="quick-icon">
+                            +
+                        </span>
+
+                        <div>
+
+                            <strong>
+                                Add Expense
+                            </strong>
+
+                            <small>
+                                Track your spending
+                            </small>
+
+                        </div>
+
+                    </button>
+
+                </section>
+
+
+                <!-- STATS -->
+
+                <section class="stats-grid">
+
+                    <div class="stat-card balance-card">
+
+                        <div class="stat-top">
+
+                            <span class="stat-label">
+                                Total Balance
+                            </span>
+
+                            <span class="stat-icon">
+                                ◉
+                            </span>
+
+                        </div>
+
+                        <h2 id="balance">
+                            ₹0
+                        </h2>
+
+                        <p>
+                            Available after expenses
+                        </p>
+
+                    </div>
+
+
+                    <div class="stat-card">
+
+                        <div class="stat-top">
+
+                            <span class="stat-label">
+                                Total Income
+                            </span>
+
+                            <span class="stat-icon income-icon">
+                                ↗
+                            </span>
+
+                        </div>
+
+                        <h2 id="totalIncome">
+                            ₹0
+                        </h2>
+
+                        <p class="positive">
+                            Your recorded earnings
+                        </p>
+
+                    </div>
+
+
+                    <div class="stat-card">
+
+                        <div class="stat-top">
+
+                            <span class="stat-label">
+                                Total Expenses
+                            </span>
+
+                            <span class="stat-icon expense-icon">
+                                ↘
+                            </span>
+
+                        </div>
+
+                        <h2 id="totalExpenses">
+                            ₹0
+                        </h2>
+
+                        <p>
+                            Your recorded spending
+                        </p>
+
+                    </div>
+
+
+                    <div class="stat-card savings-card">
+
+                        <div class="stat-top">
+
+                            <span class="stat-label">
+                                Savings
+                            </span>
+
+                            <span class="stat-icon">
+                                ✦
+                            </span>
+
+                        </div>
+
+                        <h2 id="savings">
+                            ₹0
+                        </h2>
+
+                        <p>
+                            Money remaining
+                        </p>
+
+                    </div>
+
+                </section>
+
+
+                <!-- DASHBOARD CONTENT -->
+
+                <section class="dashboard-grid">
+
+
+                    <div class="chart-card">
+
+                        <div class="card-header">
+
+                            <div>
+
+                                <h2>
+                                    Expense Overview
+                                </h2>
+
+                                <p>
+                                    Spending by category
+                                </p>
+
+                            </div>
+
+                        </div>
+
+
+                        <div class="chart-container">
+
+                            <canvas id="expenseChart"></canvas>
+
+                        </div>
+
+                    </div>
+
+
+                    <div class="recent-card">
+
+                        <div class="card-header">
+
+                            <div>
+
+                                <h2>
+                                    Recent Expenses
+                                </h2>
+
+                                <p>
+                                    Your latest transactions
+                                </p>
+
+                            </div>
+
+                        </div>
+
+
+                        <div id="expenseList" class="expense-list">
+
+                            <div class="empty-state">
+
+                                <div>◌</div>
+
+                                <p>
+                                    No expenses yet
+                                </p>
+
+                            </div>
+
+                        </div>
+
+                    </div>
+
+                </section>
+
+                <!-- =========================
+     AI SPENDING INSIGHTS
+========================== -->
+
+                <section class="insights-section">
+
+                    <div class="insights-card">
+
+                        <div class="insights-header">
+
+                            <div>
+
+                                <div class="ai-title">
+
+                                    <span class="ai-icon">✦</span>
+
+                                    <div>
+
+                                        <h2>AI Spending Insights</h2>
+
+                                        <p>
+                                            Personalized insights based on your spending
+                                        </p>
+
+                                    </div>
+
+                                </div>
+
+                            </div>
+
+                            <button type="button" class="refresh-insights-btn" onclick="loadInsights()">
+                                ↻ Refresh
+                            </button>
+
+                        </div>
+
+
+                        <div id="insightsContent" class="insights-content">
+
+                            <div class="insight-loading">
+
+                                <span class="loading-dot"></span>
+
+                                Analyzing your financial activity...
+
+                            </div>
+
+                        </div>
+
+                    </div>
+
+                </section>
+
+
+
+            </div>
+
+
+            <!-- ANALYTICS -->
+
+            <section id="analyticsPage" class="analytics-page hidden">
+
+                <section class="analytics-stats">
+
+                    <div class="analytics-stat-card">
+
+                        <span class="analytics-label">
+                            Total Transactions
+                        </span>
+
+                        <h2 id="analyticsTransactions">
+                            0
+                        </h2>
+
+                        <p>
+                            Income + expenses
+                        </p>
+
+                    </div>
+
+
+                    <div class="analytics-stat-card">
+
+                        <span class="analytics-label">
+                            Income Transactions
+                        </span>
+
+                        <h2 id="analyticsIncomeCount">
+                            0
+                        </h2>
+
+                        <p>
+                            Money added
+                        </p>
+
+                    </div>
+
+
+                    <div class="analytics-stat-card">
+
+                        <span class="analytics-label">
+                            Expense Transactions
+                        </span>
+
+                        <h2 id="analyticsExpenseCount">
+                            0
+                        </h2>
+
+                        <p>
+                            Spending records
+                        </p>
+
+                    </div>
+
+
+                    <div class="analytics-stat-card highlight-stat">
+
+                        <span class="analytics-label">
+                            Highest Spending
+                        </span>
+
+                        <h2 id="highestCategory">
+                            —
+                        </h2>
+
+                        <p id="highestCategoryAmount">
+                            No expenses yet
+                        </p>
+
+                    </div>
+
+                </section>
+
+
+                <section class="analytics-grid">
+
+                    <div class="analytics-card large-chart">
+
+                        <div class="card-header">
+
+                            <div>
+
+                                <h2>
+                                    Income vs Expenses
+                                </h2>
+
+                                <p>
+                                    Your financial activity over time
+                                </p>
+
+                            </div>
+
+                        </div>
+
+
+                        <div class="analytics-chart-container">
+
+                            <canvas id="incomeExpenseChart"></canvas>
+
+                        </div>
+
+                    </div>
+
+
+                    <div class="analytics-card">
+
+                        <div class="card-header">
+
+                            <div>
+
+                                <h2>
+                                    Spending Breakdown
+                                </h2>
+
+                                <p>
+                                    Expenses by category
+                                </p>
+
+                            </div>
+
+                        </div>
+
+
+                        <div class="analytics-chart-container">
+
+                            <canvas id="categoryAnalyticsChart"></canvas>
+
+                        </div>
+
+                    </div>
+
+                </section>
+
+
+                <section class="financial-overview">
+
+                    <div class="overview-card">
+
+                        <span>
+                            Total Income
+                        </span>
+
+                        <h2 id="analyticsTotalIncome">
+                            ₹0
+                        </h2>
+
+                    </div>
+
+
+                    <div class="overview-card">
+
+                        <span>
+                            Total Expenses
+                        </span>
+
+                        <h2 id="analyticsTotalExpenses">
+                            ₹0
+                        </h2>
+
+                    </div>
+
+
+                    <div class="overview-card savings-overview">
+
+                        <span>
+                            Current Savings
+                        </span>
+
+                        <h2 id="analyticsSavings">
+                            ₹0
+                        </h2>
+
+                    </div>
+
+                </section>
+
+            </section>
+
+            <!-- =========================
+     TRANSACTIONS PAGE
+========================= -->
+
+            <section id="transactionsPage" class="transactions-page hidden">
+
+                <header class="transactions-header">
+
+                    <div>
+
+                        <p class="welcome">
+                            Keep track of your money
+                        </p>
+
+                        <h1>
+                            All Transactions
+                        </h1>
+
+                    </div>
+
+
+                    <div class="transaction-header-actions">
+
+                        <button type="button" class="add-transaction-btn income-action" onclick="openIncomeModal()">
+                            <span>↗</span>
+                            Add Income
+                        </button>
+
+
+                        <button type="button" class="add-transaction-btn expense-action" onclick="openExpenseModal()">
+                            <span>↘</span>
+                            Add Expense
+                        </button>
+
+                    </div>
+
+                </header>
+
+
+                <!-- TRANSACTION SUMMARY -->
+
+                <section class="transaction-summary">
+
+                    <div class="transaction-summary-card">
+
+                        <span class="summary-label">
+                            Total Transactions
+                        </span>
+
+                        <h2 id="transactionTotalCount">
+                            0
+                        </h2>
+
+                        <p>
+                            All recorded activity
+                        </p>
+
+                    </div>
+
+
+                    <div class="transaction-summary-card income-summary">
+
+                        <span class="summary-label">
+                            Income
+                        </span>
+
+                        <h2 id="transactionIncomeTotal">
+                            ₹0
+                        </h2>
+
+                        <p>
+                            Money received
+                        </p>
+
+                    </div>
+
+
+                    <div class="transaction-summary-card expense-summary">
+
+                        <span class="summary-label">
+                            Expenses
+                        </span>
+
+                        <h2 id="transactionExpenseTotal">
+                            ₹0
+                        </h2>
+
+                        <p>
+                            Money spent
+                        </p>
+
+                    </div>
+
+                </section>
+
+
+                <!-- FILTERS -->
+
+                <!-- FILTERS & EXPORT -->
+
+<section class="transactions-toolbar">
+
+    <!-- SEARCH -->
+
+    <div class="transaction-search">
+
+        <span>⌕</span>
+
+        <input
+            type="text"
+            id="transactionSearch"
+            placeholder="Search transactions..."
+            oninput="filterTransactions()"
+        >
+
+    </div>
+
+
+    <!-- TRANSACTION TYPE -->
+
+    <select
+        id="transactionTypeFilter"
+        onchange="filterTransactions()"
+    >
+
+        <option value="all">
+            All Transactions
+        </option>
+
+        <option value="income">
+            Income
+        </option>
+
+        <option value="expense">
+            Expenses
+        </option>
+
+    </select>
+
+
+    <!-- CATEGORY -->
+
+    <select
+        id="transactionCategoryFilter"
+        onchange="filterTransactions()"
+    >
+
+        <option value="all">
+            All Categories
+        </option>
+
+        <option value="Food">
+            Food
+        </option>
+
+        <option value="Travel">
+            Travel
+        </option>
+
+        <option value="Shopping">
+            Shopping
+        </option>
+
+        <option value="Bills">
+            Bills
+        </option>
+
+        <option value="Education">
+            Education
+        </option>
+
+        <option value="Entertainment">
+            Entertainment
+        </option>
+
+        <option value="Health">
+            Health
+        </option>
+
+        <option value="Other">
+            Other
+        </option>
+
+    </select>
+
+
+    <!-- DATE FILTER -->
+
+    <input
+        type="date"
+        id="transactionStartDate"
+        onchange="filterTransactions()"
+        title="Start date"
+    >
+
+
+    <input
+        type="date"
+        id="transactionEndDate"
+        onchange="filterTransactions()"
+        title="End date"
+    >
+
+
+    <!-- CLEAR FILTERS -->
+
+    <button
+        type="button"
+        class="clear-filter-btn"
+        onclick="clearTransactionFilters()"
+    >
+        Clear
+    </button>
+
+
+    <!-- EXPORT -->
+
+    <div class="export-wrapper">
+
+        <button
+            type="button"
+            class="export-btn"
+            onclick="toggleExportMenu()"
+        >
+            ↓ Export
+        </button>
+
+
+        <div
+            id="exportMenu"
+            class="export-menu hidden"
+        >
+
+            <button
+                type="button"
+                onclick="exportTransactionsCSV()"
+            >
+                📄 Export CSV
+            </button>
+
+
+            <button
+                type="button"
+                onclick="exportTransactionsPDF()"
+            >
+                📕 Export PDF
+            </button>
+
+        </div>
+
+    </div>
+
+</section>
+
+
+                <!-- TRANSACTION LIST -->
+
+                <section class="transactions-card">
+
+                    <div class="transactions-card-header">
+
+                        <div>
+
+                            <h2>
+                                Transaction History
+                            </h2>
+
+                            <p>
+                                Income and expenses for the selected month
+                            </p>
+
+                        </div>
+
+                        <span id="transactionResultCount" class="transaction-result-count">
+                            0 transactions
+                        </span>
+
+                    </div>
+
+
+                    <div id="transactionsList" class="transactions-list">
+
+                        <div class="empty-state">
+
+                            <div>↕</div>
+
+                            <p>
+                                No transactions yet
+                            </p>
+
+                        </div>
+
+                    </div>
+
+                </section>
+
+            </section>
+
+
+
+        </main>
+
+    </div>
+
+
+    <!-- INCOME MODAL -->
+
+    <div id="incomeModal" class="modal hidden">
+
+        <div class="modal-box">
+
+            <div class="modal-header">
+
+                <div>
+
+                    <h2>
+                        Add Income
+                    </h2>
+
+                    <p>
+                        Record your new income
+                    </p>
+
+                </div>
+
+
+                <button type="button" class="close-btn" onclick="closeIncomeModal()">
+                    ×
+                </button>
+
+            </div>
+
+
+            <form id="incomeForm">
+
+                <div class="input-group">
+
+                    <label>
+                        Amount
+                    </label>
+
+                    <input type="number" id="incomeAmount" placeholder="Enter amount" min="1" step="0.01" required>
+
+                </div>
+
+
+                <button type="submit" class="primary-btn">
+                    Add Income
+                    <span>→</span>
+                </button>
+
+            </form>
+
+        </div>
+
+    </div>
+
+
+    <!-- EXPENSE MODAL -->
+
+    <div id="expenseModal" class="modal hidden">
+
+        <div class="modal-box">
+
+            <div class="modal-header">
+
+                <div>
+
+                    <h2>
+                        Add Expense
+                    </h2>
+
+                    <p>
+                        Track where your money goes
+                    </p>
+
+                </div>
+
+
+                <button type="button" class="close-btn" onclick="closeExpenseModal()">
+                    ×
+                </button>
+
+            </div>
+
+
+            <form id="expenseForm">
+
+                <div class="input-group">
+
+                    <label>
+                        Category
+                    </label>
+
+                    <select id="expenseCategory" required>
+
+                        <option value="">
+                            Select category
+                        </option>
+
+                        <option value="Food">Food</option>
+                        <option value="Travel">Travel</option>
+                        <option value="Shopping">Shopping</option>
+                        <option value="Bills">Bills</option>
+                        <option value="Education">Education</option>
+                        <option value="Entertainment">Entertainment</option>
+                        <option value="Health">Health</option>
+                        <option value="Other">Other</option>
+
+                    </select>
+
+                </div>
+
+
+                <div class="input-group">
+
+                    <label>
+                        Amount
+                    </label>
+
+                    <input type="number" id="expenseAmount" placeholder="Enter amount" min="1" step="0.01" required>
+
+                </div>
+
+
+                <div class="input-group">
+
+                    <label>
+                        Description
+                    </label>
+
+                    <textarea id="expenseDescription" placeholder="What was this expense for?"></textarea>
+
+                </div>
+
+
+                <button type="submit" class="primary-btn">
+                    Add Expense
+                    <span>→</span>
+                </button>
+
+            </form>
+
+        </div>
+
+    </div>
+
+
+    <!-- EDIT EXPENSE MODAL -->
+
+    <div id="editExpenseModal" class="modal hidden">
+
+        <div class="modal-box">
+
+            <div class="modal-header">
+
+                <div>
+
+                    <h2>
+                        Edit Expense
+                    </h2>
+
+                    <p>
+                        Update your expense details
+                    </p>
+
+                </div>
+
+
+                <button type="button" class="close-btn" onclick="closeEditExpenseModal()">
+                    ×
+                </button>
+
+            </div>
+
+
+            <form id="editExpenseForm">
+
+                <div class="input-group">
+
+                    <label>
+                        Category
+                    </label>
+
+                    <select id="editExpenseCategory" required>
+
+                        <option value="Food">Food</option>
+                        <option value="Travel">Travel</option>
+                        <option value="Shopping">Shopping</option>
+                        <option value="Bills">Bills</option>
+                        <option value="Education">Education</option>
+                        <option value="Entertainment">Entertainment</option>
+                        <option value="Health">Health</option>
+                        <option value="Other">Other</option>
+
+                    </select>
+
+                </div>
+
+
+                <div class="input-group">
+
+                    <label>
+                        Amount
+                    </label>
+
+                    <input type="number" id="editExpenseAmount" placeholder="Enter amount" min="1" step="0.01" required>
+
+                </div>
+
+
+                <div class="input-group">
+
+                    <label>
+                        Description
+                    </label>
+
+                    <textarea id="editExpenseDescription" placeholder="What was this expense for?"></textarea>
+
+                </div>
+
+
+                <button type="submit" class="primary-btn">
+                    Update Expense
+                    <span>→</span>
+                </button>
+
+            </form>
+
+        </div>
+
+    </div>
+
+
+    <!-- TOAST -->
+
+    <div id="toast" class="toast">
+
+        <span id="toastMessage"></span>
+
+    </div>
+
+
+    <script src="script.js"></script>
+
+</body>
+
+</html>
