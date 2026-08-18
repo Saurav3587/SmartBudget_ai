@@ -800,25 +800,24 @@
                 <header class="transactions-header">
 
                     <div>
-
                         <p class="welcome">
                             Keep track of your money
                         </p>
-
                         <h1>
                             All Transactions
                         </h1>
-
                     </div>
 
-
                     <div class="transaction-header-actions">
+                        
+                        <button type="button" class="export-btn" onclick="openExportModal()">
+                            ↓ Export
+                        </button>
 
                         <button type="button" class="add-transaction-btn income-action" onclick="openIncomeModal()">
                             <span>↗</span>
                             Add Income
                         </button>
-
 
                         <button type="button" class="add-transaction-btn expense-action" onclick="openExpenseModal()">
                             <span>↘</span>
@@ -1324,6 +1323,135 @@
 
     </div>
 
+<!-- EXPORT MODAL -->
+
+<div id="exportModal" class="modal hidden">
+
+    <div class="modal-box export-modal-box">
+
+        <div class="modal-header">
+
+            <div>
+
+                <h2>
+                    Export Transactions
+                </h2>
+
+                <p>
+                    Choose what transactions you want to export
+                </p>
+
+            </div>
+
+            <button
+                type="button"
+                class="close-btn"
+                onclick="closeExportModal()"
+            >
+                ×
+            </button>
+
+        </div>
+
+
+        <div class="input-group">
+
+            <label>
+                Export Format
+            </label>
+
+            <select id="exportFormat">
+
+                <option value="csv">
+                    CSV File
+                </option>
+
+                <option value="pdf">
+                    PDF File
+                </option>
+
+            </select>
+
+        </div>
+
+
+        <div class="input-group">
+
+            <label>
+                Filter by Month
+            </label>
+
+            <input
+                type="month"
+                id="exportMonth"
+            >
+
+        </div>
+
+
+        <div class="input-group">
+
+            <label>
+                Filter by Category
+            </label>
+
+            <select id="exportCategory">
+
+                <option value="all">
+                    All Categories
+                </option>
+
+                <option value="Food">
+                    Food
+                </option>
+
+                <option value="Travel">
+                    Travel
+                </option>
+
+                <option value="Shopping">
+                    Shopping
+                </option>
+
+                <option value="Bills">
+                    Bills
+                </option>
+
+                <option value="Education">
+                    Education
+                </option>
+
+                <option value="Entertainment">
+                    Entertainment
+                </option>
+
+                <option value="Health">
+                    Health
+                </option>
+
+                <option value="Other">
+                    Other
+                </option>
+
+            </select>
+
+        </div>
+
+
+        <button
+            type="button"
+            class="primary-btn"
+            onclick="exportTransactions()"
+        >
+            Export Transactions
+            <span>↓</span>
+        </button>
+
+    </div>
+
+</div>
+
+
 
     <!-- TOAST -->
 
@@ -1332,7 +1460,9 @@
         <span id="toastMessage"></span>
 
     </div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
 
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf-autotable/3.8.2/jspdf.plugin.autotable.min.js"></script>
 
     <script src="script.js"></script>
 

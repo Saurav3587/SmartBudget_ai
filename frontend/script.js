@@ -463,43 +463,6 @@ function authHeaders() {
 
 
 /* =========================
-   SHOW DASHBOARD
-========================= */
-
-function showDashboard() {
-
-    const analyticsPage =
-        document.getElementById("analyticsPage");
-
-    const dashboardPage =
-        document.getElementById("dashboardPage");
-
-    const analyticsNav =
-        document.getElementById("analyticsNav");
-
-    const dashboardNav =
-        document.getElementById("dashboardNav");
-
-    if (analyticsPage) {
-        analyticsPage.classList.add("hidden");
-    }
-
-    if (dashboardPage) {
-        dashboardPage.classList.remove("hidden");
-    }
-
-    if (analyticsNav) {
-        analyticsNav.classList.remove("active");
-    }
-
-    if (dashboardNav) {
-        dashboardNav.classList.add("active");
-    }
-
-}
-
-
-/* =========================
    LOAD DASHBOARD
 ========================= */
 
@@ -1482,50 +1445,6 @@ function updateChart(categories) {
 }
 
 
-/* =========================
-   ANALYTICS PAGE
-========================= */
-
-function showAnalytics() {
-
-    const dashboardPage =
-        document.getElementById("dashboardPage");
-
-    const analyticsPage =
-        document.getElementById("analyticsPage");
-
-    const transactionsPage =
-        document.getElementById("transactionsPage");
-
-
-    // Hide all pages first
-    dashboardPage.classList.add("hidden");
-
-    analyticsPage.classList.add("hidden");
-
-    if (transactionsPage) {
-        transactionsPage.classList.add("hidden");
-    }
-
-
-    // Show only Analytics
-    analyticsPage.classList.remove("hidden");
-
-
-    // Navigation active state
-    document.querySelectorAll(".nav-item").forEach(item => {
-        item.classList.remove("active");
-    });
-
-    document
-        .getElementById("analyticsNav")
-        .classList.add("active");
-
-
-    // Load analytics
-    loadAnalytics();
-}
-
 /* =========================================================
    TRANSACTIONS PAGE
 ========================================================= */
@@ -1534,46 +1453,6 @@ let transactionsData = [];
 
 let currentTransactionFilter = "all";
 
-
-/* =========================
-   SHOW TRANSACTIONS
-========================= */
-
-function showTransactions() {
-
-    const dashboardPage =
-        document.getElementById("dashboardPage");
-
-    const analyticsPage =
-        document.getElementById("analyticsPage");
-
-    const transactionsPage =
-        document.getElementById("transactionsPage");
-
-
-    // Hide other pages
-    dashboardPage.classList.add("hidden");
-
-    analyticsPage.classList.add("hidden");
-
-
-    // Show transactions
-    transactionsPage.classList.remove("hidden");
-
-
-    // Navigation active state
-    document.querySelectorAll(".nav-item").forEach(item => {
-        item.classList.remove("active");
-    });
-
-    document
-        .getElementById("transactionsNav")
-        .classList.add("active");
-
-
-    // Load transactions
-    loadTransactions();
-}
 
 
 /* =========================
@@ -1785,6 +1664,10 @@ async function loadTransactions() {
 
 function updateTransactionSummary() {
 
+    const totalCount =
+        transactionsData.length;
+
+
     const totalIncome =
         transactionsData
             .filter(
@@ -1796,17 +1679,11 @@ function updateTransactionSummary() {
                 (
                     total,
                     transaction
-                ) => {
-
-                    return (
-                        total +
-                        Number(
-                            transaction.amount ||
-                            0
-                        )
-                    );
-
-                },
+                ) =>
+                    total +
+                    Number(
+                        transaction.amount || 0
+                    ),
                 0
             );
 
@@ -1822,28 +1699,23 @@ function updateTransactionSummary() {
                 (
                     total,
                     transaction
-                ) => {
-
-                    return (
-                        total +
-                        Number(
-                            transaction.amount ||
-                            0
-                        )
-                    );
-
-                },
+                ) =>
+                    total +
+                    Number(
+                        transaction.amount || 0
+                    ),
                 0
             );
 
 
-    const balance =
-        totalIncome -
-        totalExpenses;
+    setText(
+        "transactionTotalCount",
+        totalCount
+    );
 
 
     setText(
-        "transactionTotalIncome",
+        "transactionIncomeTotal",
         formatCurrency(
             totalIncome
         )
@@ -1851,17 +1723,9 @@ function updateTransactionSummary() {
 
 
     setText(
-        "transactionTotalExpenses",
+        "transactionExpenseTotal",
         formatCurrency(
             totalExpenses
-        )
-    );
-
-
-    setText(
-        "transactionBalance",
-        formatCurrency(
-            balance
         )
     );
 
@@ -1927,31 +1791,36 @@ function searchTransactions() {
    RENDER TRANSACTIONS
 ========================= */
 
-function renderTransactions() {
+/* =========================
+   GET FILTERED TRANSACTIONS
+========================= */
 
-    const container =
-        document.getElementById(
-            "transactionsList"
-        );
-
-
-    const countElement =
-        document.getElementById(
-            "transactionCount"
-        );
-
+function getFilteredTransactions() {
 
     const searchInput =
         document.getElementById(
             "transactionSearch"
         );
 
+    const typeFilter =
+        document.getElementById(
+            "transactionTypeFilter"
+        );
 
-    if (!container) {
+    const categoryFilter =
+        document.getElementById(
+            "transactionCategoryFilter"
+        );
 
-        return;
+    const startDateInput =
+        document.getElementById(
+            "transactionStartDate"
+        );
 
-    }
+    const endDateInput =
+        document.getElementById(
+            "transactionEndDate"
+        );
 
 
     const searchTerm =
@@ -1962,49 +1831,271 @@ function renderTransactions() {
             : "";
 
 
-    let filteredTransactions =
-        transactionsData.filter(
-            transaction => {
+    const selectedType =
+        typeFilter
+            ? typeFilter.value
+            : "all";
 
 
-                /* TYPE FILTER */
+    const selectedCategory =
+        categoryFilter
+            ? categoryFilter.value
+            : "all";
 
-                if (
-                    currentTransactionFilter !==
-                    "all" &&
 
-                    transaction.transactionType !==
-                    currentTransactionFilter
-                ) {
+    const startDate =
+        startDateInput
+            ? startDateInput.value
+            : "";
 
-                    return false;
+
+    const endDate =
+        endDateInput
+            ? endDateInput.value
+            : "";
+
+
+    return transactionsData.filter(
+        transaction => {
+
+
+            /* =========================
+               TYPE FILTER
+            ========================= */
+
+            if (
+                selectedType !== "all" &&
+                transaction.transactionType !== selectedType
+            ) {
+
+                return false;
+
+            }
+
+
+            /* =========================
+               CATEGORY FILTER
+            ========================= */
+
+            if (
+                selectedCategory !== "all" &&
+                transaction.transactionType === "expense" &&
+                transaction.category !== selectedCategory
+            ) {
+
+                return false;
+
+            }
+
+
+            /* =========================
+               SEARCH FILTER
+            ========================= */
+
+            const searchableText =
+                [
+
+                    transaction.category,
+
+                    transaction.description,
+
+                    transaction.source,
+
+                    transaction.name,
+
+                    transaction.transactionType
+
+                ]
+                    .filter(Boolean)
+                    .join(" ")
+                    .toLowerCase();
+
+
+            if (
+                searchTerm &&
+                !searchableText.includes(
+                    searchTerm
+                )
+            ) {
+
+                return false;
+
+            }
+
+
+            /* =========================
+               DATE FILTER
+            ========================= */
+
+            const transactionDateValue =
+                transaction.created_at ||
+                transaction.date;
+
+
+            if (
+                transactionDateValue
+            ) {
+
+                const transactionDate =
+                    new Date(
+                        transactionDateValue
+                    );
+
+
+                transactionDate.setHours(
+                    0,
+                    0,
+                    0,
+                    0
+                );
+
+
+                if (startDate) {
+
+                    const start =
+                        new Date(startDate);
+
+                    start.setHours(
+                        0,
+                        0,
+                        0,
+                        0
+                    );
+
+
+                    if (
+                        transactionDate < start
+                    ) {
+
+                        return false;
+
+                    }
 
                 }
 
 
-                /* SEARCH FILTER */
+                if (endDate) {
 
-                const searchableText =
-                    [
+                    const end =
+                        new Date(endDate);
 
-                        transaction.category,
-                        transaction.description,
-                        transaction.source,
-                        transaction.name,
-                        transaction.transactionType
-
-                    ]
-                        .filter(Boolean)
-                        .join(" ")
-                        .toLowerCase();
+                    end.setHours(
+                        23,
+                        59,
+                        59,
+                        999
+                    );
 
 
-                return searchableText.includes(
-                    searchTerm
-                );
+                    if (
+                        transactionDate > end
+                    ) {
+
+                        return false;
+
+                    }
+
+                }
 
             }
+
+
+            return true;
+
+        }
+    );
+
+}
+
+/* =========================
+   CLEAR FILTERS
+========================= */
+
+function clearTransactionFilters() {
+
+    const search =
+        document.getElementById(
+            "transactionSearch"
         );
+
+    const type =
+        document.getElementById(
+            "transactionTypeFilter"
+        );
+
+    const category =
+        document.getElementById(
+            "transactionCategoryFilter"
+        );
+
+    const startDate =
+        document.getElementById(
+            "transactionStartDate"
+        );
+
+    const endDate =
+        document.getElementById(
+            "transactionEndDate"
+        );
+
+
+    if (search) {
+        search.value = "";
+    }
+
+    if (type) {
+        type.value = "all";
+    }
+
+    if (category) {
+        category.value = "all";
+    }
+
+    if (startDate) {
+        startDate.value = "";
+    }
+
+    if (endDate) {
+        endDate.value = "";
+    }
+
+
+    renderTransactions();
+
+    showToast(
+        "Filters cleared"
+    );
+
+}
+
+
+/* =========================
+   RENDER TRANSACTIONS
+========================= */
+
+function renderTransactions() {
+
+    const container =
+        document.getElementById(
+            "transactionsList"
+        );
+
+
+    const countElement =
+        document.getElementById(
+            "transactionResultCount"
+        );
+
+
+    if (!container) {
+
+        return;
+
+    }
+
+
+    const filteredTransactions =
+        getFilteredTransactions();
 
 
     if (countElement) {
@@ -2028,7 +2119,7 @@ function renderTransactions() {
             <div class="empty-state">
 
                 <div>
-                    ◌
+                    ↕
                 </div>
 
                 <p>
@@ -2038,7 +2129,6 @@ function renderTransactions() {
             </div>
 
         `;
-
 
         return;
 
@@ -2070,15 +2160,12 @@ function renderTransactions() {
 
 
                     const description =
-                        isIncome
-                            ? (
-                                transaction.description ||
-                                "Income added"
-                            )
-                            : (
-                                transaction.description ||
-                                "No description"
-                            );
+                        transaction.description ||
+                        (
+                            isIncome
+                                ? "Income added"
+                                : "No description"
+                        );
 
 
                     const date =
@@ -2126,16 +2213,20 @@ function renderTransactions() {
                                 <div class="transaction-info">
 
                                     <h3>
+
                                         ${escapeHtml(
                                             String(title)
                                         )}
+
                                     </h3>
 
 
                                     <p>
+
                                         ${escapeHtml(
                                             String(description)
                                         )}
+
                                     </p>
 
                                 </div>
@@ -2231,7 +2322,6 @@ function renderTransactions() {
 
 }
 
-
 /* =========================
    FORMAT TRANSACTION DATE
 ========================= */
@@ -2281,49 +2371,119 @@ function formatTransactionDate(
 }
 
 
-/* =========================================================
-   UPDATED DASHBOARD NAVIGATION
-========================================================= */
+function updateActiveNavigation(activeId) {
+
+    document
+        .querySelectorAll(".nav-item")
+        .forEach(item => {
+
+            item.classList.remove("active");
+
+        });
+
+
+    const activeItem =
+        document.getElementById(activeId);
+
+    if (activeItem) {
+
+        activeItem.classList.add("active");
+
+    }
+
+}
+/* =========================
+   HIDE ALL PAGES
+========================= */
+function hideAllPages() {
+    // List of all the main page container IDs
+    const pages = [
+        "dashboardPage", 
+        "analyticsPage", 
+        "transactionsPage"
+    ];
+
+    // Loop through each page and add the 'hidden' class
+    pages.forEach(pageId => {
+        const page = document.getElementById(pageId);
+        if (page) {
+            page.classList.add("hidden");
+        }
+    });
+}
+
+/* =========================
+   SHOW DASHBOARD
+========================= */
 
 function showDashboard() {
+
+    hideAllPages();
 
     const dashboardPage =
         document.getElementById("dashboardPage");
 
+    if (dashboardPage) {
+
+        dashboardPage.classList.remove("hidden");
+
+    }
+
+    updateActiveNavigation("dashboardNav");
+
+    loadDashboard();
+    loadExpenses();
+    loadInsights();
+
+}
+
+
+/* =========================
+   SHOW ANALYTICS
+========================= */
+
+function showAnalytics() {
+
+    hideAllPages();
+
     const analyticsPage =
         document.getElementById("analyticsPage");
+
+    if (analyticsPage) {
+
+        analyticsPage.classList.remove("hidden");
+
+    }
+
+    updateActiveNavigation("analyticsNav");
+
+    loadAnalytics();
+
+}
+
+
+/* =========================
+   SHOW TRANSACTIONS
+========================= */
+
+function showTransactions() {
+
+    hideAllPages();
 
     const transactionsPage =
         document.getElementById("transactionsPage");
 
-
-    // Hide other pages
-    analyticsPage.classList.add("hidden");
-
     if (transactionsPage) {
-        transactionsPage.classList.add("hidden");
+
+        transactionsPage.classList.remove("hidden");
+
     }
 
+    updateActiveNavigation("transactionsNav");
 
-    // Show dashboard
-    dashboardPage.classList.remove("hidden");
+    loadTransactions();
 
-
-    // Navigation active state
-    document.querySelectorAll(".nav-item").forEach(item => {
-        item.classList.remove("active");
-    });
-
-    document
-        .getElementById("dashboardNav")
-        .classList.add("active");
-
-
-    loadDashboard();
 }
-
-
-
 /* =========================
    LOAD ANALYTICS
 ========================= */
@@ -2483,11 +2643,17 @@ function updateIncomeExpenseChart(
         return;
     }
 
+    /* Destroy previous chart */
     if (incomeExpenseChart) {
 
         incomeExpenseChart.destroy();
 
+        incomeExpenseChart = null;
+
     }
+
+    /* Reset canvas */
+    canvas.removeAttribute("style");
 
     const labels = [
         ...monthlyIncome.map(
@@ -2534,7 +2700,7 @@ function updateIncomeExpenseChart(
 
     incomeExpenseChart =
         new Chart(
-            canvas,
+            canvas.getContext("2d"),
             {
 
                 type: "bar",
@@ -2560,7 +2726,9 @@ function updateIncomeExpenseChart(
                             backgroundColor:
                                 "rgba(57, 217, 138, 0.75)",
 
-                            borderRadius: 8
+                            borderRadius: 8,
+
+                            maxBarThickness: 50
 
                         },
 
@@ -2576,7 +2744,9 @@ function updateIncomeExpenseChart(
                             backgroundColor:
                                 "rgba(255, 107, 129, 0.75)",
 
-                            borderRadius: 8
+                            borderRadius: 8,
+
+                            maxBarThickness: 50
 
                         }
 
@@ -2590,14 +2760,21 @@ function updateIncomeExpenseChart(
 
                     maintainAspectRatio: false,
 
+                    animation: false,
+
                     plugins: {
 
                         legend: {
 
+                            position: "top",
+
                             labels: {
 
-                                color:
-                                    "#aab1c5"
+                                color: "#aab1c5",
+
+                                usePointStyle: true,
+
+                                padding: 20
 
                             }
 
@@ -2611,15 +2788,13 @@ function updateIncomeExpenseChart(
 
                             ticks: {
 
-                                color:
-                                    "#9ba3bd"
+                                color: "#9ba3bd"
 
                             },
 
                             grid: {
 
-                                display:
-                                    false
+                                display: false
 
                             }
 
@@ -2627,13 +2802,11 @@ function updateIncomeExpenseChart(
 
                         y: {
 
-                            beginAtZero:
-                                true,
+                            beginAtZero: true,
 
                             ticks: {
 
-                                color:
-                                    "#9ba3bd"
+                                color: "#9ba3bd"
 
                             },
 
@@ -2673,19 +2846,25 @@ function updateCategoryAnalyticsChart(
         return;
     }
 
+    /* Destroy previous chart */
     if (categoryAnalyticsChart) {
 
         categoryAnalyticsChart.destroy();
 
+        categoryAnalyticsChart = null;
+
     }
 
+    /* Reset canvas */
+    canvas.removeAttribute("style");
+
     const hasData =
-        categories &&
+        Array.isArray(categories) &&
         categories.length > 0;
 
     categoryAnalyticsChart =
         new Chart(
-            canvas,
+            canvas.getContext("2d"),
             {
 
                 type: "doughnut",
@@ -2700,13 +2879,16 @@ function updateCategoryAnalyticsChart(
                             : ["No Expenses"],
 
                     datasets: [
+
                         {
 
                             data:
                                 hasData
                                     ? categories.map(
                                         item =>
-                                            Number(item.amount) || 0
+                                            Number(
+                                                item.amount
+                                            ) || 0
                                     )
                                     : [1],
 
@@ -2732,6 +2914,7 @@ function updateCategoryAnalyticsChart(
                                 hasData ? 4 : 0
 
                         }
+
                     ]
 
                 },
@@ -2742,28 +2925,25 @@ function updateCategoryAnalyticsChart(
 
                     maintainAspectRatio: false,
 
+                    animation: false,
+
                     cutout: "68%",
 
                     plugins: {
 
                         legend: {
 
-                            display:
-                                hasData,
+                            display: hasData,
 
-                            position:
-                                "bottom",
+                            position: "bottom",
 
                             labels: {
 
-                                color:
-                                    "#aab1c5",
+                                color: "#aab1c5",
 
-                                padding:
-                                    15,
+                                padding: 15,
 
-                                usePointStyle:
-                                    true
+                                usePointStyle: true
 
                             }
 
@@ -2777,7 +2957,6 @@ function updateCategoryAnalyticsChart(
         );
 
 }
-
 
 /* =========================
    MODALS
@@ -2821,11 +3000,29 @@ function closeExpenseModal() {
 
 function openEditExpense(expenseId) {
 
-    const expense =
+    let expense =
         expensesData.find(
             item =>
-                Number(item.id) === Number(expenseId)
+                Number(item.id) ===
+                Number(expenseId)
         );
+
+
+    if (!expense) {
+
+        expense =
+            transactionsData.find(
+                item =>
+
+                    Number(item.id) ===
+                    Number(expenseId) &&
+
+                    item.transactionType ===
+                    "expense"
+            );
+
+    }
+
 
     if (!expense) {
 
@@ -2836,6 +3033,7 @@ function openEditExpense(expenseId) {
         return;
 
     }
+
 
     editingExpenseId =
         expenseId;
@@ -2865,7 +3063,9 @@ function openEditExpense(expenseId) {
         .getElementById(
             "editExpenseModal"
         )
-        ?.classList.remove("hidden");
+        ?.classList.remove(
+            "hidden"
+        );
 
 }
 
@@ -2942,7 +3142,543 @@ function logout() {
 
 }
 
+/* =========================
+   EXPORT MODAL
+========================= */
 
+function openExportModal() {
+
+    const exportModal =
+        document.getElementById("exportModal");
+
+    const exportMonth =
+        document.getElementById("exportMonth");
+
+    const monthFilter =
+        document.getElementById("monthFilter");
+
+    if (exportMonth && monthFilter) {
+
+        exportMonth.value =
+            monthFilter.value;
+
+    }
+
+    exportModal?.classList.remove("hidden");
+
+}
+
+
+function closeExportModal() {
+
+    document
+        .getElementById("exportModal")
+        ?.classList.add("hidden");
+
+}
+/* =========================
+   EXPORT TRANSACTIONS
+========================= */
+
+function exportTransactions() {
+
+    const format =
+        document.getElementById("exportFormat")
+        ?.value;
+
+    const month =
+        document.getElementById("exportMonth")
+        ?.value;
+
+    const category =
+        document.getElementById("exportCategory")
+        ?.value;
+
+
+    let exportData =
+        [...transactionsData];
+
+
+    /* FILTER BY MONTH */
+
+    if (month) {
+
+        exportData =
+            exportData.filter(
+                transaction => {
+
+                    const transactionDate =
+                        new Date(
+                            transaction.created_at ||
+                            transaction.date
+                        );
+
+                    if (
+                        Number.isNaN(
+                            transactionDate.getTime()
+                        )
+                    ) {
+
+                        return false;
+
+                    }
+
+                    const transactionMonth =
+                        `${transactionDate.getFullYear()}-${String(
+                            transactionDate.getMonth() + 1
+                        ).padStart(2, "0")}`;
+
+                    return (
+                        transactionMonth ===
+                        month
+                    );
+
+                }
+            );
+
+    }
+
+
+    /* FILTER BY CATEGORY */
+
+    if (
+        category &&
+        category !== "all"
+    ) {
+
+        exportData =
+            exportData.filter(
+                transaction =>
+                    transaction.category ===
+                    category
+            );
+
+    }
+
+
+    if (!exportData.length) {
+
+        showToast(
+            "No transactions found for export"
+        );
+
+        return;
+
+    }
+
+
+    if (format === "csv") {
+
+        exportToCSV(exportData);
+
+    }
+
+    else if (format === "pdf") {
+
+        exportToPDF(exportData);
+
+    }
+
+
+    closeExportModal();
+
+}
+/* =========================
+   EXPORT TO CSV
+========================= */
+
+function exportToCSV(data) {
+
+    const headers = [
+        "Date",
+        "Type",
+        "Category",
+        "Description",
+        "Amount"
+    ];
+
+
+    const rows =
+        data.map(
+            transaction => {
+
+                const date =
+                    formatTransactionDate(
+                        transaction.created_at ||
+                        transaction.date
+                    );
+
+                const type =
+                    transaction.transactionType;
+
+                const category =
+                    transaction.category ||
+                    "Income";
+
+                const description =
+                    transaction.description ||
+                    "";
+
+                const amount =
+                    Number(
+                        transaction.amount ||
+                        0
+                    );
+
+
+                return [
+
+                    date,
+
+                    type,
+
+                    category,
+
+                    description,
+
+                    amount
+
+                ];
+
+            }
+        );
+
+
+    const csvContent =
+        [
+
+            headers,
+
+            ...rows
+
+        ]
+            .map(
+                row =>
+                    row
+                        .map(
+                            value =>
+                                `"${String(value)
+                                    .replace(
+                                        /"/g,
+                                        '""'
+                                    )}"`
+                        )
+                        .join(",")
+            )
+            .join("\n");
+
+
+    const blob =
+        new Blob(
+            [csvContent],
+            {
+                type:
+                    "text/csv;charset=utf-8;"
+            }
+        );
+
+
+    const url =
+        URL.createObjectURL(
+            blob
+        );
+
+
+    const link =
+        document.createElement(
+            "a"
+        );
+
+
+    link.href =
+        url;
+
+    link.download =
+        "SmartBudget_Transactions.csv";
+
+
+    document.body.appendChild(
+        link
+    );
+
+
+    link.click();
+
+
+    document.body.removeChild(
+        link
+    );
+
+
+    URL.revokeObjectURL(
+        url
+    );
+
+
+    showToast(
+        "CSV downloaded successfully 📊"
+    );
+
+}
+/* =========================
+   EXPORT TO PDF
+========================= */
+
+function exportToPDF(data) {
+
+    try {
+
+        const { jsPDF } =
+            window.jspdf;
+
+        const doc =
+            new jsPDF();
+
+
+        /* =========================
+           PDF TITLE
+        ========================= */
+
+        doc.setFontSize(20);
+
+        doc.text(
+            "SmartBudget AI",
+            14,
+            18
+        );
+
+
+        doc.setFontSize(14);
+
+        doc.text(
+            "Transaction Report",
+            14,
+            28
+        );
+
+
+        doc.setFontSize(10);
+
+        doc.text(
+            `Generated: ${new Date().toLocaleDateString(
+                "en-IN"
+            )}`,
+            14,
+            36
+        );
+
+
+        /* =========================
+           PREPARE TABLE DATA
+        ========================= */
+
+        const tableData =
+            data.map(
+                transaction => {
+
+                    const date =
+                        formatTransactionDate(
+                            transaction.created_at ||
+                            transaction.date
+                        );
+
+
+                    const type =
+                        transaction.transactionType ===
+                        "income"
+                            ? "Income"
+                            : "Expense";
+
+
+                    const category =
+                        transaction.category ||
+                        "Income";
+
+
+                    const description =
+                        transaction.description ||
+                        "-";
+
+
+                    const amount =
+                        `${transaction.transactionType === "income"
+                            ? "+"
+                            : "-"
+                        }${formatCurrency(
+                            transaction.amount
+                        )}`;
+
+
+                    return [
+
+                        date,
+
+                        type,
+
+                        category,
+
+                        description,
+
+                        amount
+
+                    ];
+
+                }
+            );
+
+
+        /* =========================
+           GENERATE TABLE
+        ========================= */
+
+        doc.autoTable({
+
+            startY: 44,
+
+            head: [
+                [
+                    "Date",
+                    "Type",
+                    "Category",
+                    "Description",
+                    "Amount"
+                ]
+            ],
+
+            body:
+                tableData,
+
+            styles: {
+
+                fontSize: 9,
+
+                cellPadding: 3
+
+            },
+
+            headStyles: {
+
+                fillColor:
+                    [109, 124, 255]
+
+            }
+
+        });
+
+
+        /* =========================
+           TOTALS
+        ========================= */
+
+        const totalIncome =
+            data
+                .filter(
+                    transaction =>
+                        transaction.transactionType ===
+                        "income"
+                )
+                .reduce(
+                    (
+                        total,
+                        transaction
+                    ) =>
+                        total +
+                        Number(
+                            transaction.amount ||
+                            0
+                        ),
+                    0
+                );
+
+
+        const totalExpenses =
+            data
+                .filter(
+                    transaction =>
+                        transaction.transactionType ===
+                        "expense"
+                )
+                .reduce(
+                    (
+                        total,
+                        transaction
+                    ) =>
+                        total +
+                        Number(
+                            transaction.amount ||
+                            0
+                        ),
+                    0
+                );
+
+
+        const balance =
+            totalIncome -
+            totalExpenses;
+
+
+        const finalY =
+            doc.lastAutoTable.finalY +
+            12;
+
+
+        doc.setFontSize(11);
+
+
+        doc.text(
+            `Total Income: ${formatCurrency(
+                totalIncome
+            )}`,
+            14,
+            finalY
+        );
+
+
+        doc.text(
+            `Total Expenses: ${formatCurrency(
+                totalExpenses
+            )}`,
+            14,
+            finalY + 8
+        );
+
+
+        doc.text(
+            `Balance: ${formatCurrency(
+                balance
+            )}`,
+            14,
+            finalY + 16
+        );
+
+
+        /* =========================
+           SAVE PDF
+        ========================= */
+
+        doc.save(
+            "SmartBudget_Transactions.pdf"
+        );
+
+
+        showToast(
+            "PDF downloaded successfully 📄"
+        );
+
+    } catch (error) {
+
+        console.error(
+            "PDF export error:",
+            error
+        );
+
+        showToast(
+            "Failed to generate PDF"
+        );
+
+    }
+
+}
 /* =========================
    UTILITIES
 ========================= */
