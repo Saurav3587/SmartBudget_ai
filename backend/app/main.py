@@ -12,6 +12,7 @@ from .routes.analytics import router as analytics_router
 from .routes.insights import router as insights_router
 from .routes.transactions import router as transactions_router
 from .routes.watchlist import router as watchlist_router
+from .routes.market import router as market_router
 
 # Create database tables
 Base.metadata.create_all(bind=engine)
@@ -47,6 +48,7 @@ app.include_router(dashboard_router)
 app.include_router(analytics_router)
 app.include_router(transactions_router)
 app.include_router(watchlist_router)
+app.include_router(market_router)
 # AI Insights Router
 app.include_router(
     insights_router,
