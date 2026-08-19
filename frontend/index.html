@@ -226,6 +226,16 @@
                     Transactions
                 </button>
 
+                <button
+    id="smartInvestNav"
+    class="nav-item"
+    type="button"
+    onclick="showSmartInvest()"
+>
+    <span>◆</span>
+    Smart Invest
+</button>
+
             </nav>
 
 
@@ -745,6 +755,104 @@
                     </div>
 
                 </section>
+                <!-- =========================
+     MONTHLY COMPARISON
+========================= -->
+
+<section class="monthly-comparison-section">
+
+    <div class="monthly-comparison-header">
+
+        <div>
+            <h2>Monthly Comparison</h2>
+            <p>Compare your spending with the previous month</p>
+        </div>
+
+        <div
+            id="monthlyChangeBadge"
+            class="monthly-change-badge"
+        >
+            —
+        </div>
+
+    </div>
+
+
+    <div class="monthly-comparison-grid">
+
+        <div class="comparison-card">
+
+            <span class="comparison-label">
+                Current Month
+            </span>
+
+            <h2 id="comparisonCurrentExpenses">
+                ₹0
+            </h2>
+
+            <p id="comparisonCurrentMonth">
+                —
+            </p>
+
+        </div>
+
+
+        <div class="comparison-card">
+
+            <span class="comparison-label">
+                Previous Month
+            </span>
+
+            <h2 id="comparisonPreviousExpenses">
+                ₹0
+            </h2>
+
+            <p id="comparisonPreviousMonth">
+                —
+            </p>
+
+        </div>
+
+
+        <div class="comparison-card highlight-comparison">
+
+            <span class="comparison-label">
+                Spending Difference
+            </span>
+
+            <h2 id="comparisonDifference">
+                ₹0
+            </h2>
+
+            <p id="comparisonMessage">
+                No comparison available
+            </p>
+
+        </div>
+
+    </div>
+
+
+    <div class="analytics-card monthly-chart-card">
+
+        <div class="card-header">
+
+            <div>
+                <h2>Spending Comparison</h2>
+                <p>Current month vs previous month</p>
+            </div>
+
+        </div>
+
+        <div class="monthly-comparison-chart">
+
+            <canvas id="monthlyComparisonChart"></canvas>
+
+        </div>
+
+    </div>
+
+</section>
 
 
                 <section class="financial-overview">
@@ -786,6 +894,21 @@
                         </h2>
 
                     </div>
+                    <div class="overview-card savings-rate-card">
+
+    <span>
+        Savings Rate
+    </span>
+
+    <h2 id="analyticsSavingsRate">
+        0%
+    </h2>
+
+    <p id="savingsRateMessage">
+        Start saving to build your rate
+    </p>
+
+</div>
 
                 </section>
 
@@ -1087,6 +1210,448 @@
                 </section>
 
             </section>
+            <!-- =========================
+     SMART INVEST PAGE
+========================= -->
+
+<section id="smartInvestPage" class="smart-invest-page hidden">
+
+    <header class="smart-invest-header">
+
+        <div>
+
+            <p class="welcome">
+                Build smarter with your savings
+            </p>
+
+            <h1>
+                Smart Invest
+            </h1>
+
+            <p class="smart-invest-subtitle">
+                Explore investment ideas based on your financial habits and risk preference.
+            </p>
+
+        </div>
+
+    </header>
+
+
+    <!-- INVESTMENT READINESS -->
+
+    <section class="invest-readiness-grid">
+
+        <div class="invest-card readiness-card">
+
+            <span class="invest-label">
+                Investment Readiness
+            </span>
+
+            <h2 id="investmentReadinessScore">
+                0%
+            </h2>
+
+            <p id="investmentReadinessMessage">
+                Add income and expenses to calculate your readiness.
+            </p>
+
+        </div>
+
+
+        <div class="invest-card">
+
+            <span class="invest-label">
+                Available Savings
+            </span>
+
+            <h2 id="investAvailableSavings">
+                ₹0
+            </h2>
+
+            <p>
+                Based on your selected month
+            </p>
+
+        </div>
+
+
+        <div class="invest-card">
+
+            <span class="invest-label">
+                Savings Rate
+            </span>
+
+            <h2 id="investSavingsRate">
+                0%
+            </h2>
+
+            <p>
+                Portion of income currently saved
+            </p>
+
+        </div>
+
+    </section>
+
+
+    <!-- RISK PROFILE -->
+
+    <section class="invest-section">
+
+        <div class="invest-section-header">
+
+            <div>
+
+                <h2>
+                    Choose Your Risk Profile
+                </h2>
+
+                <p>
+                    This changes how Smart Invest presents allocation ideas.
+                </p>
+
+            </div>
+
+        </div>
+
+
+        <div class="risk-profile-grid">
+
+            <button
+                type="button"
+                class="risk-profile-card"
+                data-risk="conservative"
+                onclick="selectRiskProfile('conservative')"
+            >
+
+                <span class="risk-icon">
+                    🛡️
+                </span>
+
+                <h3>
+                    Conservative
+                </h3>
+
+                <p>
+                    Focus on stability and lower volatility.
+                </p>
+
+            </button>
+
+
+            <button
+                type="button"
+                class="risk-profile-card active"
+                data-risk="balanced"
+                onclick="selectRiskProfile('balanced')"
+            >
+
+                <span class="risk-icon">
+                    ⚖️
+                </span>
+
+                <h3>
+                    Balanced
+                </h3>
+
+                <p>
+                    Mix growth opportunities with stability.
+                </p>
+
+            </button>
+
+
+            <button
+                type="button"
+                class="risk-profile-card"
+                data-risk="growth"
+                onclick="selectRiskProfile('growth')"
+            >
+
+                <span class="risk-icon">
+                    🚀
+                </span>
+
+                <h3>
+                    Growth
+                </h3>
+
+                <p>
+                    Higher growth focus with greater fluctuations.
+                </p>
+
+            </button>
+
+        </div>
+
+    </section>
+
+
+    <!-- SUGGESTED ALLOCATION -->
+
+    <section class="invest-section">
+
+        <div class="invest-section-header">
+
+            <div>
+
+                <h2>
+                    Suggested Allocation
+                </h2>
+
+                <p id="allocationDescription">
+                    A balanced educational allocation based on your profile.
+                </p>
+
+            </div>
+
+        </div>
+
+
+        <div class="investment-allocation-grid">
+
+            <div class="allocation-card">
+
+                <span class="allocation-icon">
+                    📈
+                </span>
+
+                <h3>
+                    Equity / Index Funds
+                </h3>
+
+                <strong id="equityAllocation">
+                    40%
+                </strong>
+
+                <p id="equityAmount">
+                    ₹0
+                </p>
+
+            </div>
+
+
+            <div class="allocation-card">
+
+                <span class="allocation-icon">
+                    🪙
+                </span>
+
+                <h3>
+                    Gold
+                </h3>
+
+                <strong id="goldAllocation">
+                    20%
+                </strong>
+
+                <p id="goldAmount">
+                    ₹0
+                </p>
+
+            </div>
+
+
+            <div class="allocation-card">
+
+                <span class="allocation-icon">
+                    🏦
+                </span>
+
+                <h3>
+                    Lower-Risk Options
+                </h3>
+
+                <strong id="safeAllocation">
+                    25%
+                </strong>
+
+                <p id="safeAmount">
+                    ₹0
+                </p>
+
+            </div>
+
+
+            <div class="allocation-card">
+
+                <span class="allocation-icon">
+                    💵
+                </span>
+
+                <h3>
+                    Cash Reserve
+                </h3>
+
+                <strong id="cashAllocation">
+                    15%
+                </strong>
+
+                <p id="cashAmount">
+                    ₹0
+                </p>
+
+            </div>
+
+        </div>
+
+    </section>
+    <!-- =========================
+     INVESTMENT WATCHLIST
+========================= -->
+
+<section class="invest-section">
+
+    <div class="invest-section-header">
+
+        <div>
+
+            <h2>
+                Investment Watchlist
+            </h2>
+
+            <p>
+                Save assets you want to research and track.
+            </p>
+
+        </div>
+
+    </div>
+
+
+    <!-- ADD WATCHLIST ITEM -->
+
+    <div class="watchlist-add-card">
+
+        <div class="watchlist-input-group">
+
+            <label>
+                Asset Name
+            </label>
+
+            <input
+                type="text"
+                id="watchlistAssetName"
+                placeholder="Example: NIFTY 50 ETF"
+                maxlength="80"
+            >
+
+        </div>
+
+
+        <div class="watchlist-input-group">
+
+            <label>
+                Asset Type
+            </label>
+
+            <select id="watchlistAssetType">
+
+                <option value="Stock">
+                    Stock
+                </option>
+
+                <option value="ETF">
+                    ETF
+                </option>
+
+                <option value="Mutual Fund">
+                    Mutual Fund
+                </option>
+
+                <option value="Gold">
+                    Gold
+                </option>
+
+                <option value="Index">
+                    Index
+                </option>
+
+                <option value="Other">
+                    Other
+                </option>
+
+            </select>
+
+        </div>
+
+
+        <button
+            type="button"
+            class="watchlist-add-btn"
+            onclick="addWatchlistItem()"
+        >
+            + Add to Watchlist
+        </button>
+
+    </div>
+
+
+    <!-- WATCHLIST ITEMS -->
+
+    <div
+        id="watchlistContainer"
+        class="watchlist-container"
+    >
+
+        <div class="watchlist-empty">
+
+            <div>
+                ☆
+            </div>
+
+            <h3>
+                Your watchlist is empty
+            </h3>
+
+            <p>
+                Add an asset above to start tracking it.
+            </p>
+
+        </div>
+
+    </div>
+
+</section>
+
+
+    <!-- AI INVESTMENT NOTE -->
+
+    <section class="invest-section">
+
+        <div class="invest-ai-card">
+
+            <div class="invest-ai-icon">
+                ✦
+            </div>
+
+            <div>
+
+                <h2>
+                    Smart Invest Insight
+                </h2>
+
+                <p id="investmentInsight">
+                    Your investment insight will appear here after SmartBudget analyzes your savings.
+                </p>
+
+            </div>
+
+        </div>
+
+    </section>
+
+
+    <!-- DISCLAIMER -->
+
+    <div class="invest-disclaimer">
+
+        Smart Invest provides educational financial insights and allocation examples.
+        It does not provide personalized investment advice or guarantee returns.
+
+    </div>
+
+</section>
 
 
 

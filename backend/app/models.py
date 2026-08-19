@@ -1,6 +1,5 @@
 from sqlalchemy import Column, Integer, String, Float, DateTime, ForeignKey
 from sqlalchemy.sql import func
-from sqlalchemy import Column, DateTime
 from datetime import datetime
 from .database import Base
 
@@ -65,7 +64,11 @@ class Income(Base):
 class Expense(Base):
     __tablename__ = "expenses"
 
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(
+        Integer,
+        primary_key=True,
+        index=True
+    )
 
     user_id = Column(
         String(20),
@@ -73,7 +76,10 @@ class Expense(Base):
         nullable=False
     )
 
-    amount = Column(Float, nullable=False)
+    amount = Column(
+        Float,
+        nullable=False
+    )
 
     category = Column(
         String(100),
@@ -83,6 +89,42 @@ class Expense(Base):
     description = Column(
         String(255),
         nullable=True
+    )
+
+    created_at = Column(
+        DateTime(timezone=True),
+        server_default=func.now()
+    )
+
+
+# =========================================================
+# WATCHLIST
+# =========================================================
+
+class WatchlistItem(Base):
+    __tablename__ = "watchlist_items"
+
+    id = Column(
+        Integer,
+        primary_key=True,
+        index=True
+    )
+
+    user_id = Column(
+        String(20),
+        ForeignKey("users.user_id"),
+        nullable=False,
+        index=True
+    )
+
+    asset_name = Column(
+        String(100),
+        nullable=False
+    )
+
+    asset_type = Column(
+        String(50),
+        nullable=False
     )
 
     created_at = Column(

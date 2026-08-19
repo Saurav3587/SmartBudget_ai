@@ -16,10 +16,11 @@ let currentUser = JSON.parse(
 let expenseChart = null;
 let incomeExpenseChart = null;
 let categoryAnalyticsChart = null;
-
+let monthlyComparisonChart = null;
+let selectedRiskProfile = "balanced";
 let editingExpenseId = null;
 let expensesData = [];
-
+let watchlistData = [];
 
 /* =========================
    INITIALIZATION
@@ -38,6 +39,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     setupEditExpenseForm();
 
     setupMonthFilter();
+    
 
     if (token && currentUser) {
 
@@ -79,6 +81,7 @@ function setupMonthFilter() {
             await loadDashboard();
             await loadExpenses();
             await loadInsights();
+            await loadWatchlist();
 
             const analyticsPage =
                 document.getElementById(
@@ -100,7 +103,884 @@ function setupMonthFilter() {
     );
 
 }
+/* =========================
+   SHOW SMART INVEST
+========================= */
 
+function showSmartInvest() {
+
+    const dashboardPage =
+        document.getElementById("dashboardPage");
+
+    const analyticsPage =
+        document.getElementById("analyticsPage");
+
+    const transactionsPage =
+        document.getElementById("transactionsPage");
+
+    const smartInvestPage =
+        document.getElementById("smartInvestPage");
+
+
+    // Hide all other pages
+    if (dashboardPage) {
+        dashboardPage.classList.add("hidden");
+    }
+
+    if (analyticsPage) {
+        analyticsPage.classList.add("hidden");
+    }
+
+    if (transactionsPage) {
+        transactionsPage.classList.add("hidden");
+    }
+
+
+    // Show Smart Invest
+    if (smartInvestPage) {
+        smartInvestPage.classList.remove("hidden");
+    }
+
+
+    // Navigation active state
+    document
+        .querySelectorAll(".nav-item")
+        .forEach(item => {
+            item.classList.remove("active");
+        });
+
+
+    document
+        .getElementById("smartInvestNav")
+        ?.classList.add("active");
+
+
+    loadSmartInvest();
+}
+/* =========================================================
+   SMART INVEST WATCHLIST
+========================================================= */
+
+
+/* =========================
+   LOAD WATCHLIST
+========================= */
+
+async function loadWatchlist() {
+
+    try {
+
+        const response = await fetch(
+            `${API_URL}/api/watchlist/`,
+            {
+                method: "GET",
+                headers: authHeaders()
+            }
+        );
+
+
+        if (response.status === 401) {
+
+            logout();
+
+            showToast(
+                "Session expired. Please login again."
+            );
+
+            return;
+        }
+
+
+        const data = await response.json();
+
+
+        if (!response.ok) {
+
+            showToast(
+                data.detail ||
+                "Failed to load watchlist"
+            );
+
+            return;
+        }
+
+
+        watchlistData =
+            Array.isArray(data)
+                ? data
+                : [];
+
+
+        renderWatchlist();
+
+    } catch (error) {
+
+        console.error(
+            "Watchlist loading error:",
+            error
+        );
+
+        showToast(
+            "Unable to load watchlist"
+        );
+
+    }
+
+}
+
+
+/* =========================
+   ADD WATCHLIST ITEM
+========================= */
+
+async function addWatchlistItem() {
+
+    const nameInput =
+        document.getElementById(
+            "watchlistAssetName"
+        );
+
+    const typeInput =
+        document.getElementById(
+            "watchlistAssetType"
+        );
+
+
+    const assetName =
+        nameInput
+            ? nameInput.value.trim()
+            : "";
+
+
+    const assetType =
+        typeInput
+            ? typeInput.value
+            : "Other";
+
+
+    if (!assetName) {
+
+        showToast(
+            "Please enter an asset name"
+        );
+
+        return;
+    }
+
+
+    try {
+
+        const response = await fetch(
+            `${API_URL}/api/watchlist/`,
+            {
+                method: "POST",
+
+                headers:
+                    authHeaders(),
+
+                body:
+                    JSON.stringify({
+                        asset_name:
+                            assetName,
+
+                        asset_type:
+                            assetType
+                    })
+            }
+        );
+
+
+        const data =
+            await response.json();
+
+
+        if (response.status === 401) {
+
+            logout();
+
+            showToast(
+                "Session expired. Please login again."
+            );
+
+            return;
+        }
+
+
+        if (!response.ok) {
+
+            showToast(
+                data.detail ||
+                "Failed to add asset"
+            );
+
+            return;
+        }
+
+
+        if (nameInput) {
+            nameInput.value = "";
+        }
+
+
+        showToast(
+            "Added to watchlist ⭐"
+        );
+
+
+        await loadWatchlist();
+
+    } catch (error) {
+
+        console.error(
+            "Add watchlist error:",
+            error
+        );
+
+        showToast(
+            "Unable to add asset"
+        );
+
+    }
+
+}
+
+
+/* =========================
+   REMOVE WATCHLIST ITEM
+========================= */
+
+async function removeWatchlistItem(id) {
+
+    try {
+
+        const response = await fetch(
+            `${API_URL}/api/watchlist/${id}`,
+            {
+                method: "DELETE",
+                headers: authHeaders()
+            }
+        );
+
+
+        const data =
+            await response
+                .json()
+                .catch(() => ({}));
+
+
+        if (response.status === 401) {
+
+            logout();
+
+            showToast(
+                "Session expired. Please login again."
+            );
+
+            return;
+        }
+
+
+        if (!response.ok) {
+
+            showToast(
+                data.detail ||
+                "Failed to remove asset"
+            );
+
+            return;
+        }
+
+
+        showToast(
+            "Removed from watchlist"
+        );
+
+
+        await loadWatchlist();
+
+    } catch (error) {
+
+        console.error(
+            "Remove watchlist error:",
+            error
+        );
+
+        showToast(
+            "Unable to remove asset"
+        );
+
+    }
+
+}
+
+
+/* =========================
+   RENDER WATCHLIST
+========================= */
+
+function renderWatchlist() {
+
+    const container =
+        document.getElementById(
+            "watchlistContainer"
+        );
+
+
+    if (!container) {
+        return;
+    }
+
+
+    if (!watchlistData.length) {
+
+        container.innerHTML = `
+
+            <div class="watchlist-empty">
+
+                <div>☆</div>
+
+                <h3>
+                    Your watchlist is empty
+                </h3>
+
+                <p>
+                    Add an asset above to start tracking it.
+                </p>
+
+            </div>
+
+        `;
+
+        return;
+    }
+
+
+    container.innerHTML =
+        watchlistData
+            .map(item => `
+
+                <div class="watchlist-item">
+
+                    <div class="watchlist-item-left">
+
+                        <div class="watchlist-icon">
+
+                            ${getWatchlistIcon(
+                                item.asset_type
+                            )}
+
+                        </div>
+
+
+                        <div>
+
+                            <h3>
+                                ${escapeHtml(
+                                    item.asset_name
+                                )}
+                            </h3>
+
+                            <p>
+                                ${escapeHtml(
+                                    item.asset_type
+                                )}
+                            </p>
+
+                        </div>
+
+                    </div>
+
+
+                    <button
+                        type="button"
+                        class="watchlist-remove-btn"
+                        onclick="removeWatchlistItem(${item.id})"
+                    >
+                        Remove
+                    </button>
+
+                </div>
+
+            `)
+            .join("");
+
+}
+
+
+/* =========================
+   WATCHLIST ICON
+========================= */
+
+function getWatchlistIcon(type) {
+
+    const icons = {
+
+        Stock: "📈",
+
+        ETF: "📊",
+
+        "Mutual Fund": "💼",
+
+        Gold: "🪙",
+
+        Index: "📉",
+
+        Other: "◆"
+
+    };
+
+
+    return icons[type] || "◆";
+
+}
+/* =========================
+   LOAD SMART INVEST
+========================= */
+
+async function loadSmartInvest() {
+
+    try {
+
+        const monthFilter =
+            document.getElementById("monthFilter");
+
+        let url =
+            `${API_URL}/api/analytics/`;
+
+        if (
+            monthFilter &&
+            monthFilter.value
+        ) {
+
+            url +=
+                `?month=${encodeURIComponent(
+                    monthFilter.value
+                )}`;
+
+        }
+
+
+        const response =
+            await fetch(
+                url,
+                {
+                    headers:
+                        authHeaders()
+                }
+            );
+
+
+        if (response.status === 401) {
+
+            logout();
+
+            showToast(
+                "Session expired. Please login again."
+            );
+
+            return;
+
+        }
+
+
+        const data =
+            await response.json();
+
+
+        if (!response.ok) {
+
+            showToast(
+                data.detail ||
+                "Failed to load Smart Invest"
+            );
+
+            return;
+
+        }
+
+
+        const totalIncome =
+            Number(
+                data.total_income || 0
+            );
+
+
+        const savings =
+            Number(
+                data.savings || 0
+            );
+
+
+        let savingsRate = 0;
+
+
+        if (totalIncome > 0) {
+
+            savingsRate =
+                (savings / totalIncome) * 100;
+
+        }
+
+
+        savingsRate =
+            Math.round(
+                savingsRate * 10
+            ) / 10;
+
+
+        // Don't suggest allocating negative savings
+        const availableSavings =
+            Math.max(
+                savings,
+                0
+            );
+
+
+        setText(
+            "investAvailableSavings",
+            formatCurrency(
+                availableSavings
+            )
+        );
+
+
+        setText(
+            "investSavingsRate",
+            `${savingsRate}%`
+        );
+
+
+        updateInvestmentReadiness(
+            totalIncome,
+            availableSavings,
+            savingsRate
+        );
+
+
+        updateInvestmentAllocation(
+            availableSavings
+        );
+
+
+    } catch (error) {
+
+        console.error(
+            "Smart Invest error:",
+            error
+        );
+
+
+        showToast(
+            "Cannot load Smart Invest"
+        );
+
+    }
+
+}
+/* =========================
+   INVESTMENT READINESS
+========================= */
+
+function updateInvestmentReadiness(
+    income,
+    savings,
+    savingsRate
+) {
+
+    let score = 0;
+
+    let message =
+        "Add income and expenses to calculate your readiness.";
+
+
+    if (income <= 0) {
+
+        score = 0;
+
+    }
+
+    else if (savings <= 0) {
+
+        score = 20;
+
+        message =
+            "Your current month has little or no available savings.";
+
+    }
+
+    else {
+
+        // Simple educational readiness score
+        score =
+            Math.min(
+                100,
+                Math.max(
+                    0,
+                    Math.round(
+                        savingsRate * 2
+                    )
+                )
+            );
+
+
+        if (score < 30) {
+
+            message =
+                "Focus on building a stronger savings cushion first.";
+
+        }
+
+        else if (score < 60) {
+
+            message =
+                "You are building a useful savings base.";
+
+        }
+
+        else if (score < 80) {
+
+            message =
+                "Your savings position looks relatively strong.";
+
+        }
+
+        else {
+
+            message =
+                "You have a strong savings rate for exploring investment education.";
+
+        }
+
+    }
+
+
+    setText(
+        "investmentReadinessScore",
+        `${score}%`
+    );
+
+
+    setText(
+        "investmentReadinessMessage",
+        message
+    );
+
+}
+/* =========================
+   RISK PROFILE
+========================= */
+
+function selectRiskProfile(profile) {
+
+    selectedRiskProfile =
+        profile;
+
+
+    document
+        .querySelectorAll(
+            ".risk-profile-card"
+        )
+        .forEach(
+            card => {
+
+                card.classList.toggle(
+                    "active",
+                    card.dataset.risk === profile
+                );
+
+            }
+        );
+
+
+    loadSmartInvest();
+
+
+    showToast(
+        `${profile.charAt(0).toUpperCase() +
+        profile.slice(1)} profile selected`
+    );
+
+}
+/* =========================
+   INVESTMENT ALLOCATION
+========================= */
+
+function updateInvestmentAllocation(
+    availableSavings
+) {
+
+    let allocation;
+
+
+    if (
+        selectedRiskProfile ===
+        "conservative"
+    ) {
+
+        allocation = {
+            equity: 20,
+            gold: 20,
+            safe: 40,
+            cash: 20
+        };
+
+
+        setText(
+            "allocationDescription",
+            "A stability-focused educational allocation."
+        );
+
+    }
+
+    else if (
+        selectedRiskProfile ===
+        "growth"
+    ) {
+
+        allocation = {
+            equity: 60,
+            gold: 15,
+            safe: 10,
+            cash: 15
+        };
+
+
+        setText(
+            "allocationDescription",
+            "A growth-focused educational allocation with higher market exposure."
+        );
+
+    }
+
+    else {
+
+        allocation = {
+            equity: 40,
+            gold: 20,
+            safe: 25,
+            cash: 15
+        };
+
+
+        setText(
+            "allocationDescription",
+            "A balanced educational allocation across growth and stability."
+        );
+
+    }
+
+
+    /* PERCENTAGES */
+
+    setText(
+        "equityAllocation",
+        `${allocation.equity}%`
+    );
+
+    setText(
+        "goldAllocation",
+        `${allocation.gold}%`
+    );
+
+    setText(
+        "safeAllocation",
+        `${allocation.safe}%`
+    );
+
+    setText(
+        "cashAllocation",
+        `${allocation.cash}%`
+    );
+
+
+    /* AMOUNTS */
+
+    setText(
+        "equityAmount",
+        formatCurrency(
+            availableSavings *
+            allocation.equity /
+            100
+        )
+    );
+
+
+    setText(
+        "goldAmount",
+        formatCurrency(
+            availableSavings *
+            allocation.gold /
+            100
+        )
+    );
+
+
+    setText(
+        "safeAmount",
+        formatCurrency(
+            availableSavings *
+            allocation.safe /
+            100
+        )
+    );
+
+
+    setText(
+        "cashAmount",
+        formatCurrency(
+            availableSavings *
+            allocation.cash /
+            100
+        )
+    );
+
+
+    /* AI-LIKE EXPLANATION */
+
+    let insight;
+
+
+    if (availableSavings <= 0) {
+
+        insight =
+            "No positive savings are available for allocation this month. Focus on building savings before considering investments.";
+
+    }
+
+    else if (
+        selectedRiskProfile ===
+        "conservative"
+    ) {
+
+        insight =
+            "This profile emphasizes stability by placing more of the example allocation in lower-risk options and cash reserves.";
+
+    }
+
+    else if (
+        selectedRiskProfile ===
+        "growth"
+    ) {
+
+        insight =
+            "This profile gives more weight to equity-based growth assets, which can fluctuate more significantly over time.";
+
+    }
+
+    else {
+
+        insight =
+            "This balanced profile spreads the example allocation across growth assets, gold, lower-risk options, and cash reserves.";
+
+    }
+
+
+    setText(
+        "investmentInsight",
+        insight
+    );
+
+}
 
 /* =========================
    AUTH PAGE
@@ -390,6 +1270,7 @@ async function showApp() {
     await loadDashboard();
     await loadExpenses();
     await loadInsights();
+    await loadWatchlist();
 
 }
 
@@ -2428,6 +3309,12 @@ function showDashboard() {
         dashboardPage.classList.remove("hidden");
 
     }
+    const smartInvestPage =
+    document.getElementById("smartInvestPage");
+
+if (smartInvestPage) {
+    smartInvestPage.classList.add("hidden");
+}
 
     updateActiveNavigation("dashboardNav");
 
@@ -2454,6 +3341,12 @@ function showAnalytics() {
         analyticsPage.classList.remove("hidden");
 
     }
+    const smartInvestPage =
+    document.getElementById("smartInvestPage");
+
+if (smartInvestPage) {
+    smartInvestPage.classList.add("hidden");
+}
 
     updateActiveNavigation("analyticsNav");
 
@@ -2478,6 +3371,12 @@ function showTransactions() {
         transactionsPage.classList.remove("hidden");
 
     }
+    const smartInvestPage =
+    document.getElementById("smartInvestPage");
+
+if (smartInvestPage) {
+    smartInvestPage.classList.add("hidden");
+}
 
     updateActiveNavigation("transactionsNav");
 
@@ -2599,6 +3498,10 @@ async function loadAnalytics() {
                 data.savings
             )
         );
+        updateSavingsRate(
+    data.total_income,
+    data.savings
+);
 
         updateIncomeExpenseChart(
             data.monthly_income || [],
@@ -2607,6 +3510,9 @@ async function loadAnalytics() {
 
         updateCategoryAnalyticsChart(
             data.expense_categories || []
+        );
+        updateMonthlyComparison(
+             data.monthly_comparison
         );
 
     } catch (error) {
@@ -2623,7 +3529,99 @@ async function loadAnalytics() {
     }
 
 }
+/* =========================
+   SAVINGS RATE
+========================= */
 
+function updateSavingsRate(
+    totalIncome,
+    savings
+) {
+
+    const income =
+        Number(totalIncome || 0);
+
+    const saved =
+        Number(savings || 0);
+
+
+    let savingsRate = 0;
+
+
+    if (income > 0) {
+
+        savingsRate =
+            (saved / income) * 100;
+
+    }
+
+
+    savingsRate =
+        Math.round(
+            savingsRate * 10
+        ) / 10;
+
+
+    setText(
+        "analyticsSavingsRate",
+        `${savingsRate}%`
+    );
+
+
+    const message =
+        document.getElementById(
+            "savingsRateMessage"
+        );
+
+
+    if (!message) {
+        return;
+    }
+
+
+    if (income <= 0) {
+
+        message.textContent =
+            "Add income to calculate your savings rate";
+
+    }
+
+    else if (savingsRate < 0) {
+
+        message.textContent =
+            "Your expenses are higher than your income";
+
+    }
+
+    else if (savingsRate === 0) {
+
+        message.textContent =
+            "No savings recorded this month";
+
+    }
+
+    else if (savingsRate < 20) {
+
+        message.textContent =
+            "You're saving, but there's room to improve";
+
+    }
+
+    else if (savingsRate < 40) {
+
+        message.textContent =
+            "Good progress — keep building your savings";
+
+    }
+
+    else {
+
+        message.textContent =
+            "Excellent savings performance this month";
+
+    }
+
+}
 
 /* =========================
    INCOME VS EXPENSE CHART
@@ -2957,6 +3955,340 @@ function updateCategoryAnalyticsChart(
         );
 
 }
+/* =========================
+   MONTHLY COMPARISON
+========================= */
+
+function updateMonthlyComparison(comparison) {
+
+    if (!comparison) {
+        return;
+    }
+
+    const currentExpenses =
+        Number(comparison.current_expenses || 0);
+
+    const previousExpenses =
+        Number(comparison.previous_expenses || 0);
+
+    const difference =
+        Number(comparison.difference || 0);
+
+    const percentage =
+        comparison.percentage_change;
+
+
+    setText(
+        "comparisonCurrentExpenses",
+        formatCurrency(currentExpenses)
+    );
+
+    setText(
+        "comparisonPreviousExpenses",
+        formatCurrency(previousExpenses)
+    );
+
+
+    /* MONTH NAMES */
+
+    setText(
+        "comparisonCurrentMonth",
+        formatMonthName(
+            comparison.current_month
+        )
+    );
+
+    setText(
+        "comparisonPreviousMonth",
+        formatMonthName(
+            comparison.previous_month
+        )
+    );
+
+
+    /* DIFFERENCE */
+
+    setText(
+        "comparisonDifference",
+        formatCurrency(
+            Math.abs(difference)
+        )
+    );
+
+
+    const message =
+        document.getElementById(
+            "comparisonMessage"
+        );
+
+    const badge =
+        document.getElementById(
+            "monthlyChangeBadge"
+        );
+
+
+    if (difference > 0) {
+
+        if (message) {
+            message.textContent =
+                "You spent more than last month";
+        }
+
+        if (badge) {
+
+            badge.textContent =
+                percentage === null
+                    ? "↑ Increased"
+                    : `↑ ${Math.abs(percentage)}%`;
+
+            badge.classList.remove(
+                "decrease",
+                "neutral"
+            );
+
+            badge.classList.add(
+                "increase"
+            );
+
+        }
+
+    }
+
+    else if (difference < 0) {
+
+        if (message) {
+            message.textContent =
+                "Great! You spent less than last month";
+        }
+
+        if (badge) {
+
+            badge.textContent =
+                `↓ ${Math.abs(percentage || 0)}%`;
+
+            badge.classList.remove(
+                "increase",
+                "neutral"
+            );
+
+            badge.classList.add(
+                "decrease"
+            );
+
+        }
+
+    }
+
+    else {
+
+        if (message) {
+            message.textContent =
+                "Your spending stayed the same";
+        }
+
+        if (badge) {
+
+            badge.textContent =
+                "0%";
+
+            badge.classList.remove(
+                "increase",
+                "decrease"
+            );
+
+            badge.classList.add(
+                "neutral"
+            );
+
+        }
+
+    }
+
+
+    updateMonthlyComparisonChart(
+        comparison
+    );
+
+}
+function formatMonthName(month) {
+
+    if (!month) {
+        return "—";
+    }
+
+    const parts =
+        month.split("-");
+
+    if (parts.length !== 2) {
+        return month;
+    }
+
+    const year =
+        Number(parts[0]);
+
+    const monthNumber =
+        Number(parts[1]);
+
+
+    const date =
+        new Date(
+            year,
+            monthNumber - 1,
+            1
+        );
+
+
+    return date.toLocaleDateString(
+        "en-IN",
+        {
+            month: "long",
+            year: "numeric"
+        }
+    );
+
+}
+function updateMonthlyComparisonChart(
+    comparison
+) {
+
+    const canvas =
+        document.getElementById(
+            "monthlyComparisonChart"
+        );
+
+    if (!canvas || !comparison) {
+        return;
+    }
+
+
+    if (monthlyComparisonChart) {
+
+        monthlyComparisonChart.destroy();
+
+    }
+
+
+    const previousExpenses =
+        Number(
+            comparison.previous_expenses || 0
+        );
+
+    const currentExpenses =
+        Number(
+            comparison.current_expenses || 0
+        );
+
+
+    monthlyComparisonChart =
+        new Chart(
+            canvas,
+            {
+
+                type: "bar",
+
+                data: {
+
+                    labels: [
+                        formatMonthName(
+                            comparison.previous_month
+                        ),
+
+                        formatMonthName(
+                            comparison.current_month
+                        )
+                    ],
+
+                    datasets: [
+
+                        {
+
+                            label: "Expenses",
+
+                            data: [
+                                previousExpenses,
+                                currentExpenses
+                            ],
+
+                            backgroundColor: [
+                                "rgba(161,109,255,0.75)",
+                                "rgba(109,124,255,0.85)"
+                            ],
+
+                            borderRadius: 10,
+
+                            borderSkipped: false
+
+                        }
+
+                    ]
+
+                },
+
+                options: {
+
+                    responsive: true,
+
+                    maintainAspectRatio: false,
+
+                    plugins: {
+
+                        legend: {
+                            display: false
+                        }
+
+                    },
+
+                    scales: {
+
+                        x: {
+
+                            grid: {
+                                display: false
+                            },
+
+                            ticks: {
+                                color: "#9ba3bd"
+                            }
+
+                        },
+
+                        y: {
+
+                            beginAtZero: true,
+
+                            ticks: {
+
+                                color: "#9ba3bd",
+
+                                callback: function(value) {
+
+                                    return "₹" +
+                                        Number(value)
+                                            .toLocaleString(
+                                                "en-IN"
+                                            );
+
+                                }
+
+                            },
+
+                            grid: {
+
+                                color:
+                                    "rgba(255,255,255,0.05)"
+
+                            }
+
+                        }
+
+                    }
+
+                }
+
+            }
+        );
+
+}
 
 /* =========================
    MODALS
@@ -3105,6 +4437,7 @@ function logout() {
     expensesData = [];
 
     editingExpenseId = null;
+    watchlistData = [];
 
     if (expenseChart) {
 
@@ -3194,93 +4527,203 @@ function exportTransactions() {
         document.getElementById("exportCategory")
         ?.value;
 
+    exportTransactionsData(
+        format,
+        month,
+        category
+    );
 
-    let exportData =
-        [...transactionsData];
+}
 
 
-    /* FILTER BY MONTH */
+async function exportTransactionsData(
+    format,
+    month,
+    category
+) {
 
-    if (month) {
+    try {
 
-        exportData =
-            exportData.filter(
-                transaction => {
+        let expenseUrl =
+            `${API_URL}/api/expenses/`;
 
-                    const transactionDate =
-                        new Date(
-                            transaction.created_at ||
-                            transaction.date
-                        );
+        let incomeUrl =
+            `${API_URL}/api/income/`;
 
-                    if (
-                        Number.isNaN(
-                            transactionDate.getTime()
-                        )
-                    ) {
 
-                        return false;
+        /* =========================
+           FILTER BY MONTH
+        ========================= */
 
+        if (month) {
+
+            const monthParam =
+                `month=${encodeURIComponent(month)}`;
+
+            expenseUrl +=
+                `?${monthParam}`;
+
+            incomeUrl +=
+                `?${monthParam}`;
+
+        }
+
+
+        /* =========================
+           FETCH FRESH DATA
+        ========================= */
+
+        const results =
+            await Promise.all([
+
+                fetch(
+                    expenseUrl,
+                    {
+                        headers:
+                            authHeaders()
                     }
+                ),
 
-                    const transactionMonth =
-                        `${transactionDate.getFullYear()}-${String(
-                            transactionDate.getMonth() + 1
-                        ).padStart(2, "0")}`;
+                fetch(
+                    incomeUrl,
+                    {
+                        headers:
+                            authHeaders()
+                    }
+                )
 
-                    return (
-                        transactionMonth ===
-                        month
-                    );
+            ]);
 
-                }
+
+        let expenses = [];
+        let incomes = [];
+
+
+        if (results[0].ok) {
+
+            const expenseData =
+                await results[0].json();
+
+            expenses =
+                Array.isArray(expenseData)
+                    ? expenseData.map(
+                        expense => ({
+
+                            ...expense,
+
+                            transactionType:
+                                "expense"
+
+                        })
+                    )
+                    : [];
+
+        }
+
+
+        if (results[1].ok) {
+
+            const incomeData =
+                await results[1].json();
+
+            incomes =
+                Array.isArray(incomeData)
+                    ? incomeData.map(
+                        income => ({
+
+                            ...income,
+
+                            transactionType:
+                                "income"
+
+                        })
+                    )
+                    : [];
+
+        }
+
+
+        /* =========================
+           COMBINE DATA
+        ========================= */
+
+        let exportData = [
+
+            ...incomes,
+
+            ...expenses
+
+        ];
+
+
+        /* =========================
+           FILTER CATEGORY
+        ========================= */
+
+        if (
+            category &&
+            category !== "all"
+        ) {
+
+            exportData =
+                exportData.filter(
+                    transaction =>
+
+                        transaction.category ===
+                        category
+
+                );
+
+        }
+
+
+        /* =========================
+           CHECK DATA
+        ========================= */
+
+        if (!exportData.length) {
+
+            showToast(
+                "No transactions found for export"
             );
 
-    }
+            return;
+
+        }
 
 
-    /* FILTER BY CATEGORY */
+        /* =========================
+           EXPORT
+        ========================= */
 
-    if (
-        category &&
-        category !== "all"
-    ) {
+        if (format === "csv") {
 
-        exportData =
-            exportData.filter(
-                transaction =>
-                    transaction.category ===
-                    category
-            );
+            exportToCSV(exportData);
 
-    }
+        }
+
+        else if (format === "pdf") {
+
+            exportToPDF(exportData);
+
+        }
 
 
-    if (!exportData.length) {
+        closeExportModal();
 
-        showToast(
-            "No transactions found for export"
+
+    } catch (error) {
+
+        console.error(
+            "Export error:",
+            error
         );
 
-        return;
+        showToast(
+            "Failed to load transactions for export"
+        );
 
     }
-
-
-    if (format === "csv") {
-
-        exportToCSV(exportData);
-
-    }
-
-    else if (format === "pdf") {
-
-        exportToPDF(exportData);
-
-    }
-
-
-    closeExportModal();
 
 }
 /* =========================
