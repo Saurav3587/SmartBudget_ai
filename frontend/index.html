@@ -1529,12 +1529,27 @@
                 Asset Name
             </label>
 
-            <input
-                type="text"
-                id="watchlistAssetName"
-                placeholder="Example: NIFTY 50 ETF"
-                maxlength="80"
-            >
+            <div class="asset-search-wrapper">
+
+    <input
+        type="text"
+        id="watchlistAssetName"
+        placeholder="Search stock, ETF or index..."
+        maxlength="80"
+        autocomplete="off"
+        oninput="handleAssetSearch()"
+    >
+
+    <div
+        id="assetSearchResults"
+        class="asset-search-results hidden"
+    ></div>
+
+</div>
+<input
+    type="hidden"
+    id="watchlistAssetSymbol"
+>
 
         </div>
 

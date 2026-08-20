@@ -22,102 +22,82 @@ router = APIRouter(
 )
 
 
-FINNHUB_API_KEY = os.getenv(
-    "FINNHUB_API_KEY"
+ALPHA_VANTAGE_API_KEY = os.getenv(
+    "ALPHA_VANTAGE_API_KEY"
 )
 
 
+ALPHA_VANTAGE_URL = (
+    "https://www.alphavantage.co/query"
+)
+
+
+# =========================================================
+# CHECK API KEY
+# =========================================================
+
 def check_api_key():
 
-    if not FINNHUB_API_KEY:
+    if not ALPHA_VANTAGE_API_KEY:
 
         raise HTTPException(
             status_code=500,
-            detail="Finnhub API key is not configured"
+            detail="Alpha Vantage API key is not configured"
         )
 
 
 # =========================================================
-# SEARCH ASSETS
+# ALPHA VANTAGE REQUEST
 # =========================================================
 
-@router.get("/search")
-def search_assets(
-    q: str = Query(
-        ...,
-        min_length=2
-    ),
-    current_user: dict = Depends(
-        get_current_user
-    )
-):
+def alpha_request(params: dict):
 
     check_api_key()
+
+    params["apikey"] = (
+        ALPHA_VANTAGE_API_KEY
+    )
 
     try:
 
         response = requests.get(
-            "https://finnhub.io/api/v1/search",
-            params={
-                "q": q,
-                "token": FINNHUB_API_KEY
-            },
-            timeout=10
+            ALPHA_VANTAGE_URL,
+            params=params,
+            timeout=15
         )
 
-
-        if response.status_code == 429:
-
-            raise HTTPException(
-                status_code=429,
-                detail="Finnhub rate limit reached"
-            )
-
-
         response.raise_for_status()
-
 
         data = response.json()
 
 
-        results = []
+        # API limit message
+        if "Note" in data:
+
+            raise HTTPException(
+                status_code=429,
+                detail="Alpha Vantage API limit reached"
+            )
 
 
-        for item in data.get(
-            "result",
-            []
-        )[:10]:
+        # API information/error
+        if "Information" in data:
 
-            results.append({
-
-                "symbol":
-                    item.get(
-                        "symbol",
-                        ""
-                    ),
-
-                "name":
-                    item.get(
-                        "description",
-                        item.get(
-                            "symbol",
-                            ""
-                        )
-                    ),
-
-                "type":
-                    item.get(
-                        "type",
-                        ""
-                    ),
-
-                "exchange":
-                    ""
-
-            })
+            raise HTTPException(
+                status_code=429,
+                detail=data["Information"]
+            )
 
 
-        return results
+        if "Error Message" in data:
+
+            raise HTTPException(
+                status_code=404,
+                detail="Market data not found"
+            )
+
+
+        return data
 
 
     except HTTPException:
@@ -127,7 +107,7 @@ def search_assets(
     except requests.RequestException as error:
 
         print(
-            "Finnhub search error:",
+            "Alpha Vantage error:",
             error
         )
 
@@ -136,9 +116,78 @@ def search_assets(
             detail="Unable to connect to market data provider"
         )
 
+# =========================================================
+# SEARCH ASSETS
+# =========================================================
+
+@router.get("/search")
+def search_assets(
+    q: str = Query(..., min_length=2),
+    current_user: dict = Depends(get_current_user)
+):
+
+    query = q.strip()
+
+    if not query:
+        return []
+
+    data = alpha_request({
+        "function": "SYMBOL_SEARCH",
+        "keywords": query
+    })
+
+    # Debug temporarily
+    print("ALPHA SEARCH RESPONSE:", data)
+
+    matches = data.get(
+        "bestMatches",
+        []
+    )
+
+    results = []
+
+    for item in matches:
+
+        symbol = (
+            item.get("1. symbol")
+            or ""
+        )
+
+        name = (
+            item.get("2. name")
+            or symbol
+        )
+
+        asset_type = (
+            item.get("3. type")
+            or "Stock"
+        )
+
+        region = (
+            item.get("4. region")
+            or ""
+        )
+
+        currency = (
+            item.get("8. currency")
+            or ""
+        )
+
+        if not symbol:
+            continue
+
+        results.append({
+            "symbol": symbol,
+            "name": name,
+            "type": asset_type,
+            "region": region,
+            "currency": currency
+        })
+
+    return results[:10]
 
 # =========================================================
-# MARKET QUOTE
+# QUOTE
 # =========================================================
 
 @router.get("/quote")
@@ -152,157 +201,141 @@ def get_quote(
     )
 ):
 
-    check_api_key()
+    data = alpha_request({
+
+        "function":
+            "GLOBAL_QUOTE",
+
+        "symbol":
+            symbol.strip()
+
+    })
+
+
+    quote = data.get(
+        "Global Quote",
+        {}
+    )
+
+
+    if not quote:
+
+        raise HTTPException(
+            status_code=404,
+            detail="Market data not found for this symbol"
+        )
+
+
+    price = float(
+        quote.get(
+            "05. price",
+            0
+        ) or 0
+    )
+
+
+    previous_close = float(
+        quote.get(
+            "08. previous close",
+            0
+        ) or 0
+    )
+
+
+    change = float(
+        quote.get(
+            "09. change",
+            0
+        ) or 0
+    )
+
+
+    percent_text = (
+        quote.get(
+            "10. change percent",
+            "0%"
+        )
+        .replace(
+            "%",
+            ""
+        )
+    )
+
 
     try:
 
-        response = requests.get(
-            "https://finnhub.io/api/v1/quote",
-            params={
-                "symbol":
-                    symbol.upper(),
-
-                "token":
-                    FINNHUB_API_KEY
-            },
-            timeout=10
-        )
-
-
-        if response.status_code == 429:
-
-            raise HTTPException(
-                status_code=429,
-                detail="Finnhub rate limit reached"
-            )
-
-
-        response.raise_for_status()
-
-
-        data =response.json()
-
-
-        current_price =float(
-                data.get(
-                    "c",
-                    0
-                ) or 0
-            )
-
-
-        previous_close = float(
-                data.get(
-                    "pc",
-                    0
-                ) or 0
-            )
-
-
-        if (
-            current_price == 0 and
-            previous_close == 0
-        ):
-
-            raise HTTPException(
-                status_code=404,
-                detail="Market data not found for this symbol"
-            )
-
-
-        change = float(
-                data.get(
-                    "d",
-                    0
-                ) or 0
-            )
-
-
         change_percent = float(
-                data.get(
-                    "dp",
-                    0
-                ) or 0
+            percent_text
+        )
+
+    except ValueError:
+
+        change_percent = 0.0
+
+
+    return {
+
+        "symbol":
+            quote.get(
+                "01. symbol",
+                symbol
+            ),
+
+        "price":
+            round(
+                price,
+                2
+            ),
+
+        "previous_close":
+            round(
+                previous_close,
+                2
+            ),
+
+        "change":
+            round(
+                change,
+                2
+            ),
+
+        "change_percent":
+            round(
+                change_percent,
+                2
+            ),
+
+        "open":
+            round(
+                float(
+                    quote.get(
+                        "02. open",
+                        0
+                    ) or 0
+                ),
+                2
+            ),
+
+        "high":
+            round(
+                float(
+                    quote.get(
+                        "03. high",
+                        0
+                    ) or 0
+                ),
+                2
+            ),
+
+        "low":
+            round(
+                float(
+                    quote.get(
+                        "04. low",
+                        0
+                    ) or 0
+                ),
+                2
             )
 
-
-        return {
-
-            "symbol":
-                symbol.upper(),
-
-            "price":
-                round(
-                    current_price,
-                    2
-                ),
-
-            "previous_close":
-                round(
-                    previous_close,
-                    2
-                ),
-
-            "change":
-                round(
-                    change,
-                    2
-                ),
-
-            "change_percent":
-                round(
-                    change_percent,
-                    2
-                ),
-
-            "high":
-                round(
-                    float(
-                        data.get(
-                            "h",
-                            0
-                        ) or 0
-                    ),
-                    2
-                ),
-
-            "low":
-                round(
-                    float(
-                        data.get(
-                            "l",
-                            0
-                        ) or 0
-                    ),
-                    2
-                ),
-
-            "open":
-                round(
-                    float(
-                        data.get(
-                            "o",
-                            0
-                        ) or 0
-                    ),
-                    2
-                )
-
-        }
-
-
-    except HTTPException:
-        raise
-
-
-    except requests.RequestException as error:
-
-        print(
-            "Finnhub quote error:",
-            error
-        )
-
-        raise HTTPException(
-            status_code=502,
-            detail="Unable to connect to market data provider"
-        )
+    }

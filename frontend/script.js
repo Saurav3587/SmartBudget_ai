@@ -21,6 +21,10 @@ let selectedRiskProfile = "balanced";
 let editingExpenseId = null;
 let expensesData = [];
 let watchlistData = [];
+let assetSearchTimer = null;
+let marketSearchResults = [];
+
+let selectedAsset = null;
 
 /* =========================
    INITIALIZATION
@@ -212,6 +216,7 @@ async function loadWatchlist() {
 
 
         renderWatchlist();
+        await loadWatchlistMarketData();
 
     } catch (error) {
 
@@ -228,6 +233,258 @@ async function loadWatchlist() {
 
 }
 
+/* =========================================================
+   MARKET ASSET SEARCH
+========================================================= */
+/* =========================
+   HANDLE SEARCH INPUT
+========================= */
+
+function handleAssetSearch() {
+
+    const input =
+        document.getElementById("watchlistAssetName");
+
+    const query =
+        input ? input.value.trim() : "";
+
+    clearTimeout(assetSearchTimer);
+
+    if (query.length < 2) {
+
+        hideAssetSearchResults();
+
+        return;
+    }
+
+    assetSearchTimer = setTimeout(() => {
+
+        searchMarketAssets(query);
+
+    }, 400);
+
+}
+
+
+/* =========================
+   SEARCH MARKET
+========================= */
+
+async function searchMarketAssets(query) {
+
+    const container =
+        document.getElementById("assetSearchResults");
+
+    if (!container) {
+        return;
+    }
+
+    container.classList.remove("hidden");
+
+    container.innerHTML = `
+        <div class="asset-search-loading">
+            Searching...
+        </div>
+    `;
+
+    try {
+
+        const response = await fetch(
+            `${API_URL}/api/market/search?q=${encodeURIComponent(query)}`,
+            {
+                method: "GET",
+                headers: authHeaders()
+            }
+        );
+
+        const data = await response.json();
+
+        console.log(
+            "Market search response:",
+            data
+        );
+
+        if (!response.ok) {
+
+            throw new Error(
+                data.detail ||
+                "Unable to search assets"
+            );
+
+        }
+
+        marketSearchResults =
+            Array.isArray(data)
+                ? data
+                : [];
+
+        renderAssetSearchResults();
+
+    } catch (error) {
+
+        console.error(
+            "Asset search error:",
+            error
+        );
+
+        marketSearchResults = [];
+
+        container.innerHTML = `
+            <div class="asset-search-empty">
+                ${escapeHtml(
+                    error.message ||
+                    "Unable to search assets"
+                )}
+            </div>
+        `;
+
+    }
+
+}
+
+
+/* =========================
+   RENDER RESULTS
+========================= */
+
+function renderAssetSearchResults() {
+
+    const container =
+        document.getElementById("assetSearchResults");
+
+    if (!container) {
+        return;
+    }
+
+    if (!marketSearchResults.length) {
+
+        container.innerHTML = `
+            <div class="asset-search-empty">
+                No assets found
+            </div>
+        `;
+
+        return;
+    }
+
+    container.innerHTML =
+        marketSearchResults
+            .map((item, index) => `
+
+                <button
+                    type="button"
+                    class="asset-search-result"
+                    onclick="selectAssetSearchResult(${index})"
+                >
+
+                    <div class="asset-result-main">
+
+                        <strong>
+                            ${escapeHtml(item.symbol || "")}
+                        </strong>
+
+                        <span>
+                            ${escapeHtml(item.name || "")}
+                        </span>
+
+                    </div>
+
+                    <div class="asset-result-meta">
+
+                        <span>
+                            ${escapeHtml(item.exchange || "Market")}
+                        </span>
+
+                        <span>
+                            ${escapeHtml(item.type || "")}
+                        </span>
+
+                    </div>
+
+                </button>
+
+            `)
+            .join("");
+
+}
+
+
+/* =========================
+   SELECT SEARCH RESULT
+========================= */
+
+function selectAssetSearchResult(index) {
+
+    const asset =
+        marketSearchResults[index];
+
+    if (!asset) {
+        return;
+    }
+
+    const nameInput =
+        document.getElementById(
+            "watchlistAssetName"
+        );
+
+    const symbolInput =
+        document.getElementById(
+            "watchlistAssetSymbol"
+        );
+
+    const typeInput =
+        document.getElementById(
+            "watchlistAssetType"
+        );
+
+
+    if (nameInput) {
+
+        nameInput.value =
+            asset.name;
+
+    }
+
+
+    if (symbolInput) {
+
+        symbolInput.value =
+            asset.symbol;
+
+    }
+
+
+    if (typeInput) {
+
+        typeInput.value =
+            "Stock";
+
+    }
+
+
+    hideAssetSearchResults();
+
+}
+
+
+/* =========================
+   HIDE RESULTS
+========================= */
+
+function hideAssetSearchResults() {
+
+    const container =
+        document.getElementById("assetSearchResults");
+
+    if (!container) {
+        return;
+    }
+
+    container.classList.add("hidden");
+
+    container.innerHTML = "";
+
+}
 
 /* =========================
    ADD WATCHLIST ITEM
@@ -238,6 +495,11 @@ async function addWatchlistItem() {
     const nameInput =
         document.getElementById(
             "watchlistAssetName"
+        );
+
+    const symbolInput =
+        document.getElementById(
+            "watchlistAssetSymbol"
         );
 
     const typeInput =
@@ -251,21 +513,41 @@ async function addWatchlistItem() {
             ? nameInput.value.trim()
             : "";
 
+    const assetSymbol =
+        symbolInput
+            ? symbolInput.value.trim()
+            : "";
 
     const assetType =
         typeInput
             ? typeInput.value
-            : "Other";
+            : "Stock";
 
 
     if (!assetName) {
 
         showToast(
-            "Please enter an asset name"
+            "Please search for an asset"
         );
 
         return;
     }
+
+
+    if (!assetSymbol) {
+
+        showToast(
+            "Please select an asset from the search results"
+        );
+
+        return;
+    }
+
+    console.log("ADDING WATCHLIST:", {
+    assetName,
+    assetSymbol,
+    assetType
+});
 
 
     try {
@@ -280,11 +562,16 @@ async function addWatchlistItem() {
 
                 body:
                     JSON.stringify({
+
                         asset_name:
                             assetName,
 
+                        asset_symbol:
+                            assetSymbol,
+
                         asset_type:
                             assetType
+
                     })
             }
         );
@@ -317,8 +604,10 @@ async function addWatchlistItem() {
         }
 
 
-        if (nameInput) {
-            nameInput.value = "";
+        nameInput.value = "";
+
+        if (symbolInput) {
+            symbolInput.value = "";
         }
 
 
@@ -328,6 +617,7 @@ async function addWatchlistItem() {
 
 
         await loadWatchlist();
+
 
     } catch (error) {
 
@@ -459,7 +749,10 @@ function renderWatchlist() {
         watchlistData
             .map(item => `
 
-                <div class="watchlist-item">
+                <div
+                    class="watchlist-item"
+                    id="watchlistItem-${item.id}"
+                >
 
                     <div class="watchlist-item-left">
 
@@ -472,12 +765,13 @@ function renderWatchlist() {
                         </div>
 
 
-                        <div>
+                        <div class="watchlist-main-info">
 
                             <h3>
                                 ${escapeHtml(
-                                    item.asset_name
-                                )}
+    item.asset_symbol ||
+    item.asset_name
+)}
                             </h3>
 
                             <p>
@@ -486,7 +780,42 @@ function renderWatchlist() {
                                 )}
                             </p>
 
+                            <span
+                                class="watchlist-symbol"
+                                id="watchlistSymbol-${item.id}"
+                            >
+                                ${escapeHtml(
+                                    item.asset_name
+                                )}
+                            </span>
+
                         </div>
+
+                    </div>
+
+
+                    <div class="watchlist-market-info">
+
+                        <strong
+                            class="watchlist-price"
+                            id="watchlistPrice-${item.id}"
+                        >
+                            Loading...
+                        </strong>
+
+                        <span
+                            class="watchlist-change"
+                            id="watchlistChange-${item.id}"
+                        >
+                            Fetching market data
+                        </span>
+
+                        <small
+                            class="watchlist-exchange"
+                            id="watchlistExchange-${item.id}"
+                        >
+                            —
+                        </small>
 
                     </div>
 
@@ -506,6 +835,247 @@ function renderWatchlist() {
 
 }
 
+/* =========================
+   LOAD WATCHLIST MARKET DATA
+========================= */
+
+async function loadWatchlistMarketData() {
+
+    if (!watchlistData.length) {
+        return;
+    }
+
+
+    const requests =
+        watchlistData.map(
+            item =>
+                loadSingleWatchlistQuote(item)
+        );
+
+
+    await Promise.allSettled(
+        requests
+    );
+
+}
+
+/* =========================
+   LOAD SINGLE MARKET QUOTE
+========================= */
+
+async function loadSingleWatchlistQuote(item) {
+
+    const priceElement =
+        document.getElementById(
+            `watchlistPrice-${item.id}`
+        );
+
+    const changeElement =
+        document.getElementById(
+            `watchlistChange-${item.id}`
+        );
+
+    const exchangeElement =
+        document.getElementById(
+            `watchlistExchange-${item.id}`
+        );
+
+    const symbolElement =
+        document.getElementById(
+            `watchlistSymbol-${item.id}`
+        );
+
+    try {
+
+        const response =
+    await fetch(
+        `${API_URL}/api/market/quote?symbol=${encodeURIComponent(
+            item.asset_symbol
+        )}`,
+        {
+            headers:
+                authHeaders()
+        }
+    );
+
+        const data =
+            await response.json();
+
+        if (!response.ok) {
+
+            throw new Error(
+                data.detail ||
+                "Market data unavailable"
+            );
+
+        }
+
+
+        if (symbolElement) {
+
+            symbolElement.textContent =
+                data.symbol ||
+                item.asset_name;
+
+        }
+
+
+        if (priceElement) {
+
+            priceElement.textContent =
+                Number(
+                    data.price || 0
+                ).toLocaleString(
+                    "en-IN",
+                    {
+                        maximumFractionDigits: 2
+                    }
+                );
+
+        }
+
+
+        if (changeElement) {
+
+            const change =
+                Number(
+                    data.change || 0
+                );
+
+            const percent =
+                Number(
+                    data.change_percent || 0
+                );
+
+            const sign =
+                change > 0
+                    ? "+"
+                    : "";
+
+            changeElement.textContent =
+                `${sign}${change.toFixed(2)} (${sign}${percent.toFixed(2)}%)`;
+
+            changeElement.classList.remove(
+                "positive",
+                "negative",
+                "neutral"
+            );
+
+            if (change > 0) {
+
+                changeElement.classList.add(
+                    "positive"
+                );
+
+            } else if (change < 0) {
+
+                changeElement.classList.add(
+                    "negative"
+                );
+
+            } else {
+
+                changeElement.classList.add(
+                    "neutral"
+                );
+
+            }
+
+        }
+
+
+        if (exchangeElement) {
+
+            exchangeElement.textContent =
+                data.name ||
+                data.symbol ||
+                "Market";
+
+        }
+
+    } catch (error) {
+
+        console.error(
+            `Quote error for ${item.asset_name}:`,
+            error
+        );
+
+        if (priceElement) {
+
+            priceElement.textContent =
+                "Unavailable";
+
+        }
+
+        if (changeElement) {
+
+            changeElement.textContent =
+                "Check market data";
+
+        }
+
+    }
+
+}
+
+function formatMarketPrice(
+    value,
+    currency
+) {
+
+    const amount =
+        Number(value || 0);
+
+
+    if (
+        currency === "INR"
+    ) {
+
+        return new Intl.NumberFormat(
+            "en-IN",
+            {
+                style: "currency",
+                currency: "INR",
+                maximumFractionDigits: 2
+            }
+        ).format(amount);
+
+    }
+
+
+    if (
+        currency === "USD"
+    ) {
+
+        return new Intl.NumberFormat(
+            "en-US",
+            {
+                style: "currency",
+                currency: "USD",
+                maximumFractionDigits: 2
+            }
+        ).format(amount);
+
+    }
+
+
+    return `${amount.toLocaleString()} ${currency || ""}`;
+
+}
+
+
+function formatMarketNumber(value) {
+
+    return Number(
+        value || 0
+    ).toLocaleString(
+        "en-IN",
+        {
+            maximumFractionDigits: 2
+        }
+    );
+
+}
 
 /* =========================
    WATCHLIST ICON

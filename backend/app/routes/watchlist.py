@@ -20,6 +20,7 @@ router = APIRouter(
 class WatchlistCreate(BaseModel):
     asset_name: str
     asset_type: str
+    asset_symbol: str
 
 
 # =========================================================
@@ -50,6 +51,7 @@ def get_watchlist(
             "id": item.id,
             "asset_name": item.asset_name,
             "asset_type": item.asset_type,
+            "asset_symbol": item.asset_symbol,
             "created_at": item.created_at
         }
         for item in items
@@ -103,7 +105,8 @@ def add_watchlist_item(
     new_item = WatchlistItem(
         user_id=user_id,
         asset_name=asset_name,
-        asset_type=asset_type
+        asset_type=asset_type,
+        asset_symbol=data.asset_symbol.strip(),
     )
 
     db.add(new_item)
@@ -116,6 +119,7 @@ def add_watchlist_item(
             "id": new_item.id,
             "asset_name": new_item.asset_name,
             "asset_type": new_item.asset_type,
+            "asset_symbol": new_item.asset_symbol,
             "created_at": new_item.created_at
         }
     }

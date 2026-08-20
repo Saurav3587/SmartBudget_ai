@@ -126,6 +126,11 @@ class WatchlistItem(Base):
         String(50),
         nullable=False
     )
+    
+    asset_symbol = Column(
+    String(50),
+    nullable=True
+)
 
     created_at = Column(
         DateTime(timezone=True),
