@@ -1,6 +1,3 @@
-import os
-import requests
-
 from fastapi import (
     APIRouter,
     Depends,
@@ -8,12 +5,9 @@ from fastapi import (
     Query
 )
 
-from dotenv import load_dotenv
+import yfinance as yf
 
 from ..security import get_current_user
-
-
-load_dotenv()
 
 
 router = APIRouter(
@@ -21,100 +15,6 @@ router = APIRouter(
     tags=["Market"]
 )
 
-
-ALPHA_VANTAGE_API_KEY = os.getenv(
-    "ALPHA_VANTAGE_API_KEY"
-)
-
-
-ALPHA_VANTAGE_URL = (
-    "https://www.alphavantage.co/query"
-)
-
-
-# =========================================================
-# CHECK API KEY
-# =========================================================
-
-def check_api_key():
-
-    if not ALPHA_VANTAGE_API_KEY:
-
-        raise HTTPException(
-            status_code=500,
-            detail="Alpha Vantage API key is not configured"
-        )
-
-
-# =========================================================
-# ALPHA VANTAGE REQUEST
-# =========================================================
-
-def alpha_request(params: dict):
-
-    check_api_key()
-
-    params["apikey"] = (
-        ALPHA_VANTAGE_API_KEY
-    )
-
-    try:
-
-        response = requests.get(
-            ALPHA_VANTAGE_URL,
-            params=params,
-            timeout=15
-        )
-
-        response.raise_for_status()
-
-        data = response.json()
-
-
-        # API limit message
-        if "Note" in data:
-
-            raise HTTPException(
-                status_code=429,
-                detail="Alpha Vantage API limit reached"
-            )
-
-
-        # API information/error
-        if "Information" in data:
-
-            raise HTTPException(
-                status_code=429,
-                detail=data["Information"]
-            )
-
-
-        if "Error Message" in data:
-
-            raise HTTPException(
-                status_code=404,
-                detail="Market data not found"
-            )
-
-
-        return data
-
-
-    except HTTPException:
-        raise
-
-
-    except requests.RequestException as error:
-
-        print(
-            "Alpha Vantage error:",
-            error
-        )
-
-        raise HTTPException(
-            status_code=502,
-            detail="Unable to connect to market data provider"
-        )
 
 # =========================================================
 # SEARCH ASSETS
@@ -126,65 +26,112 @@ def search_assets(
     current_user: dict = Depends(get_current_user)
 ):
 
-    query = q.strip()
+    try:
 
-    if not query:
-        return []
+        query = q.strip()
 
-    data = alpha_request({
-        "function": "SYMBOL_SEARCH",
-        "keywords": query
-    })
+        if not query:
+            return []
 
-    # Debug temporarily
-    print("ALPHA SEARCH RESPONSE:", data)
-
-    matches = data.get(
-        "bestMatches",
-        []
-    )
-
-    results = []
-
-    for item in matches:
-
-        symbol = (
-            item.get("1. symbol")
-            or ""
+        search = yf.Search(
+            query,
+            max_results=20,
+            news_count=0
         )
 
-        name = (
-            item.get("2. name")
-            or symbol
+        quotes = search.quotes or []
+
+        indian_results = []
+        other_results = []
+
+
+        for item in quotes:
+
+            symbol = (
+                item.get("symbol")
+                or ""
+            )
+
+            if not symbol:
+                continue
+
+
+            name = (
+                item.get("longname")
+                or item.get("shortname")
+                or symbol
+            )
+
+
+            quote_type = (
+                item.get("quoteType")
+                or item.get("typeDisp")
+                or ""
+            )
+
+
+            exchange = (
+                item.get("exchange")
+                or item.get("exchDisp")
+                or ""
+            )
+
+
+            result = {
+                "symbol": symbol,
+                "name": name,
+                "type": quote_type,
+                "exchange": exchange
+            }
+
+
+            symbol_upper = (
+                symbol.upper()
+            )
+
+            exchange_upper = (
+                str(exchange).upper()
+            )
+
+
+            # Indian NSE / BSE stocks first
+            if (
+                symbol_upper.endswith(".NS")
+                or symbol_upper.endswith(".BO")
+                or exchange_upper in {
+                    "NSI",
+                    "NSE",
+                    "BSE",
+                    "BOM"
+                }
+            ):
+
+                indian_results.append(
+                    result
+                )
+
+            else:
+
+                other_results.append(
+                    result
+                )
+
+
+        if indian_results:
+            return indian_results[:10]
+        return other_results[:10]
+
+    except Exception as error:
+
+        print(
+            "Market search error:",
+            error
         )
 
-        asset_type = (
-            item.get("3. type")
-            or "Stock"
+        raise HTTPException(
+            status_code=500,
+            detail="Unable to search assets"
         )
-
-        region = (
-            item.get("4. region")
-            or ""
-        )
-
-        currency = (
-            item.get("8. currency")
-            or ""
-        )
-
-        if not symbol:
-            continue
-
-        results.append({
-            "symbol": symbol,
-            "name": name,
-            "type": asset_type,
-            "region": region,
-            "currency": currency
-        })
-
-    return results[:10]
 
 # =========================================================
 # QUOTE
@@ -192,150 +139,568 @@ def search_assets(
 
 @router.get("/quote")
 def get_quote(
-    symbol: str = Query(
-        ...,
-        min_length=1
-    ),
-    current_user: dict = Depends(
-        get_current_user
-    )
+    symbol: str = Query(..., min_length=1),
+    current_user: dict = Depends(get_current_user)
 ):
-
-    data = alpha_request({
-
-        "function":
-            "GLOBAL_QUOTE",
-
-        "symbol":
-            symbol.strip()
-
-    })
-
-
-    quote = data.get(
-        "Global Quote",
-        {}
-    )
-
-
-    if not quote:
-
-        raise HTTPException(
-            status_code=404,
-            detail="Market data not found for this symbol"
-        )
-
-
-    price = float(
-        quote.get(
-            "05. price",
-            0
-        ) or 0
-    )
-
-
-    previous_close = float(
-        quote.get(
-            "08. previous close",
-            0
-        ) or 0
-    )
-
-
-    change = float(
-        quote.get(
-            "09. change",
-            0
-        ) or 0
-    )
-
-
-    percent_text = (
-        quote.get(
-            "10. change percent",
-            "0%"
-        )
-        .replace(
-            "%",
-            ""
-        )
-    )
-
 
     try:
 
-        change_percent = float(
-            percent_text
+        ticker = yf.Ticker(
+            symbol.strip()
         )
 
-    except ValueError:
+        history = ticker.history(
+            period="5d",
+            interval="1d"
+        )
 
-        change_percent = 0.0
+        if history.empty:
 
+            raise HTTPException(
+                status_code=404,
+                detail="Market data not found"
+            )
 
-    return {
+        current_price = float(
+            history["Close"].iloc[-1]
+        )
+        open_price = float(
+    history["Open"].iloc[-1]
+        )
 
-        "symbol":
-            quote.get(
-                "01. symbol",
-                symbol
+        high_price = float(
+    history["High"].iloc[-1]
+)
+
+        low_price = float(
+    history["Low"].iloc[-1]
+        )
+
+        if len(history) >= 2:
+
+            previous_close = float(
+                history["Close"].iloc[-2]
+            )
+
+        else:
+
+            previous_close = (
+                current_price
+            )
+
+        change = (
+            current_price -
+            previous_close
+        )
+
+        change_percent = 0
+
+        if previous_close != 0:
+
+            change_percent = (
+                change /
+                previous_close
+            ) * 100
+
+        try:
+
+            info = ticker.info or {}
+            fifty_two_week_high = info.get(
+                "fiftyTwoWeekHigh"
+            )
+
+            fifty_two_week_low = info.get(
+                "fiftyTwoWeekLow"
+            )
+
+            market_cap = info.get(
+                "marketCap"
+            )
+
+            pe_ratio = (
+                info.get("trailingPE")
+                or info.get("forwardPE")
+            )
+
+        except Exception:
+
+            info = {}
+            fifty_two_week_high = None
+            fifty_two_week_low = None
+            market_cap = None
+            pe_ratio = None
+
+        sector = info.get("sector")
+
+        industry = info.get("industry")
+
+        website = info.get("website")
+
+        business_summary = info.get(
+            "longBusinessSummary"
+        )
+
+        employees = info.get(
+            "fullTimeEmployees"
+        )
+
+        country = info.get("country")
+
+        city = info.get("city")
+
+        return {
+            "symbol": symbol.upper(),
+
+            "name": (
+                info.get("longName")
+                or info.get("shortName")
+                or symbol.upper()
             ),
 
-        "price":
-            round(
-                price,
+            "price": round(
+                current_price,
                 2
             ),
 
-        "previous_close":
-            round(
+            "previous_close": round(
                 previous_close,
                 2
             ),
 
-        "change":
-            round(
+            "change": round(
                 change,
                 2
             ),
 
-        "change_percent":
-            round(
+            "change_percent": round(
                 change_percent,
                 2
             ),
 
-        "open":
-            round(
-                float(
-                    quote.get(
-                        "02. open",
-                        0
-                    ) or 0
-                ),
-                2
+            "fifty_two_week_high": (
+                round(float(fifty_two_week_high), 2)
+                if fifty_two_week_high is not None
+                else None
             ),
 
-        "high":
-            round(
-                float(
-                    quote.get(
-                        "03. high",
-                        0
-                    ) or 0
-                ),
-                2
+            "fifty_two_week_low": (
+                round(float(fifty_two_week_low), 2)
+                if fifty_two_week_low is not None
+                else None
             ),
 
-        "low":
-            round(
-                float(
-                    quote.get(
-                        "04. low",
-                        0
-                    ) or 0
-                ),
-                2
+            "market_cap": (
+                float(market_cap)
+                if market_cap is not None
+                else None
+            ),
+
+            "pe_ratio": (
+                round(float(pe_ratio), 2)
+                if pe_ratio is not None
+                else None
+            ),
+            "sector": sector,
+
+"industry": industry,
+
+"website": website,
+
+"business_summary": business_summary,
+
+"employees": employees,
+
+"country": country,
+
+"city": city,
+
+            "open": round(
+    open_price,
+    2
+),
+
+"high": round(
+    high_price,
+    2
+),
+
+"low": round(
+    low_price,
+    2
+),
+
+            "currency": (
+                info.get("currency")
+                or "INR"
+            ),
+
+            "exchange": (
+                info.get("exchange")
+                or ""
+            )
+        }
+
+    except HTTPException:
+        raise
+
+    except Exception as error:
+
+        print(
+            "Market quote error:",
+            error
+        )
+
+        raise HTTPException(
+            status_code=500,
+            detail="Unable to fetch market data"
+        )
+        
+        # =========================================================
+# MULTIPLE MARKET QUOTES
+# =========================================================
+
+@router.get("/quotes")
+def get_multiple_quotes(
+    symbols: str = Query(..., min_length=1),
+    current_user: dict = Depends(get_current_user)
+):
+
+    try:
+
+        symbol_list = [
+            symbol.strip().upper()
+            for symbol in symbols.split(",")
+            if symbol.strip()
+        ]
+
+        if not symbol_list:
+
+            return []
+
+        # Remove duplicates
+        symbol_list = list(
+            dict.fromkeys(symbol_list)
+        )
+
+        print(
+            "Loading market symbols:",
+            symbol_list
+        )
+
+        data = yf.download(
+            tickers=symbol_list,
+            period="5d",
+            interval="1d",
+            group_by="ticker",
+            auto_adjust=False,
+            progress=False,
+            threads=True
+        )
+
+        results = []
+
+        for symbol in symbol_list:
+
+            try:
+
+                # Multiple ticker response
+                if len(symbol_list) > 1:
+
+                    history = data[symbol]
+
+                # Single ticker response
+                else:
+
+                    history = data
+
+                history = history.dropna(
+                    subset=["Close"]
+                )
+
+                if history.empty:
+
+                    results.append({
+                        "symbol": symbol,
+                        "available": False
+                    })
+
+                    continue
+
+                current_price = float(
+                    history["Close"].iloc[-1]
+                )
+
+                if len(history) >= 2:
+
+                    previous_close = float(
+                        history["Close"].iloc[-2]
+                    )
+
+                else:
+
+                    previous_close = current_price
+
+                change = (
+                    current_price -
+                    previous_close
+                )
+
+                change_percent = 0
+
+                if previous_close:
+
+                    change_percent = (
+                        change /
+                        previous_close
+                    ) * 100
+
+                results.append({
+
+                    "symbol":
+                        symbol,
+
+                    "available":
+                        True,
+
+                    "price":
+                        round(
+                            current_price,
+                            2
+                        ),
+
+                    "previous_close":
+                        round(
+                            previous_close,
+                            2
+                        ),
+
+                    "change":
+                        round(
+                            change,
+                            2
+                        ),
+
+                    "change_percent":
+                        round(
+                            change_percent,
+                            2
+                        )
+
+                })
+
+            except Exception as error:
+
+                print(
+                    f"Error processing {symbol}:",
+                    error
+                )
+
+                results.append({
+                    "symbol": symbol,
+                    "available": False
+                })
+
+        return results
+
+    except Exception as error:
+
+        print(
+            "Multiple quote error:",
+            error
+        )
+
+        raise HTTPException(
+            status_code=500,
+            detail="Unable to fetch market data"
+        )
+        
+        # =========================================================
+# STOCK PRICE HISTORY
+# =========================================================
+
+@router.get("/history")
+def get_stock_history(
+    symbol: str = Query(..., min_length=1),
+    period: str = Query(default="1mo"),
+    current_user: dict = Depends(get_current_user)
+):
+
+    try:
+
+        symbol = symbol.strip().upper()
+
+        allowed_periods = {
+            "1d",
+            "5d",
+            "1mo",
+            "6mo",
+            "1y" ,
+            "5y"
+        }
+
+        if period not in allowed_periods:
+
+            raise HTTPException(
+                status_code=400,
+                detail="Invalid chart period"
             )
 
-    }
+
+        # Different intervals depending on selected range
+        interval_map = {
+
+            "1d": "5m",
+
+            "5d": "15m",
+
+            "1mo": "1h",
+
+            "6mo": "1d",
+
+            "1y": "1d",
+            
+            "5y": "1wk"
+        }
+
+
+        ticker = yf.Ticker(symbol)
+
+
+        history = ticker.history(
+            period=period,
+            interval=interval_map[period],
+            auto_adjust=False
+        )
+
+
+        if history.empty:
+
+            raise HTTPException(
+                status_code=404,
+                detail="Historical market data not found"
+            )
+
+
+        points = []
+
+
+        for timestamp, row in history.iterrows():
+
+            close_price = row.get(
+                "Close"
+            )
+
+
+            if close_price is None:
+                continue
+
+
+            try:
+
+                price = float(
+                    close_price
+                )
+
+            except (
+                ValueError,
+                TypeError
+            ):
+
+                continue
+
+
+            points.append({
+
+                "timestamp":
+                    timestamp.isoformat(),
+
+                "price":
+                    round(
+                        price,
+                        2
+                    )
+
+            })
+
+
+        if not points:
+
+            raise HTTPException(
+                status_code=404,
+                detail="No price history available"
+            )
+
+
+        start_price = (
+            points[0]["price"]
+        )
+
+        end_price = (
+            points[-1]["price"]
+        )
+
+
+        change = (
+            end_price -
+            start_price
+        )
+
+
+        change_percent = 0
+
+
+        if start_price != 0:
+
+            change_percent = (
+                change /
+                start_price
+            ) * 100
+
+
+        return {
+
+            "symbol":
+                symbol,
+
+            "period":
+                period,
+
+            "start_price":
+                start_price,
+
+            "end_price":
+                end_price,
+
+            "change":
+                round(
+                    change,
+                    2
+                ),
+
+            "change_percent":
+                round(
+                    change_percent,
+                    2
+                ),
+
+            "points":
+                points
+
+        }
+
+
+    except HTTPException:
+        raise
+
+
+    except Exception as error:
+
+        print(
+            "History error:",
+            error
+        )
+
+        raise HTTPException(
+            status_code=500,
+            detail="Unable to fetch stock history"
+        )
