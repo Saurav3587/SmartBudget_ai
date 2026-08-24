@@ -25,6 +25,16 @@ let assetSearchTimer = null;
 let marketSearchResults = [];
 
 let selectedAsset = null;
+let stockPriceChart = null;
+
+
+let selectedStockDetails = null;
+let watchlistRefreshTimer = null;
+let stockDetailsRefreshTimer = null;
+
+let lastMarketUpdateTime = null;
+
+let currentStockChartPeriod = "1mo";
 
 /* =========================
    INITIALIZATION
@@ -85,7 +95,7 @@ function setupMonthFilter() {
             await loadDashboard();
             await loadExpenses();
             await loadInsights();
-            await loadWatchlist();
+            
 
             const analyticsPage =
                 document.getElementById(
@@ -107,59 +117,397 @@ function setupMonthFilter() {
     );
 
 }
+
+function renderSmartAnalysis(data) {
+
+    const price =
+        Number(data.price || 0);
+
+    const changePercent =
+        Number(data.change_percent || 0);
+
+    const high52 =
+        Number(data.fifty_two_week_high || 0);
+
+    const low52 =
+        Number(data.fifty_two_week_low || 0);
+
+    const pe =
+        data.pe_ratio != null
+            ? Number(data.pe_ratio)
+            : null;
+
+    const dayHigh =
+        Number(data.high || 0);
+
+    const dayLow =
+        Number(data.low || 0);
+
+
+    /* =========================
+       DAILY MOVEMENT
+    ========================= */
+
+    const dailyElement =
+        document.getElementById(
+            "analysisDailyMovement"
+        );
+
+
+    if (dailyElement) {
+
+        dailyElement.classList.remove(
+            "positive",
+            "negative",
+            "neutral"
+        );
+
+
+        dailyElement.textContent =
+            `${changePercent > 0 ? "+" : ""}${changePercent.toFixed(2)}%`;
+
+
+        dailyElement.classList.add(
+            changePercent > 0
+                ? "positive"
+                : changePercent < 0
+                    ? "negative"
+                    : "neutral"
+        );
+    }
+
+
+    let dailyText =
+        "The stock is trading nearly unchanged today.";
+
+
+    if (changePercent >= 2) {
+
+        dailyText =
+            "The stock is showing strong upward movement today.";
+
+    } else if (changePercent > 0) {
+
+        dailyText =
+            "The stock is trading higher than its previous close.";
+
+    } else if (changePercent <= -2) {
+
+        dailyText =
+            "The stock is showing notable downward movement today.";
+
+    } else if (changePercent < 0) {
+
+        dailyText =
+            "The stock is trading below its previous close.";
+
+    }
+
+
+    setText(
+        "analysisDailyText",
+        dailyText
+    );
+
+
+    /* =========================
+       52 WEEK POSITION
+    ========================= */
+
+    let rangePosition = null;
+
+
+    if (
+        price > 0 &&
+        high52 > low52
+    ) {
+
+        rangePosition =
+            (
+                (price - low52) /
+                (high52 - low52)
+            ) * 100;
+
+
+        rangePosition =
+            Math.max(
+                0,
+                Math.min(
+                    100,
+                    rangePosition
+                )
+            );
+
+
+        setText(
+            "analysis52WeekPosition",
+            `${rangePosition.toFixed(0)}%`
+        );
+
+
+        const fill =
+            document.getElementById(
+                "analysisRangeFill"
+            );
+
+        const marker =
+            document.getElementById(
+                "analysisRangeMarker"
+            );
+
+
+        if (fill) {
+
+            fill.style.width =
+                `${rangePosition}%`;
+
+        }
+
+
+        if (marker) {
+
+            marker.style.left =
+                `${rangePosition}%`;
+
+        }
+
+
+        setText(
+            "analysisRangeLow",
+            formatMarketPrice(
+                low52,
+                data.currency
+            )
+        );
+
+
+        setText(
+            "analysisRangeHigh",
+            formatMarketPrice(
+                high52,
+                data.currency
+            )
+        );
+
+    } else {
+
+        setText(
+            "analysis52WeekPosition",
+            "—"
+        );
+
+    }
+
+
+    /* =========================
+       P/E
+    ========================= */
+
+    if (
+        pe !== null &&
+        Number.isFinite(pe)
+    ) {
+
+        setText(
+            "analysisPE",
+            pe.toFixed(2)
+        );
+
+
+        let peText =
+            "P/E shows how the market price compares with reported earnings.";
+
+
+        if (pe <= 0) {
+
+            peText =
+                "A meaningful positive P/E is not currently available.";
+
+        } else if (pe < 15) {
+
+            peText =
+                "The stock has a relatively lower earnings multiple.";
+
+        } else if (pe <= 30) {
+
+            peText =
+                "The stock has a moderate earnings multiple.";
+
+        } else {
+
+            peText =
+                "The stock is trading at a relatively higher earnings multiple.";
+
+        }
+
+
+        setText(
+            "analysisPEText",
+            peText
+        );
+
+    } else {
+
+        setText(
+            "analysisPE",
+            "—"
+        );
+
+        setText(
+            "analysisPEText",
+            "P/E data is currently unavailable."
+        );
+
+    }
+
+
+    /* =========================
+       DAILY RANGE
+    ========================= */
+
+    let dailyRangePercent = null;
+
+
+    if (
+        dayHigh > 0 &&
+        dayLow > 0 &&
+        price > 0
+    ) {
+
+        dailyRangePercent =
+            (
+                (dayHigh - dayLow) /
+                price
+            ) * 100;
+
+
+        setText(
+            "analysisVolatility",
+            `${dailyRangePercent.toFixed(2)}%`
+        );
+
+
+        let rangeText =
+            "Today's trading range is relatively narrow.";
+
+
+        if (dailyRangePercent >= 4) {
+
+            rangeText =
+                "Today's price range is relatively wide.";
+
+        } else if (dailyRangePercent >= 2) {
+
+            rangeText =
+                "Today's price range shows moderate movement.";
+
+        }
+
+
+        setText(
+            "analysisVolatilityText",
+            rangeText
+        );
+
+    } else {
+
+        setText(
+            "analysisVolatility",
+            "—"
+        );
+
+        setText(
+            "analysisVolatilityText",
+            "Daily range data is unavailable."
+        );
+
+    }
+
+
+    /* =========================
+       SUMMARY
+    ========================= */
+
+    const summaryParts = [];
+
+
+    if (changePercent > 0.5) {
+
+        summaryParts.push(
+            "The stock is positive for the current session"
+        );
+
+    } else if (changePercent < -0.5) {
+
+        summaryParts.push(
+            "The stock is negative for the current session"
+        );
+
+    } else {
+
+        summaryParts.push(
+            "The stock is relatively flat for the current session"
+        );
+
+    }
+
+
+    if (rangePosition !== null) {
+
+        if (rangePosition >= 75) {
+
+            summaryParts.push(
+                "and is trading toward the upper end of its 52-week range"
+            );
+
+        } else if (rangePosition <= 25) {
+
+            summaryParts.push(
+                "and is trading toward the lower end of its 52-week range"
+            );
+
+        } else {
+
+            summaryParts.push(
+                "and is trading around the middle of its 52-week range"
+            );
+
+        }
+
+    }
+
+
+    setText(
+        "analysisSummary",
+        `${summaryParts.join(" ")}.`
+    );
+
+}
+
 /* =========================
    SHOW SMART INVEST
 ========================= */
 
-function showSmartInvest() {
+async function showSmartInvest() {
 
-    const dashboardPage =
-        document.getElementById("dashboardPage");
+    stopWatchlistAutoRefresh();
 
-    const analyticsPage =
-        document.getElementById("analyticsPage");
-
-    const transactionsPage =
-        document.getElementById("transactionsPage");
-
-    const smartInvestPage =
-        document.getElementById("smartInvestPage");
-
-
-    // Hide all other pages
-    if (dashboardPage) {
-        dashboardPage.classList.add("hidden");
-    }
-
-    if (analyticsPage) {
-        analyticsPage.classList.add("hidden");
-    }
-
-    if (transactionsPage) {
-        transactionsPage.classList.add("hidden");
-    }
-
-
-    // Show Smart Invest
-    if (smartInvestPage) {
-        smartInvestPage.classList.remove("hidden");
-    }
-
-
-    // Navigation active state
-    document
-        .querySelectorAll(".nav-item")
-        .forEach(item => {
-            item.classList.remove("active");
-        });
-
+    hideAllPages();
 
     document
-        .getElementById("smartInvestNav")
-        ?.classList.add("active");
+        .getElementById("smartInvestPage")
+        ?.classList.remove("hidden");
 
+    updateActiveNavigation(
+        "smartInvestNav"
+    );
 
-    loadSmartInvest();
+    await Promise.all([
+        loadSmartInvest(),
+        loadWatchlist()
+    ]);
+
+    startWatchlistAutoRefresh();
 }
 /* =========================================================
    SMART INVEST WATCHLIST
@@ -181,6 +529,15 @@ async function loadWatchlist() {
                 headers: authHeaders()
             }
         );
+        console.log(
+    "Watchlist status:",
+    response.status
+);
+
+console.log(
+    "Watchlist response:",
+    response
+);
 
 
         if (response.status === 401) {
@@ -216,20 +573,26 @@ async function loadWatchlist() {
 
 
         renderWatchlist();
-        await loadWatchlistMarketData();
-
-    } catch (error) {
-
+        loadWatchlistMarketData()
+    .catch(error => {
         console.error(
-            "Watchlist loading error:",
+            "Market data loading failed:",
             error
         );
+    });
 
-        showToast(
-            "Unable to load watchlist"
-        );
+   } catch (error) {
 
-    }
+    console.error(
+        "WATCHLIST ERROR:",
+        error
+    );
+
+    showToast(
+        `Unable to load watchlist: ${error.message}`
+    );
+
+}
 
 }
 
@@ -634,6 +997,33 @@ async function addWatchlistItem() {
 
 }
 
+function updateMarketTimestamp() {
+
+    lastMarketUpdateTime =
+        new Date();
+
+    const formattedTime =
+        lastMarketUpdateTime
+            .toLocaleTimeString(
+                "en-IN",
+                {
+                    hour: "2-digit",
+                    minute: "2-digit",
+                    second: "2-digit"
+                }
+            );
+
+    setText(
+        "marketUpdatedTime",
+        `Market data • updated ${formattedTime}`
+    );
+
+    setText(
+        "stockMarketUpdatedTime",
+        `Market data • updated ${formattedTime}`
+    );
+}
+
 
 /* =========================
    REMOVE WATCHLIST ITEM
@@ -750,9 +1140,11 @@ function renderWatchlist() {
             .map(item => `
 
                 <div
-                    class="watchlist-item"
-                    id="watchlistItem-${item.id}"
-                >
+    class="watchlist-item"
+    id="watchlistItem-${item.id}"
+    onclick="openStockDetails(${item.id})"
+    style="cursor: pointer;"
+>
 
                     <div class="watchlist-item-left">
 
@@ -821,12 +1213,12 @@ function renderWatchlist() {
 
 
                     <button
-                        type="button"
-                        class="watchlist-remove-btn"
-                        onclick="removeWatchlistItem(${item.id})"
-                    >
-                        Remove
-                    </button>
+    type="button"
+    class="watchlist-remove-btn"
+    onclick="event.stopPropagation(); removeWatchlistItem(${item.id})"
+>
+    Remove
+</button>
 
                 </div>
 
@@ -835,125 +1227,263 @@ function renderWatchlist() {
 
 }
 
-/* =========================
-   LOAD WATCHLIST MARKET DATA
-========================= */
+async function openStockDetails(itemId) {
 
-async function loadWatchlistMarketData() {
+    const item = watchlistData.find(
+        stock =>
+            Number(stock.id) ===
+            Number(itemId)
+    );
 
-    if (!watchlistData.length) {
+    if (!item) {
+        showToast("Stock not found");
         return;
     }
 
+    selectedStockDetails = item;
+    currentStockChartPeriod = "1mo";
 
-    const requests =
-        watchlistData.map(
-            item =>
-                loadSingleWatchlistQuote(item)
+
+    const modal =
+        document.getElementById(
+            "stockDetailsModal"
         );
 
+    if (modal) {
+        modal.classList.remove("hidden");
+        document.body.style.overflow = "hidden";
+    }
 
-    await Promise.allSettled(
-        requests
+
+    document
+        .querySelectorAll(".stock-period-btn")
+        .forEach(button => {
+
+            button.classList.toggle(
+                "active",
+                button.dataset.period === "1mo"
+            );
+
+        });
+
+
+    /* RESET BASIC DETAILS */
+
+    setText(
+        "stockDetailsName",
+        item.asset_name || item.asset_symbol
     );
 
-}
+    setText(
+        "stockDetailsSymbol",
+        item.asset_symbol || "—"
+    );
 
-/* =========================
-   LOAD SINGLE MARKET QUOTE
-========================= */
+    setText(
+        "stockDetailsPrice",
+        "Loading..."
+    );
 
-async function loadSingleWatchlistQuote(item) {
+    setText(
+        "stockDetailsChange",
+        "—"
+    );
 
-    const priceElement =
+    setText(
+        "stockDetailsOpen",
+        "—"
+    );
+
+    setText(
+        "stockDetailsHigh",
+        "—"
+    );
+
+    setText(
+        "stockDetailsLow",
+        "—"
+    );
+
+    setText(
+        "stockDetailsPreviousClose",
+        "—"
+    );
+
+
+    /* RESET STATISTICS */
+
+    setText(
+        "stock52WeekHigh",
+        "—"
+    );
+
+    setText(
+        "stock52WeekLow",
+        "—"
+    );
+
+    setText(
+        "stockMarketCap",
+        "—"
+    );
+
+    setText(
+        "stockPERatio",
+        "—"
+    );
+
+
+    /* RESET COMPANY */
+
+    setText(
+        "companyAboutName",
+        item.asset_name || ""
+    );
+
+    setText(
+        "companySector",
+        "—"
+    );
+
+    setText(
+        "companyIndustry",
+        "—"
+    );
+
+    setText(
+        "companyLocation",
+        "—"
+    );
+
+    setText(
+        "companyEmployees",
+        "—"
+    );
+
+    setText(
+        "companyDescription",
+        "Company information unavailable."
+    );
+
+
+    const companyDescription =
         document.getElementById(
-            `watchlistPrice-${item.id}`
+            "companyDescription"
         );
 
-    const changeElement =
+    const companyReadMore =
         document.getElementById(
-            `watchlistChange-${item.id}`
+            "companyReadMore"
         );
 
-    const exchangeElement =
+    const companyWebsite =
         document.getElementById(
-            `watchlistExchange-${item.id}`
+            "companyWebsite"
         );
 
-    const symbolElement =
-        document.getElementById(
-            `watchlistSymbol-${item.id}`
+
+    if (companyDescription) {
+
+        companyDescription.classList.add(
+            "collapsed"
         );
+
+    }
+
+
+    if (companyReadMore) {
+
+        companyReadMore.classList.add(
+            "hidden"
+        );
+
+        companyReadMore.textContent =
+            "Read more";
+
+    }
+
+
+    if (companyWebsite) {
+
+        companyWebsite.href = "#";
+
+        companyWebsite.classList.add(
+            "hidden"
+        );
+
+    }
+
+
+    /* LOAD QUOTE */
 
     try {
 
         const response =
-    await fetch(
-        `${API_URL}/api/market/quote?symbol=${encodeURIComponent(
-            item.asset_symbol
-        )}`,
-        {
-            headers:
-                authHeaders()
-        }
-    );
+            await fetch(
+                `${API_URL}/api/market/quote?symbol=${encodeURIComponent(
+                    item.asset_symbol
+                )}`,
+                {
+                    headers:
+                        authHeaders()
+                }
+            );
+
 
         const data =
             await response.json();
+
 
         if (!response.ok) {
 
             throw new Error(
                 data.detail ||
-                "Market data unavailable"
+                "Unable to load stock details"
             );
 
         }
 
 
-        if (symbolElement) {
+        /* PRICE */
 
-            symbolElement.textContent =
-                data.symbol ||
-                item.asset_name;
+        setText(
+            "stockDetailsPrice",
+            formatMarketPrice(
+                data.price,
+                data.currency
+            )
+        );
 
-        }
+
+        const change =
+            Number(
+                data.change || 0
+            );
+
+        const percent =
+            Number(
+                data.change_percent || 0
+            );
+
+        const sign =
+            change > 0
+                ? "+"
+                : "";
 
 
-        if (priceElement) {
+        setText(
+            "stockDetailsChange",
+            `${sign}${change.toFixed(2)} (${sign}${percent.toFixed(2)}%)`
+        );
 
-            priceElement.textContent =
-                Number(
-                    data.price || 0
-                ).toLocaleString(
-                    "en-IN",
-                    {
-                        maximumFractionDigits: 2
-                    }
-                );
 
-        }
+        const changeElement =
+            document.getElementById(
+                "stockDetailsChange"
+            );
 
 
         if (changeElement) {
-
-            const change =
-                Number(
-                    data.change || 0
-                );
-
-            const percent =
-                Number(
-                    data.change_percent || 0
-                );
-
-            const sign =
-                change > 0
-                    ? "+"
-                    : "";
-
-            changeElement.textContent =
-                `${sign}${change.toFixed(2)} (${sign}${percent.toFixed(2)}%)`;
 
             changeElement.classList.remove(
                 "positive",
@@ -961,22 +1491,172 @@ async function loadSingleWatchlistQuote(item) {
                 "neutral"
             );
 
-            if (change > 0) {
 
-                changeElement.classList.add(
-                    "positive"
-                );
+            changeElement.classList.add(
+                change > 0
+                    ? "positive"
+                    : change < 0
+                        ? "negative"
+                        : "neutral"
+            );
 
-            } else if (change < 0) {
+        }
 
-                changeElement.classList.add(
-                    "negative"
+
+        /* DAY DATA */
+
+        setText(
+            "stockDetailsOpen",
+            formatMarketPrice(
+                data.open,
+                data.currency
+            )
+        );
+
+        setText(
+            "stockDetailsHigh",
+            formatMarketPrice(
+                data.high,
+                data.currency
+            )
+        );
+
+        setText(
+            "stockDetailsLow",
+            formatMarketPrice(
+                data.low,
+                data.currency
+            )
+        );
+
+        setText(
+            "stockDetailsPreviousClose",
+            formatMarketPrice(
+                data.previous_close,
+                data.currency
+            )
+        );
+
+
+        /* KEY STATISTICS */
+
+        setText(
+            "stock52WeekHigh",
+            data.fifty_two_week_high != null
+                ? formatMarketPrice(
+                    data.fifty_two_week_high,
+                    data.currency
+                )
+                : "—"
+        );
+
+        setText(
+            "stock52WeekLow",
+            data.fifty_two_week_low != null
+                ? formatMarketPrice(
+                    data.fifty_two_week_low,
+                    data.currency
+                )
+                : "—"
+        );
+
+        setText(
+            "stockMarketCap",
+            data.market_cap != null
+                ? formatMarketCap(
+                    data.market_cap,
+                    data.currency
+                )
+                : "—"
+        );
+
+        setText(
+            "stockPERatio",
+            data.pe_ratio != null
+                ? Number(
+                    data.pe_ratio
+                ).toFixed(2)
+                : "—"
+        );
+
+
+        /* COMPANY INFORMATION */
+
+        setText(
+            "companyAboutName",
+            data.name ||
+            item.asset_name ||
+            ""
+        );
+
+        setText(
+            "companySector",
+            data.sector ||
+            "—"
+        );
+
+        setText(
+            "companyIndustry",
+            data.industry ||
+            "—"
+        );
+
+
+        const location =
+            [
+                data.city,
+                data.country
+            ]
+                .filter(Boolean)
+                .join(", ");
+
+
+        setText(
+            "companyLocation",
+            location || "—"
+        );
+
+
+        setText(
+            "companyEmployees",
+            data.employees != null
+                ? Number(
+                    data.employees
+                ).toLocaleString("en-IN")
+                : "—"
+        );
+
+
+        const summary =
+            data.business_summary ||
+            "Company information is currently unavailable.";
+
+
+        setText(
+            "companyDescription",
+            summary
+        );
+
+
+        if (
+            companyDescription &&
+            companyReadMore
+        ) {
+
+            companyDescription.classList.add(
+                "collapsed"
+            );
+
+            if (summary.length > 250) {
+
+                companyReadMore.classList.remove(
+                    "hidden"
                 );
 
             } else {
 
-                changeElement.classList.add(
-                    "neutral"
+                companyReadMore.classList.add(
+                    "hidden"
                 );
 
             }
@@ -984,33 +1664,171 @@ async function loadSingleWatchlistQuote(item) {
         }
 
 
-        if (exchangeElement) {
+        if (companyWebsite) {
 
-            exchangeElement.textContent =
-                data.name ||
-                data.symbol ||
-                "Market";
+            if (data.website) {
+
+                companyWebsite.href =
+                    data.website;
+
+                companyWebsite.classList.remove(
+                    "hidden"
+                );
+
+            } else {
+
+                companyWebsite.classList.add(
+                    "hidden"
+                );
+
+            }
 
         }
+        renderSmartAnalysis(data);
+
+
 
     } catch (error) {
 
         console.error(
-            `Quote error for ${item.asset_name}:`,
+            "Stock details error:",
             error
         );
 
-        if (priceElement) {
+        setText(
+            "stockDetailsPrice",
+            "Unavailable"
+        );
 
-            priceElement.textContent =
-                "Unavailable";
+        setText(
+            "stockDetailsChange",
+            "Unable to load market data"
+        );
+
+    }
+
+
+    /* LOAD CHART ONCE */
+
+    await loadStockPriceChart(
+        item.asset_symbol,
+        "1mo"
+    );
+    updateMarketTimestamp();
+
+startStockDetailsAutoRefresh();
+
+}
+
+function closeStockDetailsModal() {
+
+    stopStockDetailsAutoRefresh();
+
+    selectedStockDetails =
+        null;
+
+    document
+        .getElementById(
+            "stockDetailsModal"
+        )
+        ?.classList.add(
+            "hidden"
+        );
+
+    document.body.style.overflow =
+        "";
+}
+
+
+async function loadStockPriceChart(
+    symbol,
+    period = "1mo"
+) {
+
+    const canvas =
+        document.getElementById(
+            "stockPriceChart"
+        );
+
+    const loading =
+        document.getElementById(
+            "stockChartLoading"
+        );
+
+
+    if (!canvas || !symbol) {
+        return;
+    }
+
+
+    if (loading) {
+
+        loading.classList.remove(
+            "hidden"
+        );
+
+    }
+
+
+    try {
+
+        const response =
+            await fetch(
+                `${API_URL}/api/market/history?symbol=${encodeURIComponent(
+                    symbol
+                )}&period=${encodeURIComponent(
+                    period
+                )}`,
+                {
+                    headers:
+                        authHeaders()
+                }
+            );
+
+
+        const data =
+            await response.json();
+
+
+        if (!response.ok) {
+
+            throw new Error(
+                data.detail ||
+                "Unable to load chart"
+            );
 
         }
 
-        if (changeElement) {
 
-            changeElement.textContent =
-                "Check market data";
+        renderStockPriceChart(
+            data
+        );
+
+
+    } catch (error) {
+
+        console.error(
+            "Stock chart error:",
+            error
+        );
+
+
+        if (stockPriceChart) {
+
+            stockPriceChart.destroy();
+
+            stockPriceChart =
+                null;
+
+        }
+
+    } finally {
+
+        if (loading) {
+
+            loading.classList.add(
+                "hidden"
+            );
 
         }
 
@@ -1018,6 +1836,1187 @@ async function loadSingleWatchlistQuote(item) {
 
 }
 
+function renderStockPriceChart(data) {
+
+    const canvas =
+        document.getElementById(
+            "stockPriceChart"
+        );
+
+
+    if (!canvas) {
+        return;
+    }
+
+
+    if (stockPriceChart) {
+
+        stockPriceChart.destroy();
+
+        stockPriceChart =
+            null;
+
+    }
+
+
+    const points =
+        Array.isArray(
+            data.points
+        )
+            ? data.points
+            : [];
+
+
+    if (!points.length) {
+        return;
+    }
+
+
+    const labels =
+        points.map(
+            point =>
+                new Date(
+                    point.timestamp
+                )
+        );
+
+
+    const prices =
+        points.map(
+            point =>
+                Number(
+                    point.price
+                )
+        );
+
+
+    const startPrice =
+        prices[0];
+
+
+    const endPrice =
+        prices[
+            prices.length - 1
+        ];
+
+
+    const isPositive =
+        endPrice >=
+        startPrice;
+
+
+    /*
+    Groww-like:
+    green for positive,
+    red for negative
+    */
+
+    const lineColor =
+        isPositive
+            ? "#00b386"
+            : "#eb5b3c";
+
+
+    const gradient =
+        canvas
+            .getContext("2d")
+            .createLinearGradient(
+                0,
+                0,
+                0,
+                300
+            );
+
+
+    if (isPositive) {
+
+        gradient.addColorStop(
+            0,
+            "rgba(0,179,134,0.20)"
+        );
+
+        gradient.addColorStop(
+            1,
+            "rgba(0,179,134,0)"
+        );
+
+    }
+
+    else {
+
+        gradient.addColorStop(
+            0,
+            "rgba(235,91,60,0.18)"
+        );
+
+        gradient.addColorStop(
+            1,
+            "rgba(235,91,60,0)"
+        );
+
+    }
+
+
+    stockPriceChart =
+        new Chart(
+            canvas,
+            {
+
+                type: "line",
+
+                data: {
+
+                    labels:
+                        labels,
+
+                    datasets: [
+
+                        {
+
+                            data:
+                                prices,
+
+                            borderColor:
+                                lineColor,
+
+                            backgroundColor:
+                                gradient,
+
+                            fill:
+                                true,
+
+                            borderWidth:
+                                2,
+
+                            pointRadius:
+                                0,
+
+                            pointHoverRadius:
+                                5,
+
+                            pointHoverBackgroundColor:
+                                lineColor,
+
+                            pointHoverBorderColor:
+                                "#ffffff",
+
+                            pointHoverBorderWidth:
+                                2,
+
+                            tension:
+                                0.18
+
+                        }
+
+                    ]
+
+                },
+
+
+                options: {
+
+                    responsive:
+                        true,
+
+                    maintainAspectRatio:
+                        false,
+
+                    interaction: {
+
+                        mode:
+                            "index",
+
+                        intersect:
+                            false
+
+                    },
+
+
+                    animation: {
+
+                        duration:
+                            250
+
+                    },
+
+
+                    plugins: {
+
+                        legend: {
+
+                            display:
+                                false
+
+                        },
+
+
+                        tooltip: {
+
+                            enabled:
+                                true,
+
+                            displayColors:
+                                false,
+
+                            callbacks: {
+
+                                title:
+                                    function(context) {
+
+                                        if (
+                                            !context.length
+                                        ) {
+                                            return "";
+                                        }
+
+
+                                        const date =
+                                            context[0].label;
+
+
+                                        return formatStockChartDate(
+                                            date,
+                                            currentStockChartPeriod
+                                        );
+
+                                    },
+
+
+                                label:
+                                    function(context) {
+
+                                        const value =
+                                            Number(
+                                                context.raw
+                                            );
+
+
+                                        return formatStockPrice(
+                                            value
+                                        );
+
+                                    }
+
+                            }
+
+                        }
+
+                    },
+
+
+                    scales: {
+
+x: {
+    display: true,
+
+    type: "category",
+
+    grid: {
+        display: false
+    },
+
+    border: {
+        display: false
+    },
+
+    ticks: {
+        color: "#8b93a7",
+        maxRotation: 0,
+        autoSkip: true,
+        maxTicksLimit:
+            getStockChartTickLimit(
+                currentStockChartPeriod
+            ),
+
+        callback: function(
+            value,
+            index
+        ) {
+
+            const date =
+                labels[index];
+
+            if (!date) {
+                return "";
+            }
+
+            return formatStockAxisLabel(
+                date,
+                currentStockChartPeriod
+            );
+        }
+    }
+},
+
+                        y: {
+
+                            position:
+                                "right",
+
+                            grid: {
+
+                                color:
+                                    "rgba(255,255,255,0.05)",
+
+                                drawTicks:
+                                    false
+
+                            },
+
+                            border: {
+
+                                display:
+                                    false
+
+                            },
+
+                            ticks: {
+
+                                color:
+                                    "#8b93a7",
+
+                                padding:
+                                    10,
+
+                                callback:
+                                    function(value) {
+
+                                        return Number(
+                                            value
+                                        ).toLocaleString(
+                                            "en-IN"
+                                        );
+
+                                    }
+
+                            }
+
+                        }
+
+                    },
+
+
+                    onHover:
+                        function(
+                            event,
+                            elements,
+                            chart
+                        ) {
+
+                            if (
+                                !elements.length
+                            ) {
+
+                                return;
+
+                            }
+
+
+                            const index =
+                                elements[0]
+                                    .index;
+
+
+                            const price =
+                                prices[index];
+
+
+                            const date =
+                                labels[index];
+
+
+                            setText(
+                                "chartHoverPrice",
+                                formatStockPrice(
+                                    price
+                                )
+                            );
+
+
+                            setText(
+    "chartHoverTime",
+    formatStockChartHoverDate(
+        date,
+        currentStockChartPeriod
+    )
+);
+
+                        }
+
+                }
+
+            }
+        );
+
+
+    /*
+    Default displayed value
+    */
+
+    setText(
+        "chartHoverPrice",
+        formatStockPrice(
+            endPrice
+        )
+    );
+
+
+    setText(
+        "chartHoverTime",
+        "Latest"
+    );
+
+}
+
+function toggleCompanyDescription() {
+
+    const description =
+        document.getElementById(
+            "companyDescription"
+        );
+
+    const button =
+        document.getElementById(
+            "companyReadMore"
+        );
+
+    if (!description || !button) {
+        return;
+    }
+
+    const collapsed =
+        description.classList.toggle(
+            "collapsed"
+        );
+
+    button.textContent =
+        collapsed
+            ? "Read more"
+            : "Show less";
+}
+
+
+function changeStockChartPeriod(
+    period
+) {
+
+    if (!selectedStockDetails) {
+        return;
+    }
+
+
+    currentStockChartPeriod =
+        period;
+
+
+    document
+        .querySelectorAll(
+            ".stock-period-btn"
+        )
+        .forEach(
+            button => {
+
+                button.classList.toggle(
+                    "active",
+                    button.dataset.period ===
+                    period
+                );
+
+            }
+        );
+
+
+    loadStockPriceChart(
+        selectedStockDetails.asset_symbol,
+        period
+    );
+
+}
+
+function formatStockPrice(
+    amount
+) {
+
+    return new Intl.NumberFormat(
+        "en-IN",
+        {
+            style:
+                "currency",
+
+            currency:
+                "INR",
+
+            minimumFractionDigits:
+                2,
+
+            maximumFractionDigits:
+                2
+        }
+    ).format(
+        Number(amount) || 0
+    );
+
+}
+
+function formatStockChartHoverDate(
+    value,
+    period
+) {
+
+    const date =
+        value instanceof Date
+            ? value
+            : new Date(value);
+
+
+    if (
+        Number.isNaN(
+            date.getTime()
+        )
+    ) {
+
+        return "";
+
+    }
+
+
+    if (
+        period === "1d" ||
+        period === "5d"
+    ) {
+
+        return date
+            .toLocaleString(
+                "en-IN",
+                {
+                    day:
+                        "numeric",
+
+                    month:
+                        "short",
+
+                    year:
+                        "numeric",
+
+                    hour:
+                        "numeric",
+
+                    minute:
+                        "2-digit"
+                }
+            );
+
+    }
+
+
+    return date
+        .toLocaleDateString(
+            "en-IN",
+            {
+                day:
+                    "numeric",
+
+                month:
+                    "long",
+
+                year:
+                    "numeric"
+            }
+        );
+
+}
+
+function getStockChartTickLimit(period) {
+
+    const limits = {
+        "1d": 6,
+        "5d": 5,
+        "1mo": 6,
+        "6mo": 6,
+        "1y": 7,
+        "5y": 6
+    };
+
+    return limits[period] || 6;
+}
+
+function formatStockAxisLabel(
+    value,
+    period
+) {
+
+    const date =
+        value instanceof Date
+            ? value
+            : new Date(value);
+
+
+    if (
+        Number.isNaN(
+            date.getTime()
+        )
+    ) {
+
+        return "";
+
+    }
+
+
+    /* 1 DAY */
+
+    if (period === "1d") {
+
+        return date
+            .toLocaleTimeString(
+                "en-IN",
+                {
+                    hour:
+                        "numeric",
+
+                    minute:
+                        "2-digit"
+                }
+            );
+
+    }
+
+
+    /* 5 DAYS */
+
+    if (period === "5d") {
+
+        return date
+            .toLocaleDateString(
+                "en-IN",
+                {
+                    day:
+                        "numeric",
+
+                    month:
+                        "short"
+                }
+            );
+
+    }
+
+
+    /* 1 MONTH */
+
+    if (period === "1mo") {
+
+        return date
+            .toLocaleDateString(
+                "en-IN",
+                {
+                    day:
+                        "numeric",
+
+                    month:
+                        "short"
+                }
+            );
+
+    }
+
+
+    /* 6 MONTHS */
+
+    if (period === "6mo") {
+
+        return date
+            .toLocaleDateString(
+                "en-IN",
+                {
+                    month:
+                        "short"
+                }
+            );
+
+    }
+
+
+    /* 1 YEAR */
+
+    if (period === "1y") {
+
+        return date
+            .toLocaleDateString(
+                "en-IN",
+                {
+                    month:
+                        "short"
+                }
+            );
+
+    }
+
+
+    /* 5 YEARS */
+
+    if (period === "5y") {
+
+        return date
+            .toLocaleDateString(
+                "en-IN",
+                {
+                    year:
+                        "numeric"
+                }
+            );
+
+    }
+
+
+    return date
+        .toLocaleDateString(
+            "en-IN"
+        );
+
+}
+
+function formatStockChartDate(
+    value,
+    period
+) {
+
+    const date =
+        value instanceof Date
+            ? value
+            : new Date(value);
+
+
+    if (
+        Number.isNaN(
+            date.getTime()
+        )
+    ) {
+
+        return "";
+
+    }
+
+
+    if (
+        period === "1d" ||
+        period === "5d"
+    ) {
+
+        return date
+            .toLocaleString(
+                "en-IN",
+                {
+                    day:
+                        "numeric",
+
+                    month:
+                        "short",
+
+                    hour:
+                        "numeric",
+
+                    minute:
+                        "2-digit"
+                }
+            );
+
+    }
+
+
+    return date
+        .toLocaleDateString(
+            "en-IN",
+            {
+                day:
+                    "numeric",
+
+                month:
+                    "short",
+
+                year:
+                    "numeric"
+            }
+        );
+
+}
+
+
+async function loadWatchlistMarketData() {
+
+    if (!Array.isArray(watchlistData) || !watchlistData.length) {
+        return;
+    }
+
+    const validItems = watchlistData.filter(item => {
+
+        const symbol = String(
+            item.asset_symbol || ""
+        ).trim();
+
+        return (
+            symbol &&
+            symbol !== "null" &&
+            symbol !== "undefined"
+        );
+
+    });
+
+
+    if (!validItems.length) {
+
+        console.warn(
+            "No valid watchlist symbols found"
+        );
+
+        return;
+    }
+
+
+    const symbols = validItems
+        .map(item =>
+            String(item.asset_symbol).trim()
+        )
+        .join(",");
+
+
+    console.log(
+        "Loading watchlist symbols:",
+        symbols
+    );
+
+
+    try {
+
+        const response = await fetch(
+            `${API_URL}/api/market/quotes?symbols=${encodeURIComponent(symbols)}`,
+            {
+                method: "GET",
+                headers: authHeaders()
+            }
+        );
+
+
+        const data = await response.json();
+
+
+        console.log(
+            "WATCHLIST MARKET RESPONSE:",
+            data
+        );
+
+
+        if (!response.ok) {
+
+            throw new Error(
+                data.detail ||
+                "Unable to load market data"
+            );
+
+        }
+
+
+        if (!Array.isArray(data)) {
+
+            throw new Error(
+                "Market API did not return an array"
+            );
+
+        }
+
+
+        /*
+        ==========================================
+        UPDATE EVERY WATCHLIST ITEM
+        ==========================================
+        */
+
+        validItems.forEach(item => {
+
+            const itemSymbol =
+                String(
+                    item.asset_symbol
+                )
+                .trim()
+                .toUpperCase();
+
+
+            /*
+            Find this stock's quote in the
+            batch API response.
+            */
+
+            const quote = data.find(q =>
+
+                String(
+                    q.symbol || ""
+                )
+                .trim()
+                .toUpperCase() === itemSymbol
+
+            );
+
+
+            /*
+            IMPORTANT:
+            These IDs match renderWatchlist()
+            */
+
+            const priceElement =
+                document.getElementById(
+                    `watchlistPrice-${item.id}`
+                );
+
+            const changeElement =
+                document.getElementById(
+                    `watchlistChange-${item.id}`
+                );
+
+            const exchangeElement =
+                document.getElementById(
+                    `watchlistExchange-${item.id}`
+                );
+
+            const symbolElement =
+                document.getElementById(
+                    `watchlistSymbol-${item.id}`
+                );
+
+
+            console.log(
+                "Updating:",
+                itemSymbol,
+                "ID:",
+                item.id,
+                "Quote:",
+                quote
+            );
+
+
+            /*
+            ==========================================
+            QUOTE NOT RETURNED
+            ==========================================
+            */
+
+            if (!quote) {
+
+                if (priceElement) {
+                    priceElement.textContent =
+                        "Unavailable";
+                }
+
+                if (changeElement) {
+                    changeElement.textContent =
+                        "No market data";
+                }
+
+                if (exchangeElement) {
+                    exchangeElement.textContent =
+                        itemSymbol;
+                }
+
+                return;
+            }
+
+
+            /*
+            ==========================================
+            API MARKED STOCK UNAVAILABLE
+            ==========================================
+            */
+
+            if (quote.available === false) {
+
+                if (priceElement) {
+                    priceElement.textContent =
+                        "Unavailable";
+                }
+
+                if (changeElement) {
+                    changeElement.textContent =
+                        "Check market data";
+                }
+
+                if (exchangeElement) {
+                    exchangeElement.textContent =
+                        quote.symbol ||
+                        itemSymbol;
+                }
+
+                return;
+            }
+
+
+            /*
+            ==========================================
+            PRICE
+            ==========================================
+            */
+
+            const price =
+                Number(
+                    quote.price || 0
+                );
+
+
+            if (priceElement) {
+
+                priceElement.textContent =
+                    price.toLocaleString(
+                        "en-IN",
+                        {
+                            minimumFractionDigits: 2,
+                            maximumFractionDigits: 2
+                        }
+                    );
+
+            }
+
+
+            /*
+            ==========================================
+            CHANGE
+            ==========================================
+            */
+
+            const change =
+                Number(
+                    quote.change || 0
+                );
+
+            const percent =
+                Number(
+                    quote.change_percent || 0
+                );
+
+
+            if (changeElement) {
+
+                const sign =
+                    change > 0
+                        ? "+"
+                        : "";
+
+
+                changeElement.textContent =
+                    `${sign}${change.toFixed(2)} (${sign}${percent.toFixed(2)}%)`;
+
+
+                changeElement.classList.remove(
+                    "positive",
+                    "negative",
+                    "neutral"
+                );
+
+
+                if (change > 0) {
+
+                    changeElement.classList.add(
+                        "positive"
+                    );
+
+                }
+
+                else if (change < 0) {
+
+                    changeElement.classList.add(
+                        "negative"
+                    );
+
+                }
+
+                else {
+
+                    changeElement.classList.add(
+                        "neutral"
+                    );
+
+                }
+
+            }
+
+
+            /*
+            ==========================================
+            SYMBOL / COMPANY NAME
+            ==========================================
+            */
+
+            if (symbolElement) {
+
+                symbolElement.textContent =
+                    item.asset_name ||
+                    quote.name ||
+                    itemSymbol;
+
+            }
+
+
+            /*
+            ==========================================
+            EXCHANGE
+            ==========================================
+            */
+
+            if (exchangeElement) {
+
+                exchangeElement.textContent =
+                    quote.exchange ||
+                    quote.symbol ||
+                    itemSymbol;
+
+            }
+
+        });
+        updateMarketTimestamp();
+
+
+    } catch (error) {
+
+        console.error(
+            "Watchlist market error:",
+            error
+        );
+
+
+        /*
+        If entire batch request fails,
+        update ALL cards instead of
+        leaving them on Loading...
+        */
+
+        validItems.forEach(item => {
+
+            const priceElement =
+                document.getElementById(
+                    `watchlistPrice-${item.id}`
+                );
+
+            const changeElement =
+                document.getElementById(
+                    `watchlistChange-${item.id}`
+                );
+
+
+            if (priceElement) {
+
+                priceElement.textContent =
+                    "Unavailable";
+
+            }
+
+
+            if (changeElement) {
+
+                changeElement.textContent =
+                    "Unable to load market data";
+
+            }
+
+        });
+
+    }
+
+}
 function formatMarketPrice(
     value,
     currency
@@ -1063,6 +3062,76 @@ function formatMarketPrice(
 
 }
 
+function formatMarketCap(
+    value,
+    currency = "INR"
+) {
+
+    const amount =
+        Number(value || 0);
+
+
+    let symbol = "";
+
+    if (currency === "INR") {
+        symbol = "₹";
+    }
+
+    else if (currency === "USD") {
+        symbol = "$";
+    }
+
+
+    if (amount >= 1_000_000_000_000) {
+
+        return (
+            symbol +
+            (
+                amount /
+                1_000_000_000_000
+            ).toFixed(2) +
+            "T"
+        );
+
+    }
+
+
+    if (amount >= 1_000_000_000) {
+
+        return (
+            symbol +
+            (
+                amount /
+                1_000_000_000
+            ).toFixed(2) +
+            "B"
+        );
+
+    }
+
+
+    if (amount >= 1_000_000) {
+
+        return (
+            symbol +
+            (
+                amount /
+                1_000_000
+            ).toFixed(2) +
+            "M"
+        );
+
+    }
+
+
+    return (
+        symbol +
+        amount.toLocaleString(
+            "en-IN"
+        )
+    );
+
+}
 
 function formatMarketNumber(value) {
 
@@ -1247,6 +3316,80 @@ async function loadSmartInvest() {
     }
 
 }
+
+/* =========================================
+   WATCHLIST AUTO REFRESH
+========================================= */
+
+function startWatchlistAutoRefresh() {
+
+    stopWatchlistAutoRefresh();
+
+    watchlistRefreshTimer =
+        setInterval(
+            async () => {
+
+                const smartInvestPage =
+                    document.getElementById(
+                        "smartInvestPage"
+                    );
+
+                if (
+                    !smartInvestPage ||
+                    smartInvestPage.classList.contains(
+                        "hidden"
+                    )
+                ) {
+                    return;
+                }
+
+                try {
+
+                    await loadWatchlistMarketData();
+
+                } catch (error) {
+
+                    console.error(
+                        "Auto watchlist refresh error:",
+                        error
+                    );
+
+                }
+
+            },
+            15000
+        );
+}
+
+
+function stopWatchlistAutoRefresh() {
+
+    if (watchlistRefreshTimer !== null) {
+
+        clearInterval(
+            watchlistRefreshTimer
+        );
+
+        watchlistRefreshTimer = null;
+    }
+}
+
+
+
+
+
+function stopStockDetailsAutoRefresh() {
+
+    if (stockDetailsRefreshTimer !== null) {
+
+        clearInterval(
+            stockDetailsRefreshTimer
+        );
+
+        stockDetailsRefreshTimer = null;
+    }
+}
+
 /* =========================
    INVESTMENT READINESS
 ========================= */
@@ -3847,20 +5990,22 @@ function updateActiveNavigation(activeId) {
    HIDE ALL PAGES
 ========================= */
 function hideAllPages() {
-    // List of all the main page container IDs
+
     const pages = [
-        "dashboardPage", 
-        "analyticsPage", 
-        "transactionsPage"
+        "dashboardPage",
+        "analyticsPage",
+        "transactionsPage",
+        "smartInvestPage"
     ];
 
-    // Loop through each page and add the 'hidden' class
     pages.forEach(pageId => {
-        const page = document.getElementById(pageId);
-        if (page) {
-            page.classList.add("hidden");
-        }
+
+        document
+            .getElementById(pageId)
+            ?.classList.add("hidden");
+
     });
+
 }
 
 /* =========================
@@ -3868,6 +6013,7 @@ function hideAllPages() {
 ========================= */
 
 function showDashboard() {
+    stopWatchlistAutoRefresh();
 
     hideAllPages();
 
@@ -3900,6 +6046,7 @@ if (smartInvestPage) {
 ========================= */
 
 function showAnalytics() {
+    stopWatchlistAutoRefresh();
 
     hideAllPages();
 
@@ -3924,12 +6071,216 @@ if (smartInvestPage) {
 
 }
 
+function startStockDetailsAutoRefresh() {
+
+    stopStockDetailsAutoRefresh();
+
+    stockDetailsRefreshTimer = setInterval(
+        async () => {
+
+            if (
+                !selectedStockDetails ||
+                !selectedStockDetails.asset_symbol
+            ) {
+                return;
+            }
+
+            const modal =
+                document.getElementById(
+                    "stockDetailsModal"
+                );
+
+            if (
+                !modal ||
+                modal.classList.contains("hidden")
+            ) {
+                return;
+            }
+
+            try {
+
+                await refreshOpenStock();
+
+            } catch (error) {
+
+                console.error(
+                    "Auto stock refresh error:",
+                    error
+                );
+
+            }
+
+        },
+        15000
+    );
+}
+
+
+function stopStockDetailsAutoRefresh() {
+
+    if (stockDetailsRefreshTimer !== null) {
+
+        clearInterval(
+            stockDetailsRefreshTimer
+        );
+
+        stockDetailsRefreshTimer = null;
+
+    }
+
+}
+function stopStockDetailsAutoRefresh() {
+
+    if (stockDetailsRefreshTimer) {
+
+        clearInterval(
+            stockDetailsRefreshTimer
+        );
+
+        stockDetailsRefreshTimer =
+            null;
+    }
+}
+
+async function refreshOpenStock() {
+
+    if (
+        !selectedStockDetails ||
+        !selectedStockDetails.asset_symbol
+    ) {
+        return;
+    }
+
+    const symbol =
+        selectedStockDetails.asset_symbol;
+
+    try {
+
+        const response =
+            await fetch(
+                `${API_URL}/api/market/quote?symbol=${encodeURIComponent(
+                    symbol
+                )}`,
+                {
+                    headers:
+                        authHeaders()
+                }
+            );
+
+        const data =
+            await response.json();
+
+        if (!response.ok) {
+            return;
+        }
+
+
+        setText(
+            "stockDetailsPrice",
+            formatMarketPrice(
+                data.price,
+                data.currency
+            )
+        );
+
+
+        const change =
+            Number(
+                data.change || 0
+            );
+
+        const percent =
+            Number(
+                data.change_percent || 0
+            );
+
+        const sign =
+            change > 0
+                ? "+"
+                : "";
+
+
+        setText(
+            "stockDetailsChange",
+            `${sign}${change.toFixed(2)} (${sign}${percent.toFixed(2)}%)`
+        );
+
+
+        setText(
+            "stockDetailsOpen",
+            formatMarketPrice(
+                data.open,
+                data.currency
+            )
+        );
+
+        setText(
+            "stockDetailsHigh",
+            formatMarketPrice(
+                data.high,
+                data.currency
+            )
+        );
+
+        setText(
+            "stockDetailsLow",
+            formatMarketPrice(
+                data.low,
+                data.currency
+            )
+        );
+
+        setText(
+            "stockDetailsPreviousClose",
+            formatMarketPrice(
+                data.previous_close,
+                data.currency
+            )
+        );
+
+
+        renderSmartAnalysis(data);
+
+
+        /*
+        Refresh chart only for 1D,
+        because that is the range where
+        frequent updates are useful.
+        */
+
+        if (
+            currentStockChartPeriod ===
+            "1d"
+        ) {
+
+            await loadStockPriceChart(
+                symbol,
+                "1d"
+            );
+
+        }
+
+
+        updateMarketTimestamp();
+
+
+    } catch (error) {
+
+        console.error(
+            "Open stock refresh error:",
+            error
+        );
+
+    }
+}
+
 
 /* =========================
    SHOW TRANSACTIONS
 ========================= */
 
 function showTransactions() {
+    stopWatchlistAutoRefresh();
 
     hideAllPages();
 
@@ -4992,6 +7343,11 @@ function closeEditExpenseModal() {
 
 function logout() {
 
+    stopWatchlistAutoRefresh();
+    stopStockDetailsAutoRefresh();
+
+    selectedStockDetails = null;
+
     localStorage.removeItem(
         "smartbudget_token"
     );
@@ -5001,36 +7357,35 @@ function logout() {
     );
 
     token = null;
-
     currentUser = null;
 
     expensesData = [];
-
     editingExpenseId = null;
     watchlistData = [];
 
     if (expenseChart) {
-
         expenseChart.destroy();
-
         expenseChart = null;
-
     }
 
     if (incomeExpenseChart) {
-
         incomeExpenseChart.destroy();
-
         incomeExpenseChart = null;
-
     }
 
     if (categoryAnalyticsChart) {
-
         categoryAnalyticsChart.destroy();
-
         categoryAnalyticsChart = null;
+    }
 
+    if (monthlyComparisonChart) {
+        monthlyComparisonChart.destroy();
+        monthlyComparisonChart = null;
+    }
+
+    if (stockPriceChart) {
+        stockPriceChart.destroy();
+        stockPriceChart = null;
     }
 
     document
@@ -5041,8 +7396,9 @@ function logout() {
         .getElementById("authPage")
         ?.classList.remove("hidden");
 
-    showLogin();
+    document.body.style.overflow = "";
 
+    showLogin();
 }
 
 /* =========================
@@ -5070,6 +7426,7 @@ function openExportModal() {
     exportModal?.classList.remove("hidden");
 
 }
+
 
 
 function closeExportModal() {

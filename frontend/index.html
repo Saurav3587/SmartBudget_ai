@@ -1130,40 +1130,13 @@
 
     <!-- EXPORT -->
 
-    <div class="export-wrapper">
-
-        <button
-            type="button"
-            class="export-btn"
-            onclick="toggleExportMenu()"
-        >
-            ↓ Export
-        </button>
-
-
-        <div
-            id="exportMenu"
-            class="export-menu hidden"
-        >
-
-            <button
-                type="button"
-                onclick="exportTransactionsCSV()"
-            >
-                📄 Export CSV
-            </button>
-
-
-            <button
-                type="button"
-                onclick="exportTransactionsPDF()"
-            >
-                📕 Export PDF
-            </button>
-
-        </div>
-
-    </div>
+   <button
+    type="button"
+    class="export-btn"
+    onclick="openExportModal()"
+>
+    ↓ Export
+</button>
 
 </section>
 
@@ -1499,7 +1472,6 @@
     <!-- =========================
      INVESTMENT WATCHLIST
 ========================= -->
-
 <section class="invest-section">
 
     <div class="invest-section-header">
@@ -1512,6 +1484,13 @@
 
             <p>
                 Save assets you want to research and track.
+            </p>
+
+            <p
+                id="marketUpdatedTime"
+                class="market-updated-time"
+            >
+                Market data
             </p>
 
         </div>
@@ -2031,6 +2010,457 @@
 
 </div>
 
+<div id="stockDetailsModal" class="stock-details-overlay hidden">
+
+    <div class="stock-details-page">
+
+        <div class="modal-header">
+
+            <div>
+
+                <h2 id="stockDetailsName">
+                    Stock Details
+                </h2>
+
+                <p id="stockDetailsSymbol">
+                    —
+                </p>
+
+            </div>
+
+            <button
+    type="button"
+    class="stock-back-btn"
+    onclick="closeStockDetailsModal()"
+>
+    ← Back
+</button>
+
+        </div>
+
+
+        <div class="stock-details-price">
+
+            <h1 id="stockDetailsPrice">
+                Loading...
+            </h1>
+
+            <span id="stockDetailsChange">
+                —
+            </span>
+
+        </div>
+
+        <div class="stock-chart-section">
+
+    <div class="stock-chart-top">
+
+        <div>
+
+            <span class="chart-label">
+                Price chart
+            </span>
+
+            <strong id="chartHoverPrice">
+                —
+            </strong>
+
+            <small id="chartHoverTime">
+                —
+            </small>
+
+        </div>
+
+    </div>
+
+
+    <div class="stock-chart-container">
+
+        <div
+            id="stockChartLoading"
+            class="stock-chart-loading hidden"
+        >
+            Loading chart...
+        </div>
+
+        <canvas
+            id="stockPriceChart"
+        ></canvas>
+
+    </div>
+
+
+    <div class="stock-chart-periods">
+
+        <button
+            type="button"
+            class="stock-period-btn"
+            data-period="1d"
+            onclick="changeStockChartPeriod('1d')"
+        >
+            1D
+        </button>
+
+
+        <button
+            type="button"
+            class="stock-period-btn"
+            data-period="5d"
+            onclick="changeStockChartPeriod('5d')"
+        >
+            5D
+        </button>
+
+
+        <button
+            type="button"
+            class="stock-period-btn active"
+            data-period="1mo"
+            onclick="changeStockChartPeriod('1mo')"
+        >
+            1M
+        </button>
+
+
+        <button
+            type="button"
+            class="stock-period-btn"
+            data-period="6mo"
+            onclick="changeStockChartPeriod('6mo')"
+        >
+            6M
+        </button>
+
+
+        <button
+            type="button"
+            class="stock-period-btn"
+            data-period="1y"
+            onclick="changeStockChartPeriod('1y')"
+        >
+            1Y
+        </button>
+
+        <button
+    type="button"
+    class="stock-period-btn"
+    data-period="5y"
+    onclick="changeStockChartPeriod('5y')"
+>
+    5Y
+</button>
+
+    </div>
+
+</div>
+<div class="stock-fundamentals">
+
+    <h3>
+        Key statistics
+    </h3>
+
+    <div class="stock-fundamentals-grid">
+
+        <div class="stock-stat-box">
+            <span>52 Week High</span>
+            <strong id="stock52WeekHigh">—</strong>
+        </div>
+
+        <div class="stock-stat-box">
+            <span>52 Week Low</span>
+            <strong id="stock52WeekLow">—</strong>
+        </div>
+
+        <div class="stock-stat-box">
+            <span>Market Cap</span>
+            <strong id="stockMarketCap">—</strong>
+        </div>
+
+        <div class="stock-stat-box">
+            <span>P/E Ratio</span>
+            <strong id="stockPERatio">—</strong>
+        </div>
+
+    </div>
+
+</div>
+
+<!-- =========================================
+     SMART ANALYSIS
+========================================= -->
+
+<section class="smart-analysis-section">
+
+    <div class="smart-analysis-header">
+
+        <div>
+            <span class="smart-analysis-eyebrow">
+                SMARTBUDGET AI
+            </span>
+
+            <h3>Smart Analysis</h3>
+        </div>
+
+        <span class="analysis-badge">
+            Data based
+        </span>
+
+    </div>
+
+
+    <div class="analysis-grid">
+
+        <!-- DAILY MOVEMENT -->
+
+        <div class="analysis-card">
+
+            <span class="analysis-label">
+                Today's movement
+            </span>
+
+            <strong
+                id="analysisDailyMovement"
+                class="analysis-value"
+            >
+                —
+            </strong>
+
+            <p id="analysisDailyText">
+                Loading market analysis...
+            </p>
+
+        </div>
+
+
+        <!-- 52 WEEK POSITION -->
+
+        <div class="analysis-card">
+
+            <span class="analysis-label">
+                52-week position
+            </span>
+
+            <strong
+                id="analysis52WeekPosition"
+                class="analysis-value"
+            >
+                —
+            </strong>
+
+            <div class="range-bar">
+
+                <div
+                    id="analysisRangeFill"
+                    class="range-fill"
+                ></div>
+
+                <span
+                    id="analysisRangeMarker"
+                    class="range-marker"
+                ></span>
+
+            </div>
+
+            <div class="range-labels">
+
+                <span id="analysisRangeLow">
+                    Low
+                </span>
+
+                <span id="analysisRangeHigh">
+                    High
+                </span>
+
+            </div>
+
+        </div>
+
+
+        <!-- VALUATION -->
+
+        <div class="analysis-card">
+
+            <span class="analysis-label">
+                P/E Ratio
+            </span>
+
+            <strong
+                id="analysisPE"
+                class="analysis-value"
+            >
+                —
+            </strong>
+
+            <p id="analysisPEText">
+                Valuation data unavailable.
+            </p>
+
+        </div>
+
+
+        <!-- RISK -->
+
+        <div class="analysis-card">
+
+            <span class="analysis-label">
+                Daily range
+            </span>
+
+            <strong
+                id="analysisVolatility"
+                class="analysis-value"
+            >
+                —
+            </strong>
+
+            <p id="analysisVolatilityText">
+                Loading price range...
+            </p>
+
+        </div>
+
+    </div>
+
+
+    <div class="analysis-summary">
+
+        <div class="analysis-summary-icon">
+            ✦
+        </div>
+
+        <div>
+
+            <span>Market summary</span>
+
+            <p id="analysisSummary">
+                Loading analysis...
+            </p>
+
+        </div>
+
+    </div>
+
+
+    <p class="analysis-disclaimer">
+        Analysis is generated from available market data for
+        educational purposes and is not investment advice.
+    </p>
+
+</section>
+
+<!-- =========================
+     COMPANY INFORMATION
+========================= -->
+
+<section class="company-info-section">
+
+    <div class="company-section-header">
+
+        <div>
+
+            <span class="company-eyebrow">
+                COMPANY PROFILE
+            </span>
+
+            <h3>
+                About
+                <span id="companyAboutName"></span>
+            </h3>
+
+        </div>
+
+    </div>
+
+
+    <div class="company-meta-grid">
+
+        <div class="company-meta-item">
+            <span>Sector</span>
+            <strong id="companySector">—</strong>
+        </div>
+
+        <div class="company-meta-item">
+            <span>Industry</span>
+            <strong id="companyIndustry">—</strong>
+        </div>
+
+        <div class="company-meta-item">
+            <span>Location</span>
+            <strong id="companyLocation">—</strong>
+        </div>
+
+        <div class="company-meta-item">
+            <span>Employees</span>
+            <strong id="companyEmployees">—</strong>
+        </div>
+
+    </div>
+
+
+    <div class="company-about-box">
+
+        <p
+            id="companyDescription"
+            class="company-description collapsed"
+        >
+            Company information unavailable.
+        </p>
+
+        <button
+            id="companyReadMore"
+            type="button"
+            class="company-read-more hidden"
+            onclick="toggleCompanyDescription()"
+        >
+            Read more
+        </button>
+
+    </div>
+
+
+    <a
+        id="companyWebsite"
+        class="company-website-btn hidden"
+        href="#"
+        target="_blank"
+        rel="noopener noreferrer"
+    >
+        Visit official website ↗
+    </a>
+
+</section>
+
+
+        <div class="stock-details-grid">
+
+            <div>
+                <span>Open</span>
+                <strong id="stockDetailsOpen">—</strong>
+            </div>
+
+            <div>
+                <span>High</span>
+                <strong id="stockDetailsHigh">—</strong>
+            </div>
+
+            <div>
+                <span>Low</span>
+                <strong id="stockDetailsLow">—</strong>
+            </div>
+
+            <div>
+                <span>Previous Close</span>
+                <strong id="stockDetailsPreviousClose">—</strong>
+            </div>
+
+        </div>
+
+    </div>
+
+</div>
+
+
+
 
 
     <!-- TOAST -->
@@ -2040,10 +2470,6 @@
         <span id="toastMessage"></span>
 
     </div>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
-
-<script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf-autotable/3.8.2/jspdf.plugin.autotable.min.js"></script>
-
     <script src="script.js"></script>
 
 </body>
