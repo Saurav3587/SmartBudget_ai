@@ -1,6 +1,6 @@
+from datetime import datetime
 from pydantic import BaseModel, Field, EmailStr
 from typing import Optional
-from pydantic import BaseModel
 
 # =========================
 # AUTHENTICATION SCHEMAS
@@ -46,6 +46,7 @@ class IncomeResponse(BaseModel):
     user_id: str
     amount: float
     source: str
+    created_at: Optional[datetime] = None
 
     class Config:
         from_attributes = True
@@ -59,11 +60,13 @@ class ExpenseCreate(BaseModel):
     amount: float = Field(gt=0)
     category: str
     description: Optional[str] = None
-    
+
+
 class ExpenseUpdate(BaseModel):
     category: Optional[str] = None
     amount: Optional[float] = None
     description: Optional[str] = None
+
 
 class ExpenseResponse(BaseModel):
     id: int
@@ -71,6 +74,64 @@ class ExpenseResponse(BaseModel):
     amount: float
     category: str
     description: Optional[str] = None
+    created_at: Optional[datetime] = None
 
     class Config:
         from_attributes = True
+
+
+# =========================================================
+# HOLDINGS SCHEMAS
+# =========================================================
+
+class HoldingCreate(BaseModel):
+
+    asset_name: str = Field(
+        min_length=1,
+        max_length=150
+    )
+
+    asset_symbol: str = Field(
+        min_length=1,
+        max_length=50
+    )
+
+    asset_type: str = "Stock"
+
+    quantity: float = Field(
+        gt=0
+    )
+
+    average_buy_price: float = Field(
+        gt=0
+    )
+
+
+class HoldingUpdate(BaseModel):
+
+    quantity: Optional[float] = Field(
+        default=None,
+        gt=0
+    )
+
+    average_buy_price: Optional[float] = Field(
+        default=None,
+        gt=0
+    )
+
+
+class HoldingResponse(BaseModel):
+
+    id: int
+    user_id: str
+
+    asset_name: str
+    asset_symbol: str
+    asset_type: str
+
+    quantity: float
+    average_buy_price: float
+    created_at: Optional[datetime] = None
+
+    class Config:
+        from_attributes = True  

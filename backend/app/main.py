@@ -1,5 +1,7 @@
+import os
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
 
 from .database import Base, engine
 from . import models
@@ -13,6 +15,7 @@ from .routes.insights import router as insights_router
 from .routes.transactions import router as transactions_router
 from .routes.watchlist import router as watchlist_router
 from .routes.market import router as market_router
+from .routes.holdings import router as holdings_router
 
 # Create database tables
 Base.metadata.create_all(bind=engine)
@@ -26,14 +29,25 @@ app = FastAPI(
 )
 
 
-# CORS
+# CORS: Allow localhost ports, live-server, file origin, and regex
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
         "http://localhost:3000",
-        "http://127.0.0.1:5500",
+        "http://127.0.0.1:3000",
         "http://localhost:5500",
+        "http://127.0.0.1:5500",
+        "http://localhost:5501",
+        "http://127.0.0.1:5501",
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+        "http://localhost:8000",
+        "http://127.0.0.1:8000",
+        "http://localhost:8080",
+        "http://127.0.0.1:8080",
+        "null",
     ],
+    allow_origin_regex=r"^https?://.*$",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -49,6 +63,7 @@ app.include_router(analytics_router)
 app.include_router(transactions_router)
 app.include_router(watchlist_router)
 app.include_router(market_router)
+app.include_router(holdings_router)
 # AI Insights Router
 app.include_router(
     insights_router,
@@ -56,19 +71,32 @@ app.include_router(
 )
 
 
-# Root endpoint
-@app.get("/")
-def root():
-    return {
-        "application": "SmartBudget_AI",
-        "version": "1.0.0",
-        "status": "online"
-    }
-
-
 # Health check
 @app.get("/api/health")
 def health():
     return {
-        "status": "healthy"
+        "status": "healthy",
+        "application": "SmartBudget_AI",
+        "version": "1.0.0"
     }
+
+
+# Mount frontend static files
+frontend_dir = os.path.abspath(
+    os.path.join(
+        os.path.dirname(__file__),
+        "..",
+        "..",
+        "frontend"
+    )
+)
+
+if os.path.isdir(frontend_dir):
+    app.mount(
+        "/",
+        StaticFiles(
+            directory=frontend_dir,
+            html=True
+        ),
+        name="frontend"
+    )
