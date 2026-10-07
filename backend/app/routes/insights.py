@@ -13,10 +13,13 @@ router = APIRouter(prefix="/insights", tags=["Insights"])
 
 @router.get("/")
 def get_insights(
-    month: str = Query(..., pattern=r"^\d{4}-\d{2}$"),
+    month: str | None = Query(default=None, pattern=r"^\d{4}-\d{2}$"),
     db: Session = Depends(get_db),
     current_user: dict = Depends(get_current_user)
 ):
+    if not month:
+        month = datetime.now().strftime("%Y-%m")
+
     try:
         start_date = datetime.strptime(month, "%Y-%m")
     except ValueError:

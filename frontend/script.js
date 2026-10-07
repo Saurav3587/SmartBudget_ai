@@ -123,11 +123,27 @@ function setupLoginForm() {
 function showRegister() {
   document.getElementById("authLogin")?.classList.add("hidden");
   document.getElementById("authRegister")?.classList.remove("hidden");
+  document.getElementById("tabSignUp")?.classList.add("active");
+  document.getElementById("tabSignIn")?.classList.remove("active");
 }
 
 function showLogin() {
   document.getElementById("authRegister")?.classList.add("hidden");
   document.getElementById("authLogin")?.classList.remove("hidden");
+  document.getElementById("tabSignIn")?.classList.add("active");
+  document.getElementById("tabSignUp")?.classList.remove("active");
+}
+
+function toggleAuthPassword(inputId, btn) {
+  const input = document.getElementById(inputId);
+  if (!input) return;
+  if (input.type === "password") {
+    input.type = "text";
+    if (btn) btn.textContent = "🙈";
+  } else {
+    input.type = "password";
+    if (btn) btn.textContent = "👁";
+  }
 }
 
 function authHeaders() {
@@ -380,6 +396,22 @@ async function loadInsights() {
     return;
   }
 
+  if (token === "demo_guest_token") {
+    insightsContent.innerHTML = `
+      <div class="insight-item">
+        <div class="insight-icon">💡</div>
+        <h3>High Savings Rate</h3>
+        <p>You retained 61.8% of your income this month (₹52,600). Excellent financial health!</p>
+      </div>
+      <div class="insight-item">
+        <div class="insight-icon">📊</div>
+        <h3>Dining Spend Alert</h3>
+        <p>Dining & restaurant expenses are 18% higher than usual this week.</p>
+      </div>
+    `;
+    return;
+  }
+
   try {
     const response = await fetch(
       `${API_URL}/api/insights/?month=${encodeURIComponent(month)}`,
@@ -487,16 +519,16 @@ function updateChart(categories = []) {
 
           backgroundColor: hasData
             ? [
-                "#6d7cff",
-                "#a16dff",
-                "#39d98a",
-                "#ffb547",
-                "#ff6b81",
-                "#36c5f0",
-                "#9aa4ff",
-                "#c77dff",
+                "#f59e0b",
+                "#10b981",
+                "#3b82f6",
+                "#8b5cf6",
+                "#ec4899",
+                "#06b6d4",
+                "#f97316",
+                "#14b8a6",
               ]
-            : ["rgba(255,255,255,0.08)"],
+            : ["rgba(0, 0, 0, 0.06)"],
 
           borderWidth: 0,
 
@@ -519,11 +551,17 @@ function updateChart(categories = []) {
           position: "bottom",
 
           labels: {
-            color: "#aab1c5",
+            color: "#475569",
 
-            padding: 18,
+            padding: 16,
 
             usePointStyle: true,
+
+            font: {
+              family: "'Plus Jakarta Sans', sans-serif",
+              size: 11,
+              weight: "600",
+            },
           },
         },
       },
@@ -593,6 +631,25 @@ function setupMonthFilter() {
   });
 }
 
+function enterDemoMode() {
+  token = "demo_guest_token";
+  currentUser = {
+    id: 1,
+    name: "Saurav Kumar",
+    email: "saurav@smartbudget.ai",
+  };
+  localStorage.setItem("smartbudget_token", token);
+  localStorage.setItem("smartbudget_user", JSON.stringify(currentUser));
+  showApp();
+  showToast("Welcome to SmartBudget AI Live Demo 🚀");
+}
+
+function showLoginScreenFromApp() {
+  document.getElementById("app")?.classList.add("hidden");
+  document.getElementById("authPage")?.classList.remove("hidden");
+  showLogin();
+}
+
 /* =========================
    SHOW APP
 ========================= */
@@ -636,6 +693,29 @@ function updateUserUI() {
 ========================= */
 
 async function loadDashboard() {
+  if (token === "demo_guest_token") {
+    currentRawBalance = "₹1,28,450";
+    if (!isBalanceHidden) {
+      setText("balance", currentRawBalance);
+    } else {
+      setText("balance", "₹ ••••••");
+    }
+    setText("totalIncome", "₹85,000");
+    setText("totalExpenses", "₹32,400");
+    setText("savings", "₹52,600");
+    const demoCategories = [
+      { category: "Housing & Rent", amount: 16000 },
+      { category: "Food & Dining", amount: 8400 },
+      { category: "Shopping", amount: 4500 },
+      { category: "Utilities", amount: 3500 },
+    ];
+    updateChart(demoCategories);
+    if (typeof checkNewbieGuide === "function") {
+      checkNewbieGuide(demoCategories.length);
+    }
+    return;
+  }
+
   const monthFilter = document.getElementById("monthFilter");
 
   let url = `${API_URL}/api/dashboard/`;
@@ -694,6 +774,29 @@ async function loadDashboard() {
 ========================= */
 
 async function loadExpenses() {
+  if (token === "demo_guest_token") {
+    expensesData = [
+      { id: 1, category: "Food", amount: 450, description: "Starbucks Coffee", date: new Date().toISOString().split("T")[0] },
+      { id: 2, category: "Groceries", amount: 3200, description: "Weekly Grocery Market", date: new Date().toISOString().split("T")[0] },
+      { id: 3, category: "Entertainment", amount: 649, description: "Netflix Premium", date: new Date().toISOString().split("T")[0] },
+      { id: 4, category: "Bills", amount: 1450, description: "Electricity & WiFi", date: new Date().toISOString().split("T")[0] },
+    ];
+    const container = document.getElementById("expenseList");
+    if (container) {
+      container.innerHTML = expensesData.map(expense => `
+        <div class="expense-item">
+          <div class="expense-icon">${getCategoryIcon(expense.category)}</div>
+          <div class="expense-info">
+            <strong>${escapeHtml(expense.description || expense.category)}</strong>
+            <small>${escapeHtml(expense.category)} · Today</small>
+          </div>
+          <div class="expense-amount">-₹${expense.amount.toLocaleString("en-IN")}</div>
+        </div>
+      `).join("");
+    }
+    return;
+  }
+
   try {
     const monthFilter = document.getElementById("monthFilter");
 
@@ -998,11 +1101,11 @@ function updateIncomeExpenseChart(monthlyIncome = [], monthlyExpenses = []) {
 
           data: uniqueLabels.length ? incomeValues : [0],
 
-          backgroundColor: "rgba(57, 217, 138, 0.75)",
+          backgroundColor: "rgba(16, 185, 129, 0.85)",
 
           borderRadius: 8,
 
-          maxBarThickness: 50,
+          maxBarThickness: 44,
         },
 
         {
@@ -1010,11 +1113,11 @@ function updateIncomeExpenseChart(monthlyIncome = [], monthlyExpenses = []) {
 
           data: uniqueLabels.length ? expenseValues : [0],
 
-          backgroundColor: "rgba(255, 107, 129, 0.75)",
+          backgroundColor: "rgba(244, 63, 94, 0.85)",
 
           borderRadius: 8,
 
-          maxBarThickness: 50,
+          maxBarThickness: 44,
         },
       ],
     },
@@ -1031,11 +1134,17 @@ function updateIncomeExpenseChart(monthlyIncome = [], monthlyExpenses = []) {
           position: "top",
 
           labels: {
-            color: "#aab1c5",
+            color: "#475569",
 
             usePointStyle: true,
 
-            padding: 20,
+            padding: 16,
+
+            font: {
+              family: "'Plus Jakarta Sans', sans-serif",
+              size: 11,
+              weight: "600",
+            },
           },
         },
       },
@@ -1043,7 +1152,8 @@ function updateIncomeExpenseChart(monthlyIncome = [], monthlyExpenses = []) {
       scales: {
         x: {
           ticks: {
-            color: "#9ba3bd",
+            color: "#64748b",
+            font: { family: "'Plus Jakarta Sans', sans-serif", size: 10 },
           },
 
           grid: {
@@ -1055,7 +1165,8 @@ function updateIncomeExpenseChart(monthlyIncome = [], monthlyExpenses = []) {
           beginAtZero: true,
 
           ticks: {
-            color: "#9ba3bd",
+            color: "#64748b",
+            font: { family: "'Plus Jakarta Sans', sans-serif", size: 10 },
 
             callback: function (value) {
               return "₹" + Number(value).toLocaleString("en-IN");
@@ -1063,7 +1174,7 @@ function updateIncomeExpenseChart(monthlyIncome = [], monthlyExpenses = []) {
           },
 
           grid: {
-            color: "rgba(255,255,255,0.05)",
+            color: "rgba(0, 0, 0, 0.05)",
           },
         },
       },
@@ -1113,16 +1224,16 @@ function updateCategoryAnalyticsChart(categories = []) {
 
           backgroundColor: hasData
             ? [
-                "#6d7cff",
-                "#a16dff",
-                "#39d98a",
-                "#ffb547",
-                "#ff6b81",
-                "#36c5f0",
-                "#9aa4ff",
-                "#c77dff",
+                "#f59e0b",
+                "#10b981",
+                "#3b82f6",
+                "#8b5cf6",
+                "#ec4899",
+                "#06b6d4",
+                "#f97316",
+                "#14b8a6",
               ]
-            : ["rgba(255,255,255,0.08)"],
+            : ["rgba(0, 0, 0, 0.06)"],
 
           borderWidth: 0,
 
@@ -1147,11 +1258,17 @@ function updateCategoryAnalyticsChart(categories = []) {
           position: "bottom",
 
           labels: {
-            color: "#aab1c5",
+            color: "#475569",
 
-            padding: 15,
+            padding: 14,
 
             usePointStyle: true,
+
+            font: {
+              family: "'Plus Jakarta Sans', sans-serif",
+              size: 11,
+              weight: "600",
+            },
           },
         },
       },
@@ -1328,7 +1445,7 @@ function updateMonthlyComparisonChart(comparison) {
 
           data: [previousExpenses, currentExpenses],
 
-          backgroundColor: ["rgba(161,109,255,0.75)", "rgba(109,124,255,0.85)"],
+          backgroundColor: ["rgba(245, 158, 11, 0.7)", "rgba(217, 119, 6, 0.9)"],
 
           borderRadius: 10,
 
@@ -1357,7 +1474,8 @@ function updateMonthlyComparisonChart(comparison) {
           },
 
           ticks: {
-            color: "#9ba3bd",
+            color: "#64748b",
+            font: { family: "'Plus Jakarta Sans', sans-serif", size: 10 },
           },
         },
 
@@ -1365,7 +1483,8 @@ function updateMonthlyComparisonChart(comparison) {
           beginAtZero: true,
 
           ticks: {
-            color: "#9ba3bd",
+            color: "#64748b",
+            font: { family: "'Plus Jakarta Sans', sans-serif", size: 10 },
 
             callback: function (value) {
               return "₹" + Number(value).toLocaleString("en-IN");
@@ -1373,7 +1492,7 @@ function updateMonthlyComparisonChart(comparison) {
           },
 
           grid: {
-            color: "rgba(255,255,255,0.05)",
+            color: "rgba(0, 0, 0, 0.05)",
           },
         },
       },
@@ -3999,7 +4118,7 @@ function renderStockPriceChart(data) {
           },
 
           grid: {
-            color: "rgba(255,255,255,0.05)",
+            color: "rgba(0, 0, 0, 0.05)",
           },
 
           ticks: {
@@ -5764,22 +5883,22 @@ async function deleteExpense(id) {
 ========================================================= */
 
 function updateActiveNavigation(activeId) {
-  document.querySelectorAll(".nav-item, .mobile-nav-item").forEach((item) => {
+  document.querySelectorAll(".nav-item, .mobile-nav-item, .desktop-nav-link").forEach((item) => {
     item.classList.remove("active");
   });
 
   document.getElementById(activeId)?.classList.add("active");
 
-  const mobileMap = {
-    dashboardNav: "mobileNavDashboard",
-    analyticsNav: "mobileNavAnalytics",
-    transactionsNav: "mobileNavTransactions",
-    smartInvestNav: "mobileNavSmartInvest",
+  const navMap = {
+    dashboardNav: ["dashboardNav", "mobileNavDashboard", "desktopNavDashboard"],
+    analyticsNav: ["analyticsNav", "mobileNavAnalytics", "desktopNavAnalytics"],
+    transactionsNav: ["transactionsNav", "mobileNavTransactions", "desktopNavTransactions"],
+    smartInvestNav: ["smartInvestNav", "mobileNavSmartInvest", "desktopNavSmartInvest"],
   };
-  const mobileId = mobileMap[activeId];
-  if (mobileId) {
-    document.getElementById(mobileId)?.classList.add("active");
-  }
+  const targets = navMap[activeId] || [activeId];
+  targets.forEach((id) => {
+    document.getElementById(id)?.classList.add("active");
+  });
 }
 
 /* =========================================================
@@ -6050,6 +6169,7 @@ function escapeHtml(text) {
 let toastTimer = null;
 
 function showToast(message) {
+  window.toast = showToast;
   const toast = document.getElementById("toast");
 
   const toastMessage = document.getElementById("toastMessage");
