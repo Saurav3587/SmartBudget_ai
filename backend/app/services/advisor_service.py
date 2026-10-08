@@ -4,7 +4,9 @@ import os
 import urllib.request
 import urllib.error
 from typing import Any, Dict, List, Optional
+from dotenv import load_dotenv
 
+load_dotenv()
 logger = logging.getLogger(__name__)
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
@@ -196,8 +198,8 @@ def query_gemini_advisor(
         }
     }
 
-    # Try gemini-1.5-flash with fallback
-    models_to_try = ["gemini-1.5-flash", "gemini-2.0-flash"]
+    # Try reliable models supported on Google Gemini API
+    models_to_try = ["gemini-3.5-flash", "gemini-flash-latest", "gemini-3.8-flash"]
     
     for model_name in models_to_try:
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={api_key}"
