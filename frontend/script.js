@@ -262,8 +262,9 @@ function showApp() {
 
 function updateUserDisplay() {
     if (!currentUser) return;
-    const name = currentUser.name || "User";
-    const initial = name.charAt(0).toUpperCase();
+    const fullName = (currentUser.name || "User").trim();
+    const firstName = fullName.split(/\s+/)[0] || "User";
+    const initial = firstName.charAt(0).toUpperCase();
 
     const userNameEl = document.getElementById("userName");
     const userInitialEl = document.getElementById("userInitial");
@@ -272,13 +273,14 @@ function updateUserDisplay() {
     const profileDisplayEmail = document.getElementById("profileDisplayEmail");
     const profileUserIdBadge = document.getElementById("profileUserIdBadge");
 
-    if (userNameEl) userNameEl.textContent = name;
+    if (userNameEl) userNameEl.textContent = firstName;
     if (userInitialEl) userInitialEl.textContent = initial;
     if (profileAvatarLetter) profileAvatarLetter.textContent = initial;
-    if (profileDisplayName) profileDisplayName.textContent = name;
+    if (profileDisplayName) profileDisplayName.textContent = fullName;
     if (profileDisplayEmail) profileDisplayEmail.textContent = currentUser.email || "member@kuberix.ai";
     if (profileUserIdBadge) profileUserIdBadge.textContent = "ID: " + (currentUser.user_id || "KB839210");
 }
+
 
 // =========================================================
 // NAVIGATION
@@ -503,6 +505,13 @@ function handleBudgetSettingsSubmit(e) {
     updateDashboardUI();
 }
 
+let isBudgetExpanded = false;
+
+function toggleBudgetViewAll() {
+    isBudgetExpanded = !isBudgetExpanded;
+    updateDashboardUI();
+}
+
 function renderBudgetSection(catTotals, totalSpent) {
     const limits = getBudgetLimits();
     const overall = limits.overall || 35000;
@@ -537,55 +546,109 @@ function renderBudgetSection(catTotals, totalSpent) {
         overallBarEl.className = "budget-bar-fill " + (pct > 100 ? "danger" : pct >= 75 ? "warning" : "safe");
     }
 
-    if (catListEl) {
-        const categories = [
-            { key: "food", label: "Food & Dining", limit: limits.food || 10000, icon: "🍔" },
-            { key: "bills", label: "Bills & Utilities", limit: limits.bills || 8000, icon: "⚡" },
-            { key: "travel", label: "Travel & Fuel", limit: limits.travel || 5000, icon: "🚗" },
-            { key: "shopping", label: "Shopping", limit: limits.shopping || 6000, icon: "🛍️" }
-        ];
+    if (!catListEl) return;
 
-        // Also display other categories that have logged expenses
-        if (catTotals) {
-            Object.keys(catTotals).forEach(cat => {
-                if (!categories.some(c => c.key === cat) && catTotals[cat] > 0) {
-                    categories.push({
-                        key: cat,
-                        label: capitalize(cat),
-                        limit: limits[cat] || Math.max(5000, Math.round(catTotals[cat] * 1.25)),
-                        icon: "🏷️"
-                    });
-                }
-            });
-        }
+    const categoryMeta = {
+        food: { label: "Food & Dining", defaultLimit: limits.food || 10000, icon: "🍔" },
+        dining: { label: "Food & Dining", defaultLimit: limits.food || 10000, icon: "🍔" },
+        bills: { label: "Bills & Utilities", defaultLimit: limits.bills || 8000, icon: "⚡" },
+        utilities: { label: "Bills & Utilities", defaultLimit: limits.bills || 8000, icon: "⚡" },
+        travel: { label: "Travel & Fuel", defaultLimit: limits.travel || 5000, icon: "🚗" },
+        fuel: { label: "Travel & Fuel", defaultLimit: limits.travel || 5000, icon: "🚗" },
+        transport: { label: "Travel & Fuel", defaultLimit: limits.travel || 5000, icon: "🚗" },
+        shopping: { label: "Shopping", defaultLimit: limits.shopping || 6000, icon: "🛍️" },
+        groceries: { label: "Groceries", defaultLimit: 7000, icon: "🛒" },
+        health: { label: "Health & Medical", defaultLimit: 4000, icon: "💊" },
+        medical: { label: "Health & Medical", defaultLimit: 4000, icon: "💊" },
+        entertainment: { label: "Entertainment", defaultLimit: 4000, icon: "🎬" },
+        movies: { label: "Entertainment", defaultLimit: 4000, icon: "🎬" },
+        investments: { label: "Investments", defaultLimit: 15000, icon: "📈" },
+        stocks: { label: "Stocks & Crypto", defaultLimit: 10000, icon: "📊" },
+        education: { label: "Education", defaultLimit: 5000, icon: "📚" }
+    };
 
-        catListEl.innerHTML = categories.map(item => {
-            const catSpent = (catTotals && catTotals[item.key]) || 0;
-            const catLimit = item.limit;
-            const catPct = catLimit > 0 ? Math.round((catSpent / catLimit) * 100) : 0;
-            const statusClass = catPct > 100 ? "danger" : catPct >= 75 ? "warning" : "safe";
-            const statusLabel = catPct > 100 ? `Exceeded (${catPct}%)` : `${catPct}%`;
+    // Filter ONLY categories in which the user has actually spent money (> 0)
+    const activeCategories = [];
+    if (catTotals) {
+        Object.entries(catTotals).forEach(([key, amount]) => {
+            const catSpent = Number(amount || 0);
+            if (catSpent > 0) {
+                const lowerKey = key.toLowerCase();
+                const meta = categoryMeta[lowerKey] || {
+                    label: capitalize(key),
+                    defaultLimit: limits[lowerKey] || Math.max(5000, Math.round(catSpent * 1.25)),
+                    icon: "🏷️"
+                };
+                const catLimit = limits[lowerKey] || meta.defaultLimit;
+                activeCategories.push({
+                    key: lowerKey,
+                    label: meta.label,
+                    icon: meta.icon,
+                    spent: catSpent,
+                    limit: catLimit
+                });
+            }
+        });
+    }
 
-            return `
-                <div class="category-budget-row">
-                    <div class="cat-budget-header">
-                        <div class="cat-budget-title">
-                            <span>${item.icon}</span>
-                            <span>${item.label}</span>
-                            <span class="cat-budget-badge ${statusClass}">${statusLabel}</span>
-                        </div>
-                        <div class="cat-budget-amounts">
-                            <strong>${formatCurrency(catSpent)}</strong> / ${formatCurrency(catLimit)}
-                        </div>
+    // Sort descending by highest spent amount
+    activeCategories.sort((a, b) => b.spent - a.spent);
+
+    if (activeCategories.length === 0) {
+        catListEl.innerHTML = `
+            <div class="budget-empty-hint">
+                <span>✨ No category outflows logged yet this month.</span>
+            </div>
+        `;
+        return;
+    }
+
+    // Display top 2 by default; display all if expanded
+    const visibleCategories = isBudgetExpanded ? activeCategories : activeCategories.slice(0, 2);
+
+    const metersHtml = visibleCategories.map(item => {
+        const catSpent = item.spent;
+        const catLimit = item.limit;
+        const catPct = catLimit > 0 ? Math.round((catSpent / catLimit) * 100) : 0;
+        const statusClass = catPct > 100 ? "danger" : catPct >= 75 ? "warning" : "safe";
+        const statusLabel = catPct > 100 ? `Exceeded (${catPct}%)` : `${catPct}%`;
+
+        return `
+            <div class="category-budget-row">
+                <div class="cat-budget-header">
+                    <div class="cat-budget-title">
+                        <span>${item.icon}</span>
+                        <span>${item.label}</span>
+                        <span class="cat-budget-badge ${statusClass}">${statusLabel}</span>
                     </div>
-                    <div class="cat-meter-track">
-                        <div class="cat-meter-fill ${statusClass}" style="width: ${Math.min(catPct, 100)}%;"></div>
+                    <div class="cat-budget-amounts">
+                        <strong>${formatCurrency(catSpent)}</strong> / ${formatCurrency(catLimit)}
                     </div>
                 </div>
-            `;
-        }).join("");
+                <div class="cat-meter-track">
+                    <div class="cat-meter-fill ${statusClass}" style="width: ${Math.min(catPct, 100)}%;"></div>
+                </div>
+            </div>
+        `;
+    }).join("");
+
+    let toggleHtml = "";
+    if (activeCategories.length > 2) {
+        toggleHtml = `
+            <div class="budget-toggle-row">
+                <button type="button" class="budget-toggle-btn" onclick="toggleBudgetViewAll()">
+                    <span>${isBudgetExpanded ? "Show Less" : `View All (${activeCategories.length})`}</span>
+                    <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" style="${isBudgetExpanded ? 'transform: rotate(180deg);' : ''}">
+                        <polyline points="6 9 12 15 18 9"/>
+                    </svg>
+                </button>
+            </div>
+        `;
     }
+
+    catListEl.innerHTML = metersHtml + toggleHtml;
 }
+
 
 // =========================================================
 // CHARTS (CHART.JS)
