@@ -1,5 +1,5 @@
 /**
- * SmartBudget AI — Client Application Script
+ * Kuberix — AI Financial Intelligence & Wealth
  * Built from scratch: Clean, modular, zero bloat, pure vector SVGs.
  */
 
@@ -7,8 +7,8 @@
 // APPLICATION STATE
 // =========================================================
 const API_BASE = ""; // Relative path to FastAPI backend
-let token = localStorage.getItem("smartbudget_token") || null;
-let currentUser = JSON.parse(localStorage.getItem("smartbudget_user") || "null");
+let token = localStorage.getItem("kuberix_token") || localStorage.getItem("smartbudget_token") || null;
+let currentUser = JSON.parse(localStorage.getItem("kuberix_user") || localStorage.getItem("smartbudget_user") || "null");
 
 let transactionsData = [];
 let isBalanceHidden = false;
@@ -117,6 +117,8 @@ async function handleLoginSubmit(e) {
         const data = await res.json();
         token = data.access_token;
         currentUser = data.user;
+        localStorage.setItem("kuberix_token", token);
+        localStorage.setItem("kuberix_user", JSON.stringify(currentUser));
         localStorage.setItem("smartbudget_token", token);
         localStorage.setItem("smartbudget_user", JSON.stringify(currentUser));
 
@@ -125,13 +127,15 @@ async function handleLoginSubmit(e) {
     } catch (err) {
         console.warn("Backend auth failed, checking fallback:", err.message);
         // Fallback for seamless demo testing if backend is offline or credentials don't exist yet
-        if (email === "saurav@smartbudget.ai" || email.includes("@")) {
+        if (email === "saurav@kuberix.ai" || email === "saurav@smartbudget.ai" || email.includes("@")) {
             token = "demo_session_token_" + Date.now();
             currentUser = {
                 name: email.split("@")[0].replace(".", " "),
                 email: email,
-                user_id: "SB" + Math.floor(100000 + Math.random() * 900000)
+                user_id: "KB" + Math.floor(100000 + Math.random() * 900000)
             };
+            localStorage.setItem("kuberix_token", token);
+            localStorage.setItem("kuberix_user", JSON.stringify(currentUser));
             localStorage.setItem("smartbudget_token", token);
             localStorage.setItem("smartbudget_user", JSON.stringify(currentUser));
             showToast("Welcome back, " + currentUser.name);
@@ -202,9 +206,11 @@ function enterDemoMode() {
     token = "demo_live_token";
     currentUser = {
         name: "Saurav Kumar",
-        email: "saurav@smartbudget.ai",
-        user_id: "SB839210"
+        email: "saurav@kuberix.ai",
+        user_id: "KB839210"
     };
+    localStorage.setItem("kuberix_token", token);
+    localStorage.setItem("kuberix_user", JSON.stringify(currentUser));
     localStorage.setItem("smartbudget_token", token);
     localStorage.setItem("smartbudget_user", JSON.stringify(currentUser));
     
@@ -230,6 +236,8 @@ function enterDemoMode() {
 function handleLogout() {
     token = null;
     currentUser = null;
+    localStorage.removeItem("kuberix_token");
+    localStorage.removeItem("kuberix_user");
     localStorage.removeItem("smartbudget_token");
     localStorage.removeItem("smartbudget_user");
     
@@ -268,8 +276,8 @@ function updateUserDisplay() {
     if (userInitialEl) userInitialEl.textContent = initial;
     if (profileAvatarLetter) profileAvatarLetter.textContent = initial;
     if (profileDisplayName) profileDisplayName.textContent = name;
-    if (profileDisplayEmail) profileDisplayEmail.textContent = currentUser.email || "member@smartbudget.ai";
-    if (profileUserIdBadge) profileUserIdBadge.textContent = "ID: " + (currentUser.user_id || "SB839210");
+    if (profileDisplayEmail) profileDisplayEmail.textContent = currentUser.email || "member@kuberix.ai";
+    if (profileUserIdBadge) profileUserIdBadge.textContent = "ID: " + (currentUser.user_id || "KB839210");
 }
 
 // =========================================================
@@ -798,7 +806,7 @@ async function loadInsights() {
         if (transactionsData.length === 0) {
             insightsList.push({
                 icon: "✨",
-                title: "Welcome to SmartBudget AI",
+                title: "Welcome to Kuberix AI",
                 message: "Record your first income or expense to generate live financial analytics, budget pacing, and alerts."
             });
         } else {
@@ -1315,7 +1323,7 @@ function exportDataCSV() {
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = `smartbudget_export_${new Date().toISOString().slice(0, 10)}.csv`;
+    a.download = `kuberix_statement_${new Date().toISOString().slice(0, 10)}.csv`;
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);

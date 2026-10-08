@@ -23,8 +23,8 @@ Base.metadata.create_all(bind=engine)
 
 # Create FastAPI application
 app = FastAPI(
-    title="SmartBudget_AI API",
-    description="AI-powered personal finance management API",
+    title="Kuberix API",
+    description="AI-powered personal finance and wealth management API",
     version="1.0.0",
 )
 
@@ -76,7 +76,7 @@ app.include_router(
 def health():
     return {
         "status": "healthy",
-        "application": "SmartBudget_AI",
+        "application": "Kuberix",
         "version": "1.0.0"
     }
 
