@@ -134,4 +134,25 @@ class HoldingResponse(BaseModel):
     created_at: Optional[datetime] = None
 
     class Config:
-        from_attributes = True  
+        from_attributes = True
+
+
+# =========================================================
+# AI ADVISOR SCHEMAS
+# =========================================================
+
+class ChatMessage(BaseModel):
+    role: str = "user"  # "user" or "assistant"
+    content: str
+
+
+class AdvisorChatRequest(BaseModel):
+    message: str = Field(min_length=1, max_length=1500)
+    history: Optional[list[ChatMessage]] = Field(default_factory=list)
+    client_financial_context: Optional[dict] = None
+
+
+class AdvisorChatResponse(BaseModel):
+    reply: str
+    source: str
+    metrics_summary: Optional[dict] = None

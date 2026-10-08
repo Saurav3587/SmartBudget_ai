@@ -5,6 +5,8 @@ from sqlalchemy.orm import Session
 from ..database import get_db
 from ..models import Expense, Income
 from ..security import get_current_user
+from ..schemas import AdvisorChatRequest, AdvisorChatResponse
+from ..services.advisor_service import query_gemini_advisor
 
 router = APIRouter(prefix="/insights", tags=["Insights"])
 
@@ -161,3 +163,67 @@ def get_insights(
         "savings_rate": savings_rate,
         "insights": insights
     }
+
+
+@router.post("/advisor/chat", response_model=AdvisorChatResponse)
+def chat_with_advisor(
+    payload: AdvisorChatRequest,
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(get_current_user)
+):
+    user_id = current_user.get("user_id", "")
+    is_demo = current_user.get("is_demo", False) or user_id.startswith("demo_") or user_id.startswith("KB8")
+
+    # Start with client context if provided (vital for demo mode or offline sync)
+    client_ctx = payload.client_financial_context or {}
+    total_income = float(client_ctx.get("total_income", 0.0))
+    total_expenses = float(client_ctx.get("total_expenses", 0.0))
+    top_cat = client_ctx.get("top_category", "discretionary")
+    top_cat_amount = float(client_ctx.get("top_category_amount", 0.0))
+    overall_limit = float(client_ctx.get("overall_budget_limit", 35000.0))
+    categories_breakdown = client_ctx.get("categories_breakdown", {})
+
+    # If real user with DB records, calculate live stats from database
+    if not is_demo and user_id:
+        try:
+            db_expenses = db.query(Expense).filter(Expense.user_id == user_id).all()
+            db_incomes = db.query(Income).filter(Income.user_id == user_id).all()
+
+            if db_expenses or db_incomes:
+                total_income = sum(float(inc.amount) for inc in db_incomes)
+                total_expenses = sum(float(exp.amount) for exp in db_expenses)
+                cat_map = {}
+                for exp in db_expenses:
+                    cat = exp.category or "other"
+                    cat_map[cat] = cat_map.get(cat, 0.0) + float(exp.amount)
+                
+                categories_breakdown = cat_map
+                if cat_map:
+                    top_cat = max(cat_map, key=cat_map.get)
+                    top_cat_amount = cat_map[top_cat]
+        except Exception:
+            pass  # Fall back to client context smoothly
+
+    metrics = {
+        "total_income": total_income,
+        "total_expenses": total_expenses,
+        "top_category": top_cat,
+        "top_category_amount": top_cat_amount,
+        "overall_budget_limit": overall_limit,
+        "categories_breakdown": categories_breakdown
+    }
+
+    history_dicts = [{"role": msg.role, "content": msg.content} for msg in payload.history] if payload.history else []
+    
+    result = query_gemini_advisor(
+        user_message=payload.message,
+        conversation_history=history_dicts,
+        metrics=metrics
+    )
+
+    return AdvisorChatResponse(
+        reply=result["reply"],
+        source=result["source"],
+        metrics_summary=result.get("metrics_summary")
+    )
+

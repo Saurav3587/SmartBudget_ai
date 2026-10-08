@@ -1780,15 +1780,32 @@ function closeAiAdvisorModal() {
     closeModal("aiAdvisorModal");
 }
 
+let advisorChatHistory = [];
+
+function formatAdvisorMarkdown(text) {
+    if (!text) return "";
+    let formatted = text
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;");
+    // Bold: **text**
+    formatted = formatted.replace(/\*\*(.*?)\*\*/g, "<strong>$1</strong>");
+    // Bullet points: • or -
+    formatted = formatted.replace(/^[\*\-\•]\s+(.*)$/gm, "• $1");
+    // Line breaks
+    formatted = formatted.replace(/\n/g, "<br>");
+    return formatted;
+}
+
 function sendAdvisorPrompt(promptText) {
-    const input = document.getElementById("advisorInputText");
+    const input = document.getElementById("advisorUserInput") || document.getElementById("advisorInputText");
     if (input) input.value = promptText;
     handleAdvisorChatSubmit();
 }
 
-function handleAdvisorChatSubmit(e) {
+async function handleAdvisorChatSubmit(e) {
     if (e) e.preventDefault();
-    const input = document.getElementById("advisorInputText");
+    const input = document.getElementById("advisorUserInput") || document.getElementById("advisorInputText");
     const thread = document.getElementById("advisorChatThread");
     if (!input || !thread) return;
 
@@ -1803,16 +1820,101 @@ function handleAdvisorChatSubmit(e) {
     input.value = "";
     thread.scrollTop = thread.scrollHeight;
 
-    // Generate dynamic intelligent response based on actual financial stats
-    setTimeout(() => {
-        const botResponse = generateAdvisorResponse(userText);
+    // Track user message in history
+    advisorChatHistory.push({ role: "user", content: userText });
+
+    // Show pulsing thinking indicator
+    const thinkingBubble = document.createElement("div");
+    thinkingBubble.className = "advisor-msg bot thinking";
+    thinkingBubble.id = "advisorThinkingBubble";
+    thinkingBubble.innerHTML = `
+        <span class="typing-dot"></span>
+        <span class="typing-dot"></span>
+        <span class="typing-dot"></span>
+    `;
+    thread.appendChild(thinkingBubble);
+    thread.scrollTop = thread.scrollHeight;
+
+    // Calculate live financial numbers from client state
+    let totalIncome = 0;
+    let totalExpenses = 0;
+    const catTotals = {};
+
+    transactionsData.forEach(t => {
+        const amt = Number(t.amount || 0);
+        if (t.type === "income") totalIncome += amt;
+        else {
+            totalExpenses += amt;
+            const cat = (t.category || t.title || "other").toLowerCase();
+            catTotals[cat] = (catTotals[cat] || 0) + amt;
+        }
+    });
+
+    let topCat = "discretionary";
+    let topCatAmount = 0;
+    Object.entries(catTotals).forEach(([k, v]) => {
+        if (v > topCatAmount) {
+            topCatAmount = v;
+            topCat = k;
+        }
+    });
+
+    const limits = getBudgetLimits();
+    const overallLimit = limits.overall || 35000;
+
+    const clientCtx = {
+        total_income: totalIncome,
+        total_expenses: totalExpenses,
+        top_category: topCat,
+        top_category_amount: topCatAmount,
+        overall_budget_limit: overallLimit,
+        categories_breakdown: catTotals
+    };
+
+    let botResponseText = "";
+    let sourceLabel = "";
+
+    try {
+        const headers = { "Content-Type": "application/json" };
+        if (token) headers["Authorization"] = `Bearer ${token}`;
+
+        const res = await fetch("/api/insights/advisor/chat", {
+            method: "POST",
+            headers: headers,
+            body: JSON.stringify({
+                message: userText,
+                history: advisorChatHistory.slice(-6),
+                client_financial_context: clientCtx
+            })
+        });
+
+        if (res.ok) {
+            const data = await res.json();
+            botResponseText = data.reply;
+            sourceLabel = data.source ? (data.source.includes("gemini") ? "✦ Powered by Gemini AI" : "✦ Kuberix Financial Engine") : "";
+        } else {
+            throw new Error("Advisor endpoint returned " + res.status);
+        }
+    } catch (err) {
+        console.warn("API Advisor chat failed, using instant local engine:", err);
+        botResponseText = generateAdvisorResponse(userText);
+        sourceLabel = "✦ Kuberix Intelligence";
+    } finally {
+        if (thinkingBubble && thinkingBubble.parentNode) {
+            thinkingBubble.parentNode.removeChild(thinkingBubble);
+        }
+
         const botMsg = document.createElement("div");
         botMsg.className = "advisor-msg bot";
-        botMsg.innerHTML = botResponse;
+        botMsg.innerHTML = formatAdvisorMarkdown(botResponseText) + 
+            (sourceLabel ? `<span class="advisor-source-tag">${sourceLabel}</span>` : "");
         thread.appendChild(botMsg);
         thread.scrollTop = thread.scrollHeight;
-    }, 380);
+
+        advisorChatHistory.push({ role: "assistant", content: botResponseText });
+    }
 }
+
 
 function generateAdvisorResponse(query) {
     const q = (query || "").toLowerCase();
