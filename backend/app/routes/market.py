@@ -6,7 +6,6 @@ from fastapi import (
 )
 
 import yfinance as yf
-import math
 
 from ..security import get_current_user
 

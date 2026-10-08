@@ -1,2944 +1,1051 @@
 <!DOCTYPE html>
 <html lang="en">
-
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
-    <meta name="theme-color" content="#f7f5f0">
+    <meta name="theme-color" content="#f8f6f0">
     <meta name="apple-mobile-web-app-capable" content="yes">
     <meta name="apple-mobile-web-app-status-bar-style" content="default">
     <meta name="apple-mobile-web-app-title" content="SmartBudget">
     <meta name="mobile-web-app-capable" content="yes">
     <meta name="format-detection" content="telephone=no">
 
-    <title>SmartBudget AI - Personal Finance & Investments</title>
-    <meta name="description" content="SmartBudget AI is a sleek, mobile-first personal finance tracker, budget planner, and investment intelligence app.">
+    <title>SmartBudget AI - Personal Finance & Wealth Intelligence</title>
+    <meta name="description" content="AI-powered mobile-first personal finance tracker, spending analytics, and wealth intelligence.">
 
+    <!-- Google Fonts -->
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&family=Newsreader:ital,opsz,wght@1,6..72,400;1,6..72,600;1,6..72,700&family=Plus+Jakarta+Sans:ital,wght@0,300;0,400;0,500;0,600;0,700;0,800;1,400;1,600&family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+    <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@500;600;700&display=swap" rel="stylesheet">
 
+    <!-- Chart.js -->
+    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+
+    <!-- Stylesheet -->
     <link rel="stylesheet" href="style.css">
 </head>
-
 <body>
 
-    <div class="background-glow glow-1"></div>
-    <div class="background-glow glow-2"></div>
+    <!-- AMBIENT GLOW BACKGROUND -->
+    <div class="ambient-glow glow-top"></div>
+    <div class="ambient-glow glow-bottom"></div>
 
-
-    <!-- AUTH PAGE (FIGMA LUXURY DESIGN) -->
-    <section id="authPage" class="auth-page">
-        <div class="auth-wrapper">
-
-            <!-- LEFT BRAND SHOWCASE PANEL -->
-            <div class="auth-showcase">
-                <div class="auth-showcase-rings"></div>
-
-                <div class="auth-brand-badge">
-                    <div class="auth-logo-icon">📈</div>
-                    <span class="auth-brand-title">SmartBudget<span>AI</span></span>
-                </div>
-
-                <div class="auth-hero-text">
-                    <span class="auth-eyebrow">✦ FINANCIAL INTELLIGENCE</span>
-                    <h1>Build wealth with <span class="highlight-serif">intelligence.</span></h1>
-                    <p class="auth-hero-desc">Personalized financial tracking, automated spending insights, and intelligent portfolio guidance all in one place.</p>
-                </div>
-
-                <div class="auth-social-proof">
-                    <div class="auth-avatar-stack">
-                        <span class="avatar-circle av-1">👨‍💼</span>
-                        <span class="avatar-circle av-2">👩‍💻</span>
-                        <span class="avatar-circle av-3">👨‍🔬</span>
+    <!-- =========================================================
+         SCREEN 1: AUTHENTICATION (LOGIN & SIGN UP)
+    ========================================================= -->
+    <section id="authPage" class="auth-screen">
+        <div class="auth-container">
+            
+            <!-- BRAND EMBLEM & HEADER -->
+            <div class="auth-brand-header">
+                <div class="brand-logo-pill">
+                    <div class="brand-icon">
+                        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                            <path d="M3 3v18h18"/>
+                            <path d="m19 9-5 5-4-4-3 3"/>
+                        </svg>
                     </div>
-                    <div class="auth-proof-text">
-                        <div class="auth-stars">★★★★★ <small>4.9/5</small></div>
-                        <span>Loved by 10,000+ investors</span>
-                    </div>
+                    <span class="brand-name">SmartBudget<span class="brand-ai">AI</span></span>
                 </div>
-
-                <div class="auth-floating-metric">
-                    <div class="metric-icon-bubble">✦</div>
-                    <div class="metric-info">
-                        <small>Personal Finance</small>
-                        <strong>Net Growth</strong>
-                    </div>
-                    <span class="metric-badge-gain">+₹18,450 ↗</span>
-                </div>
+                <p class="auth-kicker">Financial Intelligence System</p>
             </div>
 
-            <!-- RIGHT AUTH FORM PANEL -->
-            <div class="auth-form-side">
-                <div class="auth-form-card">
+            <!-- SEGMENTED TABS (SIGN IN / SIGN UP) -->
+            <div class="auth-tabs-row">
+                <button type="button" id="tabSignInBtn" class="auth-tab-btn active" onclick="switchAuthTab('login')">Sign In</button>
+                <button type="button" id="tabSignUpBtn" class="auth-tab-btn" onclick="switchAuthTab('register')">Create Account</button>
+            </div>
 
-                    <!-- SEGMENTED SWITCHER (FIGMA STYLE) -->
-                    <div class="auth-segmented-switch">
-                        <button type="button" id="tabSignIn" class="auth-switch-btn active" onclick="showLogin()">Sign In</button>
-                        <button type="button" id="tabSignUp" class="auth-switch-btn" onclick="showRegister()">Sign Up</button>
-                    </div>
-
-                    <!-- LOGIN SECTION -->
-                    <div id="authLogin">
-                        <div class="auth-header-text">
-                            <span class="auth-card-eyebrow">WELCOME BACK</span>
-                            <h2>Sign in to your account</h2>
-                            <p class="auth-subtitle">Enter your credentials to access your dashboard.</p>
-                        </div>
-
-                        <!-- QUICK SOCIAL LOGIN -->
-                        <button type="button" class="google-auth-btn" onclick="toast('Demo: Use email and password to log in')">
-                            <svg class="google-svg" viewBox="0 0 24 24" width="18" height="18">
-                                <path fill="#4285F4" d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"/>
-                                <path fill="#34A853" d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"/>
-                                <path fill="#FBBC05" d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.06H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.94l2.85-2.22.81-.63z"/>
-                                <path fill="#EA4335" d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.06l3.66 2.84c.87-2.6 3.3-4.52 6.16-4.52z"/>
-                            </svg>
-                            <span>Continue with Google</span>
-                        </button>
-
-                        <div class="auth-divider">
-                            <span>or continue with email</span>
-                        </div>
-
-                        <form id="loginForm">
-                            <div class="input-group">
-                                <label for="loginEmail">Email Address</label>
-                                <div class="input-icon-wrap">
-                                    <span class="field-icon">✉</span>
-                                    <input type="email" id="loginEmail" placeholder="name@example.com" required autocomplete="email">
-                                </div>
-                            </div>
-
-                            <div class="input-group">
-                                <div class="label-row">
-                                    <label for="loginPassword">Password</label>
-                                    <a href="javascript:void(0)" class="forgot-link" onclick="toast('Please reset password via backend administrator')">Forgot password?</a>
-                                </div>
-                                <div class="input-icon-wrap">
-                                    <span class="field-icon">🔒</span>
-                                    <input type="password" id="loginPassword" placeholder="••••••••" required autocomplete="current-password">
-                                    <button type="button" class="field-toggle-btn" onclick="toggleAuthPassword('loginPassword', this)" title="Toggle password visibility">👁</button>
-                                </div>
-                            </div>
-
-                            <div class="auth-remember-row">
-                                <label class="checkbox-container">
-                                    <input type="checkbox" id="rememberMe" checked>
-                                    <span class="checkmark"></span>
-                                    <span class="checkbox-label">Remember me for 30 days</span>
-                                </label>
-                            </div>
-
-                            <button type="submit" class="primary-btn auth-submit-btn">
-                                <span>Sign in to account</span>
-                                <span>→</span>
-                            </button>
-
-                            <button type="button" class="demo-guest-btn" onclick="enterDemoMode()">
-                                <span>⚡ Instant Preview / Explore Dashboard</span>
-                                <span>→</span>
-                            </button>
-                        </form>
-
-                        <p class="switch-auth">
-                            Don't have an account?
-                            <button type="button" class="switch-link-btn" onclick="showRegister()">
-                                Sign up for free
-                            </button>
-                        </p>
-                    </div>
-
-                    <!-- REGISTER SECTION -->
-                    <div id="authRegister" class="hidden">
-                        <div class="auth-header-text">
-                            <span class="auth-card-eyebrow">START YOUR JOURNEY</span>
-                            <h2>Create your account</h2>
-                            <p class="auth-subtitle">Join thousands managing their wealth smarter.</p>
-                        </div>
-
-                        <!-- QUICK SOCIAL LOGIN -->
-                        <button type="button" class="google-auth-btn" onclick="toast('Demo: Use email and password to sign up')">
-                            <svg class="google-svg" viewBox="0 0 24 24" width="18" height="18">
-                                <path fill="#4285F4" d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"/>
-                                <path fill="#34A853" d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"/>
-                                <path fill="#FBBC05" d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.06H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.94l2.85-2.22.81-.63z"/>
-                                <path fill="#EA4335" d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.06l3.66 2.84c.87-2.6 3.3-4.52 6.16-4.52z"/>
-                            </svg>
-                            <span>Sign up with Google</span>
-                        </button>
-
-                        <div class="auth-divider">
-                            <span>or register with email</span>
-                        </div>
-
-                        <form id="registerForm">
-                            <div class="input-group">
-                                <label for="registerName">Full Name</label>
-                                <div class="input-icon-wrap">
-                                    <span class="field-icon">👤</span>
-                                    <input type="text" id="registerName" placeholder="Saurav Kumar" required autocomplete="name">
-                                </div>
-                            </div>
-
-                            <div class="input-group">
-                                <label for="registerEmail">Email Address</label>
-                                <div class="input-icon-wrap">
-                                    <span class="field-icon">✉</span>
-                                    <input type="email" id="registerEmail" placeholder="name@example.com" required autocomplete="email">
-                                </div>
-                            </div>
-
-                            <div class="input-group">
-                                <label for="registerPassword">Password</label>
-                                <div class="input-icon-wrap">
-                                    <span class="field-icon">🔒</span>
-                                    <input type="password" id="registerPassword" placeholder="Create strong password" required autocomplete="new-password">
-                                    <button type="button" class="field-toggle-btn" onclick="toggleAuthPassword('registerPassword', this)" title="Toggle password visibility">👁</button>
-                                </div>
-                            </div>
-
-                            <button type="submit" class="primary-btn auth-submit-btn">
-                                <span>Create Account</span>
-                                <span>→</span>
-                            </button>
-
-                            <button type="button" class="demo-guest-btn" onclick="enterDemoMode()">
-                                <span>⚡ Instant Preview / Explore Dashboard</span>
-                                <span>→</span>
-                            </button>
-                        </form>
-
-                        <p class="switch-auth">
-                            Already have an account?
-                            <button type="button" class="switch-link-btn" onclick="showLogin()">
-                                Sign in
-                            </button>
-                        </p>
-                    </div>
-
-                    <p class="auth-legal-note">
-                        By continuing, you agree to SmartBudget AI's Terms of Service and Privacy Policy.
-                    </p>
-
+            <!-- SIGN IN VIEW -->
+            <div id="authLoginBox" class="auth-card-body">
+                <div class="auth-welcome-text">
+                    <h2>Welcome back</h2>
+                    <p>Enter your credentials to access your financial wallet</p>
                 </div>
+
+                <form id="loginForm" onsubmit="handleLoginSubmit(event)">
+                    <div class="form-group">
+                        <label for="loginEmail">Email Address</label>
+                        <div class="input-wrap">
+                            <span class="input-icon">
+                                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="16" x="2" y="4" rx="2"/><path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7"/></svg>
+                            </span>
+                            <input type="email" id="loginEmail" placeholder="saurav@smartbudget.ai" required autocomplete="email">
+                        </div>
+                    </div>
+
+                    <div class="form-group">
+                        <div class="label-split">
+                            <label for="loginPassword">Password</label>
+                            <a href="javascript:void(0)" class="forgot-link" onclick="openForgotModal()">Forgot?</a>
+                        </div>
+                        <div class="input-wrap">
+                            <span class="input-icon">
+                                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="11" x="3" y="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+                            </span>
+                            <input type="password" id="loginPassword" placeholder="••••••••" required autocomplete="current-password">
+                            <button type="button" class="eye-btn" onclick="togglePasswordVisibility('loginPassword', this)" aria-label="Toggle password visibility">
+                                <svg class="eye-svg" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>
+                            </button>
+                        </div>
+                    </div>
+
+                    <div class="remember-row">
+                        <label class="custom-checkbox-wrap">
+                            <input type="checkbox" id="rememberMe" checked>
+                            <span class="custom-checkbox-box"></span>
+                            <span class="custom-checkbox-label">Keep me signed in</span>
+                        </label>
+                    </div>
+
+                    <button type="submit" class="submit-btn primary-btn" id="loginSubmitBtn">
+                        <span>Sign in to Account</span>
+                        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/></svg>
+                    </button>
+                </form>
+
+                <div class="auth-divider">
+                    <span>or explore instantly</span>
+                </div>
+
+                <button type="button" class="demo-guest-btn" onclick="enterDemoMode()">
+                    <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+                    <span>Instant Live Preview / Demo Mode</span>
+                    <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>
+                </button>
+            </div>
+
+            <!-- SIGN UP VIEW -->
+            <div id="authRegisterBox" class="auth-card-body hidden">
+                <div class="auth-welcome-text">
+                    <h2>Create your account</h2>
+                    <p>Join thousands of members tracking finances with AI</p>
+                </div>
+
+                <form id="registerForm" onsubmit="handleRegisterSubmit(event)">
+                    <div class="form-group">
+                        <label for="registerName">Full Name</label>
+                        <div class="input-wrap">
+                            <span class="input-icon">
+                                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>
+                            </span>
+                            <input type="text" id="registerName" placeholder="Saurav Kumar" required autocomplete="name">
+                        </div>
+                    </div>
+
+                    <div class="form-group">
+                        <label for="registerEmail">Email Address</label>
+                        <div class="input-wrap">
+                            <span class="input-icon">
+                                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="16" x="2" y="4" rx="2"/><path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7"/></svg>
+                            </span>
+                            <input type="email" id="registerEmail" placeholder="saurav@smartbudget.ai" required autocomplete="email">
+                        </div>
+                    </div>
+
+                    <div class="form-group">
+                        <label for="registerPassword">Create Password</label>
+                        <div class="input-wrap">
+                            <span class="input-icon">
+                                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="11" x="3" y="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+                            </span>
+                            <input type="password" id="registerPassword" placeholder="Minimum 6 characters" required autocomplete="new-password">
+                            <button type="button" class="eye-btn" onclick="togglePasswordVisibility('registerPassword', this)" aria-label="Toggle password visibility">
+                                <svg class="eye-svg" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>
+                            </button>
+                        </div>
+                    </div>
+
+                    <button type="submit" class="submit-btn primary-btn" id="registerSubmitBtn">
+                        <span>Create Free Account</span>
+                        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/></svg>
+                    </button>
+                </form>
+
+                <div class="auth-divider">
+                    <span>or explore instantly</span>
+                </div>
+
+                <button type="button" class="demo-guest-btn" onclick="enterDemoMode()">
+                    <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+                    <span>Instant Live Preview / Demo Mode</span>
+                    <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>
+                </button>
+            </div>
+
+            <!-- SECURITY ASSURANCE -->
+            <div class="auth-security-footer">
+                <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+                <span>Bank-grade 256-bit encryption & privacy guaranteed</span>
             </div>
 
         </div>
     </section>
 
-
-    <!-- MAIN APP (MOBILE FIRST) -->
-
-    <div id="app" class="app hidden">
-
-        <!-- MAIN CONTENT CONTAINER (PHONE ONLY) -->
-
+    <!-- =========================================================
+         SCREEN 2: MAIN APP CONTAINER (PHONE VIEWPORT)
+    ========================================================= -->
+    <div id="app" class="app-viewport hidden">
         <main class="main-content">
 
-            <!-- DASHBOARD -->
-
-            <div id="dashboardPage">
-
-
-                <header class="topbar">
-
-                    <div class="header-left">
-
-                        <p class="welcome">
-                            Your financial command center
-                        </p>
-
-                        <h1>
-
-                            Good
-                            <span id="greeting">Morning</span>,
-
-                            <span id="userName">User</span>
-
-                            👋
-
+            <!-- -----------------------------------------------------
+                 PAGE A: HOME DASHBOARD
+            ------------------------------------------------------ -->
+            <div id="dashboardPage" class="app-page">
+                 <!-- TOPBAR -->
+                <header class="app-topbar">
+                    <div class="topbar-user-wrap">
+                        <span class="topbar-kicker">Financial Command Center</span>
+                        <h1 class="topbar-heading">
+                            Good <span id="greetingTime">Morning</span>, <span id="userName">User</span>
                         </h1>
-
                     </div>
-
-
-                    <div class="topbar-actions">
-
-                        <div class="month-filter">
-
-                            <span class="month-filter-icon">
-                                📅
-                            </span>
-
-                            <input type="month" id="monthFilter" name="month" aria-label="Select month">
-
-                        </div>
-
-
-                        <div class="date-display">
-
-                            <span>◷</span>
-
-                            <span id="currentDate"></span>
-
-                        </div>
-
-
-                        <button type="button" class="auth-pill-link-btn" onclick="showLoginScreenFromApp()" title="Login Page / Switch Account">
-                            <span>Sign In</span>
+                    <div class="topbar-actions-group">
+                        <button type="button" class="topbar-icon-btn voice-mic-btn" id="voiceMicBtn" onclick="openVoiceModal()" aria-label="Voice Command" title="Speak to Add/Remove Amount">
+                            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg>
                         </button>
-
-                        <button type="button" class="profile-btn" onclick="openProfileModal()" aria-label="Open profile settings">
-                            <span id="profileInitial">
-                                S
-                            </span>
+                        <button type="button" class="topbar-icon-btn ai-advisor-btn" id="aiAdvisorBtn" onclick="openAiAdvisorModal()" aria-label="AI Financial Advisor" title="SmartAdvisor AI">
+                            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
                         </button>
-
+                        <button type="button" class="topbar-avatar-btn" onclick="openProfileModal()" aria-label="Account Settings" title="Account Settings">
+                            <span id="userInitial">U</span>
+                        </button>
                     </div>
-
                 </header>
-
 
                 <!-- HERO WALLET CARD -->
                 <section class="hero-wallet-card">
-                    <div class="wallet-top">
-                        <div class="wallet-label-group">
-                            <span class="wallet-label">Net Balance</span>
-                            <button type="button" class="balance-toggle-btn" onclick="toggleBalanceVisibility()" title="Toggle balance visibility">
-                                <span id="balanceEyeIcon">👁</span>
+                    <div class="wallet-card-header">
+                        <div class="wallet-title-group">
+                            <span class="wallet-card-label">Net Balance</span>
+                            <button type="button" class="balance-eye-btn" onclick="toggleBalanceEye()" aria-label="Toggle balance visibility">
+                                <svg id="balanceEyeSvg" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>
                             </button>
                         </div>
                         <span class="wallet-badge">Personal</span>
                     </div>
 
                     <div class="wallet-balance-row">
-                        <h2 id="balance" class="wallet-balance">₹0</h2>
+                        <h2 id="walletBalance" class="wallet-balance-text">₹0</h2>
                     </div>
 
+                    <!-- 3-STAT STRIP (INCOME / SPENT / SAVED) -->
                     <div class="wallet-stats-strip">
-                        <div class="wallet-stat-item income">
-                            <span class="wallet-stat-icon">↗</span>
-                            <div class="wallet-stat-details">
+                        <div class="wallet-stat-cell income-cell">
+                            <span class="stat-cell-icon">
+                                <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><line x1="7" y1="17" x2="17" y2="7"/><polyline points="7 7 17 7 17 17"/></svg>
+                            </span>
+                            <div class="stat-cell-info">
                                 <small>Income</small>
-                                <strong id="totalIncome">₹0</strong>
+                                <strong id="totalIncomeText">₹0</strong>
                             </div>
                         </div>
+
                         <div class="wallet-stat-divider"></div>
-                        <div class="wallet-stat-item expense">
-                            <span class="wallet-stat-icon">↘</span>
-                            <div class="wallet-stat-details">
+
+                        <div class="wallet-stat-cell expense-cell">
+                            <span class="stat-cell-icon">
+                                <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><line x1="7" y1="7" x2="17" y2="17"/><polyline points="17 7 17 17 7 17"/></svg>
+                            </span>
+                            <div class="stat-cell-info">
                                 <small>Spent</small>
-                                <strong id="totalExpenses">₹0</strong>
+                                <strong id="totalExpensesText">₹0</strong>
                             </div>
                         </div>
+
                         <div class="wallet-stat-divider"></div>
-                        <div class="wallet-stat-item savings">
-                            <span class="wallet-stat-icon">✦</span>
-                            <div class="wallet-stat-details">
+
+                        <div class="wallet-stat-cell savings-cell">
+                            <span class="stat-cell-icon">
+                                <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+                            </span>
+                            <div class="stat-cell-info">
                                 <small>Saved</small>
-                                <strong id="savings">₹0</strong>
+                                <strong id="totalSavingsText">₹0</strong>
                             </div>
                         </div>
                     </div>
 
-                    <div class="wallet-actions">
-                        <button type="button" class="wallet-action-btn income-btn" onclick="openIncomeModal()">
-                            <span class="wallet-btn-icon">+</span>
+                    <!-- ACTION BUTTONS -->
+                    <div class="wallet-actions-grid">
+                        <button type="button" class="wallet-btn income-btn" onclick="openIncomeModal()">
+                            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
                             <span>Add Income</span>
                         </button>
-                        <button type="button" class="wallet-action-btn expense-btn" onclick="openExpenseModal()">
-                            <span class="wallet-btn-icon">−</span>
+                        <button type="button" class="wallet-btn expense-btn" onclick="openExpenseModal()">
+                            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><line x1="5" y1="12" x2="19" y2="12"/></svg>
                             <span>Add Expense</span>
                         </button>
                     </div>
                 </section>
 
-
-                <!-- BEGINNER ONBOARDING GUIDE -->
-                <section id="newbieGuideCard" class="newbie-guide-card">
-                    <div class="guide-header">
-                        <div class="guide-title-wrap">
-                            <span class="guide-sparkle">🚀</span>
-                            <div>
-                                <h3>Quick Start Guide</h3>
-                                <p>Take control of your money in 3 simple steps</p>
-                            </div>
-                        </div>
-                        <button type="button" class="guide-close-btn" onclick="dismissNewbieGuide()" title="Hide Guide">✕</button>
-                    </div>
-                    <div class="guide-steps-list">
-                        <div class="guide-step-card" onclick="openIncomeModal()">
-                            <div class="guide-step-badge step-1">1</div>
-                            <div class="guide-step-info">
-                                <strong>Record Monthly Income</strong>
-                                <span>Add salary, freelance, or savings</span>
-                            </div>
-                            <span class="guide-step-arrow">+ Add</span>
-                        </div>
-                        <div class="guide-step-card" onclick="openExpenseModal()">
-                            <div class="guide-step-badge step-2">2</div>
-                            <div class="guide-step-info">
-                                <strong>Log Daily Expenses</strong>
-                                <span>Track food, bills, transport, or shopping</span>
-                            </div>
-                            <span class="guide-step-arrow">+ Add</span>
-                        </div>
-                        <div class="guide-step-card" onclick="showSmartInvest()">
-                            <div class="guide-step-badge step-3">3</div>
-                            <div class="guide-step-info">
-                                <strong>Explore Smart Invest</strong>
-                                <span>Check readiness & track stocks</span>
-                            </div>
-                            <span class="guide-step-arrow">Explore →</span>
-                        </div>
-                    </div>
-                </section>
-
-
-                <!-- =========================
-                     AI SPENDING INSIGHTS (FIGMA DESIGN)
-                ========================== -->
-                <section class="insights-section">
-                    <div class="insights-card">
-                        <div class="insights-header">
-                            <div>
-                                <div class="ai-title">
-                                    <span class="ai-icon">✦</span>
-                                    <div>
-                                        <h2>AI Spending Insights</h2>
-                                        <p>Personalized insights based on your spending</p>
-                                    </div>
-                                </div>
-                            </div>
-                            <button type="button" class="refresh-insights-btn" onclick="loadInsights()" aria-label="Refresh AI insights">
-                                <span aria-hidden="true">↻</span> Refresh
-                            </button>
-                        </div>
-
-                        <div id="insightsContent" class="insights-content">
-                            <div class="insight-loading">
-                                <span class="loading-dot"></span>
-                                Analyzing your financial activity...
-                            </div>
-                        </div>
-                    </div>
-                </section>
-
-                <!-- DASHBOARD CONTENT -->
-                <section class="dashboard-grid">
-
-                    <div class="chart-card">
-                        <div class="card-header">
-                            <div>
-                                <h2>Expense Overview</h2>
-                                <p>Spending by category</p>
-                            </div>
-                        </div>
-                        <div class="chart-container">
-                            <canvas id="expenseChart"></canvas>
-                        </div>
-                    </div>
-
-                    <div class="recent-card">
-                        <div class="card-header">
-                            <div>
-                                <h2>Recent Expenses</h2>
-                                <p>Your latest transactions</p>
-                            </div>
-                        </div>
-                        <div id="expenseList" class="expense-list">
-                            <div class="empty-state">
-                                <div>◌</div>
-                                <p>No expenses yet</p>
-                            </div>
-                        </div>
-                    </div>
-
-                </section>
-
-
-
-            </div>
-
-
-            <!-- ANALYTICS -->
-
-            <section id="analyticsPage" class="analytics-page hidden">
-
-                <header class="page-topbar analytics-topbar">
-                    <div class="header-left">
-                        <p class="welcome">Financial Performance & Trends</p>
-                        <h1>Analytics Overview</h1>
-                    </div>
-                </header>
-
-                <section class="analytics-stats">
-
-                    <div class="analytics-stat-card">
-
-                        <span class="analytics-label">
-                            Total Transactions
-                        </span>
-
-                        <h2 id="analyticsTransactions">
-                            0
-                        </h2>
-
-                        <p>
-                            Income + expenses
-                        </p>
-
-                    </div>
-
-
-                    <div class="analytics-stat-card">
-
-                        <span class="analytics-label">
-                            Income Transactions
-                        </span>
-
-                        <h2 id="analyticsIncomeCount">
-                            0
-                        </h2>
-
-                        <p>
-                            Money added
-                        </p>
-
-                    </div>
-
-
-                    <div class="analytics-stat-card">
-
-                        <span class="analytics-label">
-                            Expense Transactions
-                        </span>
-
-                        <h2 id="analyticsExpenseCount">
-                            0
-                        </h2>
-
-                        <p>
-                            Spending records
-                        </p>
-
-                    </div>
-
-
-                    <div class="analytics-stat-card highlight-stat">
-
-                        <span class="analytics-label">
-                            Highest Spending
-                        </span>
-
-                        <h2 id="highestCategory">
-                            —
-                        </h2>
-
-                        <p id="highestCategoryAmount">
-                            No expenses yet
-                        </p>
-
-                    </div>
-
-                </section>
-
-
-                <section class="analytics-grid">
-
-                    <div class="analytics-card large-chart">
-
-                        <div class="card-header">
-
-                            <div>
-
-                                <h2>
-                                    Income vs Expenses
-                                </h2>
-
-                                <p>
-                                    Your financial activity over time
-                                </p>
-
-                            </div>
-
-                        </div>
-
-
-                        <div class="analytics-chart-container">
-
-                            <canvas id="incomeExpenseChart"></canvas>
-
-                        </div>
-
-                    </div>
-
-
-                    <div class="analytics-card">
-
-                        <div class="card-header">
-
-                            <div>
-
-                                <h2>
-                                    Spending Breakdown
-                                </h2>
-
-                                <p>
-                                    Expenses by category
-                                </p>
-
-                            </div>
-
-                        </div>
-
-
-                        <div class="analytics-chart-container" style="position: relative;">
-
-                            <canvas id="categoryAnalyticsChart"></canvas>
-                            <div id="categoryChartEmptyState" class="chart-empty-overlay hidden" aria-live="polite">
-                                <span class="chart-empty-icon" aria-hidden="true">🧾</span>
-                                <p>No expenses this month</p>
-                            </div>
-
-                        </div>
-
-                    </div>
-
-                </section>
-                <!-- =========================
-     MONTHLY COMPARISON
-========================= -->
-
-<section class="monthly-comparison-section">
-
-    <div class="monthly-comparison-header">
-
-        <div>
-            <h2>Monthly Comparison</h2>
-            <p>Compare your spending with the previous month</p>
-        </div>
-
-        <div
-            id="monthlyChangeBadge"
-            class="monthly-change-badge"
-        >
-            —
-        </div>
-
-    </div>
-
-
-    <div class="monthly-comparison-grid">
-
-        <div class="comparison-card">
-
-            <span class="comparison-label">
-                Current Month
-            </span>
-
-            <h2 id="comparisonCurrentExpenses">
-                ₹0
-            </h2>
-
-            <p id="comparisonCurrentMonth">
-                —
-            </p>
-
-        </div>
-
-
-        <div class="comparison-card">
-
-            <span class="comparison-label">
-                Previous Month
-            </span>
-
-            <h2 id="comparisonPreviousExpenses">
-                ₹0
-            </h2>
-
-            <p id="comparisonPreviousMonth">
-                —
-            </p>
-
-        </div>
-
-
-        <div class="comparison-card highlight-comparison">
-
-            <span class="comparison-label">
-                Spending Difference
-            </span>
-
-            <h2 id="comparisonDifference">
-                ₹0
-            </h2>
-
-            <p id="comparisonMessage">
-                No comparison available
-            </p>
-
-        </div>
-
-    </div>
-
-
-    <div class="analytics-card monthly-chart-card">
-
-        <div class="card-header">
-
-            <div>
-                <h2>Spending Comparison</h2>
-                <p>Current month vs previous month</p>
-            </div>
-
-        </div>
-
-        <div class="monthly-comparison-chart">
-
-            <canvas id="monthlyComparisonChart"></canvas>
-
-        </div>
-
-    </div>
-
-</section>
-
-
-                <section class="financial-overview">
-
-                    <div class="overview-card">
-
-                        <span>
-                            Total Income
-                        </span>
-
-                        <h2 id="analyticsTotalIncome">
-                            ₹0
-                        </h2>
-
-                    </div>
-
-
-                    <div class="overview-card">
-
-                        <span>
-                            Total Expenses
-                        </span>
-
-                        <h2 id="analyticsTotalExpenses">
-                            ₹0
-                        </h2>
-
-                    </div>
-
-
-                    <div class="overview-card savings-overview">
-
-                        <span>
-                            Current Savings
-                        </span>
-
-                        <h2 id="analyticsSavings">
-                            ₹0
-                        </h2>
-
-                    </div>
-                    <div class="overview-card savings-rate-card">
-
-    <span>
-        Savings Rate
-    </span>
-
-    <h2 id="analyticsSavingsRate">
-        0%
-    </h2>
-
-    <p id="savingsRateMessage">
-        Start saving to build your rate
-    </p>
-
-</div>
-
-                </section>
-
-            </section>
-
-            <!-- =========================
-     TRANSACTIONS PAGE
-========================= -->
-
-            <section id="transactionsPage" class="transactions-page hidden">
-
-                <header class="transactions-header">
-
-                    <div>
-                        <p class="welcome">
-                            Keep track of your money
-                        </p>
-                        <h1>
-                            All Transactions
-                        </h1>
-                    </div>
-
-                    <div class="transaction-header-actions">
-                        
-                        <button type="button" class="add-transaction-btn income-action" onclick="openIncomeModal()">
-                            <span>↗</span>
-                            Add Income
-                        </button>
-
-                        <button type="button" class="add-transaction-btn expense-action" onclick="openExpenseModal()">
-                            <span>↘</span>
-                            Add Expense
-                        </button>
-
-                    </div>
-
-                </header>
-
-
-                <!-- TRANSACTION SUMMARY -->
-
-                <section class="transaction-summary">
-
-                    <div class="transaction-summary-card">
-
-                        <span class="summary-label">
-                            Total Transactions
-                        </span>
-
-                        <h2 id="transactionTotalCount">
-                            0
-                        </h2>
-
-                        <p>
-                            All recorded activity
-                        </p>
-
-                    </div>
-
-
-                    <div class="transaction-summary-card income-summary">
-
-                        <span class="summary-label">
-                            Income
-                        </span>
-
-                        <h2 id="transactionIncomeTotal">
-                            ₹0
-                        </h2>
-
-                        <p>
-                            Money received
-                        </p>
-
-                    </div>
-
-
-                    <div class="transaction-summary-card expense-summary">
-
-                        <span class="summary-label">
-                            Expenses
-                        </span>
-
-                        <h2 id="transactionExpenseTotal">
-                            ₹0
-                        </h2>
-
-                        <p>
-                            Money spent
-                        </p>
-
-                    </div>
-
-                </section>
-
-
-                <!-- FILTERS -->
-
-                <!-- FILTERS & EXPORT -->
-
-<section class="transactions-toolbar">
-
-    <!-- SEGMENTED TABS (ALL / INCOME / EXPENSES) -->
-    <div class="filter-segmented-control">
-        <button type="button" class="segment-btn active" data-type="all" onclick="selectTransactionType('all', this)">All Activity</button>
-        <button type="button" class="segment-btn income" data-type="income" onclick="selectTransactionType('income', this)">Income ↗</button>
-        <button type="button" class="segment-btn expense" data-type="expense" onclick="selectTransactionType('expense', this)">Expenses ↘</button>
-    </div>
-
-    <!-- SEARCH -->
-
-    <div class="transaction-search">
-
-        <span>⌕</span>
-
-        <input
-            type="text"
-            id="transactionSearch"
-            placeholder="Search transactions..."
-            oninput="filterTransactions()"
-        >
-
-    </div>
-
-
-    <!-- TRANSACTION TYPE -->
-
-    <select
-        id="transactionTypeFilter"
-        onchange="filterTransactions()"
-    >
-
-        <option value="all">
-            All Transactions
-        </option>
-
-        <option value="income">
-            Income
-        </option>
-
-        <option value="expense">
-            Expenses
-        </option>
-
-    </select>
-
-
-    <!-- CATEGORY -->
-
-    <select
-        id="transactionCategoryFilter"
-        onchange="filterTransactions()"
-    >
-
-        <option value="all">
-            All Categories
-        </option>
-
-        <option value="Food">
-            Food
-        </option>
-
-        <option value="Travel">
-            Travel
-        </option>
-
-        <option value="Shopping">
-            Shopping
-        </option>
-
-        <option value="Bills">
-            Bills
-        </option>
-
-        <option value="Education">
-            Education
-        </option>
-
-        <option value="Entertainment">
-            Entertainment
-        </option>
-
-        <option value="Health">
-            Health
-        </option>
-
-        <option value="Other">
-            Other
-        </option>
-
-    </select>
-
-
-    <!-- DATE FILTER -->
-
-    <input
-        type="date"
-        id="transactionStartDate"
-        onchange="filterTransactions()"
-        title="Start date"
-    >
-
-
-    <input
-        type="date"
-        id="transactionEndDate"
-        onchange="filterTransactions()"
-        title="End date"
-    >
-
-
-    <!-- CLEAR FILTERS -->
-
-    <button
-        type="button"
-        class="clear-filter-btn"
-        onclick="clearTransactionFilters()"
-    >
-        Clear
-    </button>
-
-
-    <!-- EXPORT -->
-
-   <button
-    type="button"
-    class="export-btn"
-    onclick="openExportModal()"
->
-    ↓ Export
-</button>
-
-</section>
-
-
-                <!-- TRANSACTION LIST -->
-
-                <section class="transactions-card">
-
-                    <div class="transactions-card-header">
-
+                <!-- MONTHLY BUDGET & LIMITS SECTION -->
+                <section class="section-card budget-card">
+                    <div class="card-header-row">
                         <div>
-
-                            <h2>
-                                Transaction History
-                            </h2>
-
-                            <p>
-                                Income and expenses for the selected month
-                            </p>
-
+                            <h2>Monthly Budget & Limits</h2>
+                            <p class="budget-overview-sub"><span id="budgetSpentText">₹0</span> <span id="budgetTotalLimitText">of ₹35,000</span></p>
                         </div>
-
-                        <span id="transactionResultCount" class="transaction-result-count">
-                            0 transactions
-                        </span>
-
+                        <button type="button" class="card-action-link-btn" id="openBudgetModalBtn" onclick="openBudgetModal()">
+                            <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>
+                            <span>Edit Limits</span>
+                        </button>
                     </div>
 
-
-                    <div id="transactionsList" class="transactions-list">
-
-                        <div class="empty-state">
-
-                            <div>↕</div>
-
-                            <p>
-                                No transactions yet
-                            </p>
-
+                    <div class="budget-overall-bar-wrap">
+                        <div class="budget-bar-labels">
+                            <span class="budget-spent-stat" id="budgetSpentRatio">0% spent</span>
+                            <span class="budget-total-stat" id="budgetRemainingText">₹35,000 remaining</span>
                         </div>
-
+                        <div class="budget-bar-track">
+                            <div id="overallBudgetBar" class="budget-bar-fill safe" style="width: 0%;"></div>
+                        </div>
                     </div>
 
+                    <!-- Category Meters -->
+                    <div id="categoryBudgetBarsList" class="category-budget-bars-list">
+                        <!-- Populated dynamically: Food, Bills, Shopping, Travel, etc. -->
+                    </div>
                 </section>
 
-            </section>
-            <!-- =========================
-     SMART INVEST PAGE
-========================= -->
+                <!-- AI SPENDING INSIGHTS CARD -->
+                <section class="section-card insights-card">
+                    <div class="card-header-row">
+                        <div class="insights-title-wrap">
+                            <span class="sparkle-icon">
+                                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>
+                            </span>
+                            <div>
+                                <h2>AI Spending Insights</h2>
+                                <p>Personalized intelligence based on your transactions</p>
+                            </div>
+                        </div>
+                        <button type="button" class="refresh-pill-btn" onclick="loadInsights()" aria-label="Refresh AI Insights">
+                            <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>
+                            <span>Refresh</span>
+                        </button>
+                    </div>
 
-<section id="smartInvestPage" class="smart-invest-page hidden">
+                    <div id="insightsContent" class="insights-content-box">
+                        <div class="insight-item">
+                            <span class="insight-bullet"></span>
+                            <div class="insight-item-body">
+                                <strong>Smart Financial Health</strong>
+                                <p>Add your first income and daily expenses to generate real-time AI spending analytics.</p>
+                            </div>
+                        </div>
+                    </div>
+                </section>
 
-    <!-- COMING SOON VIEW -->
-    <div class="coming-soon-wrapper">
-        <div class="coming-soon-badge">
-            <span class="badge-pulse-dot"></span>
-            <span>Coming in v2.0 • AI Beta</span>
-        </div>
+                <!-- EXPENSE OVERVIEW CHART -->
+                <section class="section-card chart-card">
+                    <div class="card-header-row">
+                        <div>
+                            <h2>Expense Breakdown</h2>
+                            <p>Spending by category</p>
+                        </div>
+                    </div>
 
-        <div class="coming-soon-icon-wrap">
-            <div class="coming-soon-glow-ring"></div>
-            <span class="coming-soon-emoji">📈</span>
-        </div>
+                    <div class="chart-canvas-wrap">
+                        <canvas id="dashboardExpenseChart" height="200"></canvas>
+                        <div id="chartEmptyState" class="chart-empty-state hidden">
+                            <svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="m4.93 4.93 14.14 14.14"/></svg>
+                            <p>No expenses logged this month</p>
+                        </div>
+                    </div>
+                </section>
 
-        <h1 class="coming-soon-title">
-            Smart Invest <span class="gradient-text">AI</span>
-        </h1>
+                <!-- RECENT TRANSACTIONS PREVIEW -->
+                <section class="section-card recent-card">
+                    <div class="card-header-row">
+                        <div>
+                            <h2>Recent Expenses</h2>
+                            <p>Latest spending entries</p>
+                        </div>
+                        <button type="button" class="text-link-btn" onclick="navigateTo('transactions')">View All</button>
+                    </div>
 
-        <p class="coming-soon-description">
-            Next-generation portfolio intelligence, automated wealth building, and AI-driven market analytics are on the way.
-        </p>
+                    <div id="recentExpensesList" class="transactions-list-box">
+                        <div class="empty-list-state">
+                            <svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="14" x="2" y="5" rx="2"/><line x1="2" y1="10" x2="22" y2="10"/></svg>
+                            <p>No expenses recorded yet</p>
+                        </div>
+                    </div>
+                </section>
 
-        <!-- FEATURE TEASERS -->
-        <div class="teaser-grid">
-            <div class="teaser-card">
-                <div class="teaser-icon">🤖</div>
-                <div class="teaser-info">
-                    <strong>AI Portfolio Allocation</strong>
-                    <span>Dynamic balancing across stocks, ETFs, and gold based on your savings.</span>
+            </div>
+
+            <!-- -----------------------------------------------------
+                 PAGE B: ANALYTICS OVERVIEW
+            ------------------------------------------------------ -->
+            <div id="analyticsPage" class="app-page hidden">
+                
+                <header class="page-header">
+                    <span class="page-kicker">Financial Analytics</span>
+                    <h1>Trends & Distribution</h1>
+                    <p>Comprehensive overview of your spending velocity and savings rate.</p>
+                </header>
+
+                <!-- 2x2 STATS GRID -->
+                <section class="analytics-metrics-grid">
+                    <div class="metric-card">
+                        <span class="metric-label">Total Transactions</span>
+                        <h3 id="analyticsTotalCount">0</h3>
+                        <small>Income + Expenses</small>
+                    </div>
+
+                    <div class="metric-card">
+                        <span class="metric-label">Total Inflow</span>
+                        <h3 id="analyticsIncomeTotal" class="income-text">₹0</h3>
+                        <small>Money added</small>
+                    </div>
+
+                    <div class="metric-card">
+                        <span class="metric-label">Total Outflow</span>
+                        <h3 id="analyticsExpenseTotal" class="expense-text">₹0</h3>
+                        <small>Money spent</small>
+                    </div>
+
+                    <div class="metric-card highlight-metric">
+                        <span class="metric-label">Highest Category</span>
+                        <h3 id="analyticsTopCategory">—</h3>
+                        <small id="analyticsTopAmount">No expenses yet</small>
+                    </div>
+                </section>
+
+                <!-- INCOME VS EXPENSE TREND CHART -->
+                <section class="section-card analytics-chart-card">
+                    <div class="card-header-row">
+                        <div>
+                            <h2>Income vs Expenses</h2>
+                            <p>Net cashflow comparison</p>
+                        </div>
+                    </div>
+                    <div class="chart-canvas-wrap">
+                        <canvas id="cashflowBarChart" height="200"></canvas>
+                    </div>
+                </section>
+
+                <!-- CATEGORY DISTRIBUTION CHART -->
+                <section class="section-card analytics-chart-card">
+                    <div class="card-header-row">
+                        <div>
+                            <h2>Spending Categories</h2>
+                            <p>Category distribution percentages</p>
+                        </div>
+                    </div>
+                    <div class="chart-canvas-wrap">
+                        <canvas id="categoryPolarChart" height="200"></canvas>
+                    </div>
+                </section>
+
+            </div>
+
+            <!-- -----------------------------------------------------
+                 PAGE C: ALL TRANSACTIONS / ACTIVITY
+            ------------------------------------------------------ -->
+            <div id="transactionsPage" class="app-page hidden">
+                
+                <header class="page-header transactions-header-block">
+                    <div>
+                        <span class="page-kicker">Ledger & History</span>
+                        <h1>All Activity</h1>
+                    </div>
+                    <div class="transactions-top-actions">
+                        <button type="button" class="quick-pill-btn income" onclick="openIncomeModal()">
+                            <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><line x1="7" y1="17" x2="17" y2="7"/><polyline points="7 7 17 7 17 17"/></svg>
+                            <span>Add Income</span>
+                        </button>
+                        <button type="button" class="quick-pill-btn expense" onclick="openExpenseModal()">
+                            <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><line x1="7" y1="7" x2="17" y2="17"/><polyline points="17 7 17 17 7 17"/></svg>
+                            <span>Add Expense</span>
+                        </button>
+                        <button type="button" class="quick-pill-btn export" onclick="exportDataCSV()" title="Download CSV statement">
+                            <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+                            <span>Export CSV</span>
+                        </button>
+                    </div>
+                </header>
+
+                <!-- 3-STAT SUMMARY STRIP -->
+                <section class="activity-summary-strip">
+                    <div class="activity-stat-cell">
+                        <span class="activity-stat-label">Records</span>
+                        <h4 id="activityTotalCount">0</h4>
+                    </div>
+                    <div class="activity-stat-cell">
+                        <span class="activity-stat-label">Income</span>
+                        <h4 id="activityIncomeSum" class="income-text">₹0</h4>
+                    </div>
+                    <div class="activity-stat-cell">
+                        <span class="activity-stat-label">Expenses</span>
+                        <h4 id="activityExpenseSum" class="expense-text">₹0</h4>
+                    </div>
+                </section>
+
+                <!-- FILTER SEGMENTS & SEARCH -->
+                <section class="activity-toolbar">
+                    <div class="filter-segmented-dock">
+                        <button type="button" class="filter-tab active" data-type="all" onclick="filterTransactionsByType('all', this)">All</button>
+                        <button type="button" class="filter-tab" data-type="income" onclick="filterTransactionsByType('income', this)">Income</button>
+                        <button type="button" class="filter-tab" data-type="expense" onclick="filterTransactionsByType('expense', this)">Expenses</button>
+                    </div>
+
+                    <div class="search-input-wrap">
+                        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+                        <input type="text" id="activitySearchInput" placeholder="Search by title, description or category..." oninput="handleActivitySearch(this.value)">
+                    </div>
+                </section>
+
+                <!-- FULL TRANSACTIONS LIST -->
+                <section class="activity-list-container">
+                    <div id="fullTransactionsList" class="transactions-list-box">
+                        <div class="empty-list-state">
+                            <svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="14" x="2" y="5" rx="2"/><line x1="2" y1="10" x2="22" y2="10"/></svg>
+                            <p>No activity records found</p>
+                        </div>
+                    </div>
+                </section>
+
+            </div>
+
+            <!-- -----------------------------------------------------
+                 PAGE D: SMART INVEST AI (WAITLIST / COMING SOON)
+            ------------------------------------------------------ -->
+            <div id="smartInvestPage" class="app-page hidden">
+                
+                <div class="invest-coming-soon-card">
+                    <div class="coming-soon-badge">
+                        <span class="pulse-dot"></span>
+                        <span>Coming in v2.0 • AI Beta</span>
+                    </div>
+
+                    <div class="invest-hero-icon">
+                        <div class="icon-ring"></div>
+                        <svg viewBox="0 0 24 24" width="36" height="36" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                            <polyline points="22 7 13.5 15.5 8.5 10.5 2 17"/>
+                            <polyline points="16 7 22 7 22 13"/>
+                        </svg>
+                    </div>
+
+                    <h1 class="invest-title">Smart Invest <span class="gold-gradient-text">AI</span></h1>
+                    <p class="invest-subtitle">
+                        Next-generation automated wealth building, AI portfolio allocation, and intelligent risk evaluation are on the way.
+                    </p>
+
+                    <!-- 4 FEATURE TEASER TILES -->
+                    <div class="invest-features-grid">
+                        <div class="invest-feature-tile">
+                            <div class="feature-tile-icon">
+                                <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="12" x="3" y="6" rx="2"/><circle cx="9" cy="12" r="1.5"/><circle cx="15" cy="12" r="1.5"/></svg>
+                            </div>
+                            <div class="feature-tile-text">
+                                <strong>AI Dynamic Allocation</strong>
+                                <span>Balances savings across index funds, gold, and fixed deposits.</span>
+                            </div>
+                        </div>
+
+                        <div class="invest-feature-tile">
+                            <div class="feature-tile-icon">
+                                <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+                            </div>
+                            <div class="feature-tile-text">
+                                <strong>Live Market Tracking</strong>
+                                <span>Real-time benchmark tracking with automated volatility alerts.</span>
+                            </div>
+                        </div>
+
+                        <div class="invest-feature-tile">
+                            <div class="feature-tile-icon">
+                                <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+                            </div>
+                            <div class="feature-tile-text">
+                                <strong>Emergency Buffer Guard</strong>
+                                <span>Ensures 6 months of living expenses remain protected first.</span>
+                            </div>
+                        </div>
+
+                        <div class="invest-feature-tile">
+                            <div class="feature-tile-icon">
+                                <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="6"/><circle cx="12" cy="12" r="2"/></svg>
+                            </div>
+                            <div class="feature-tile-text">
+                                <strong>Goal-Driven Milestones</strong>
+                                <span>Custom target trackers for home purchase, retirement, or travel.</span>
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- WAITLIST SIGNUP FORM -->
+                    <div class="waitlist-card">
+                        <h3>Get Early Access</h3>
+                        <p>Be among the first 500 members to try Smart Invest AI Beta.</p>
+                        <form id="waitlistForm" onsubmit="handleWaitlistSubmit(event)" class="waitlist-form-row">
+                            <input type="email" id="waitlistEmailInput" placeholder="Enter your email address" required autocomplete="email">
+                            <button type="submit" class="waitlist-btn">Notify Me</button>
+                        </form>
+                        <small class="waitlist-note">No spam. Only an invite when private beta opens.</small>
+                    </div>
+
+                    <button type="button" class="back-dashboard-btn" onclick="navigateTo('dashboard')">
+                        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="19" y1="12" x2="5" y2="12"/><polyline points="12 19 5 12 12 5"/></svg>
+                        <span>Back to Dashboard</span>
+                    </button>
                 </div>
-            </div>
-
-            <div class="teaser-card">
-                <div class="teaser-icon">⚡</div>
-                <div class="teaser-info">
-                    <strong>Live Market Quotes</strong>
-                    <span>Real-time NSE/BSE & US ticker tracking with automated P&L alerts.</span>
-                </div>
-            </div>
-
-            <div class="teaser-card">
-                <div class="teaser-icon">🛡️</div>
-                <div class="teaser-info">
-                    <strong>Emergency Fund Guard</strong>
-                    <span>Evaluates living costs to protect your safety buffer before investing.</span>
-                </div>
-            </div>
-
-            <div class="teaser-card">
-                <div class="teaser-icon">🎯</div>
-                <div class="teaser-info">
-                    <strong>Goal-Based Wealth Builder</strong>
-                    <span>Plan milestone targets for retirement, emergency funds, or home purchase.</span>
-                </div>
-            </div>
-        </div>
-
-        <!-- WAITLIST SIGNUP -->
-        <div class="waitlist-box">
-            <h3>Get Early Access</h3>
-            <p>Be the first to know when Smart Invest AI launches.</p>
-            <div class="waitlist-input-group">
-                <input type="email" id="waitlistEmail" placeholder="Enter your email" value="" autocomplete="email">
-                <button type="button" class="waitlist-submit-btn" id="waitlistBtn" onclick="joinInvestWaitlist()">
-                    Notify Me 🔔
-                </button>
-            </div>
-            <small class="waitlist-disclaimer">🔒 No spam. Only an invite when beta launches.</small>
-        </div>
-
-        <button type="button" class="coming-soon-back-btn" onclick="showDashboard()">
-            ← Back to Dashboard
-        </button>
-    </div>
-
-    <!-- LEGACY SMART INVEST CONTAINERS (PRESERVED FOR V2) -->
-    <div style="display:none;" aria-hidden="true">
-
-    <header class="smart-invest-header">
-
-        <div>
-
-            <p class="welcome">
-                Build smarter with your savings
-            </p>
-
-            <h1>
-                Smart Invest
-            </h1>
-
-            <p class="smart-invest-subtitle">
-                Explore investment ideas based on your financial habits and risk preference.
-            </p>
-
-        </div>
-
-    </header>
-
-
-    <!-- INVESTMENT READINESS -->
-
-    <section class="invest-readiness-grid">
-
-        <div class="invest-card readiness-card">
-
-            <span class="invest-label">
-                Investment Readiness
-            </span>
-
-            <h2 id="investmentReadinessScore">
-                0%
-            </h2>
-
-            <p id="investmentReadinessMessage">
-                Add income and expenses to calculate your readiness.
-            </p>
-
-        </div>
-
-
-        <div class="invest-card">
-
-            <span class="invest-label">
-                Available Savings
-            </span>
-
-            <h2 id="investAvailableSavings">
-                ₹0
-            </h2>
-
-            <p>
-                Based on your selected month
-            </p>
-
-        </div>
-
-
-        <div class="invest-card">
-
-            <span class="invest-label">
-                Savings Rate
-            </span>
-
-            <h2 id="investSavingsRate">
-                0%
-            </h2>
-
-            <p>
-                Portion of income currently saved
-            </p>
-
-        </div>
-
-    </section>
-
-
-    <!-- RISK PROFILE -->
-
-    <section class="invest-section">
-
-        <div class="invest-section-header">
-
-            <div>
-
-                <h2>
-                    Choose Your Risk Profile
-                </h2>
-
-                <p>
-                    This changes how Smart Invest presents allocation ideas.
-                </p>
 
             </div>
-
-        </div>
-
-
-        <div class="risk-profile-grid">
-
-            <button
-                type="button"
-                class="risk-profile-card"
-                data-risk="conservative"
-                onclick="selectRiskProfile('conservative')"
-            >
-
-                <span class="risk-icon">
-                    🛡️
-                </span>
-
-                <h3>
-                    Conservative
-                </h3>
-
-                <p>
-                    Focus on stability and lower volatility.
-                </p>
-
-            </button>
-
-
-            <button
-                type="button"
-                class="risk-profile-card active"
-                data-risk="balanced"
-                onclick="selectRiskProfile('balanced')"
-            >
-
-                <span class="risk-icon">
-                    ⚖️
-                </span>
-
-                <h3>
-                    Balanced
-                </h3>
-
-                <p>
-                    Mix growth opportunities with stability.
-                </p>
-
-            </button>
-
-
-            <button
-                type="button"
-                class="risk-profile-card"
-                data-risk="growth"
-                onclick="selectRiskProfile('growth')"
-            >
-
-                <span class="risk-icon">
-                    🚀
-                </span>
-
-                <h3>
-                    Growth
-                </h3>
-
-                <p>
-                    Higher growth focus with greater fluctuations.
-                </p>
-
-            </button>
-
-        </div>
-
-    </section>
-
-
-    <!-- SUGGESTED ALLOCATION -->
-
-    <section class="invest-section">
-
-        <div class="invest-section-header">
-
-            <div>
-
-                <h2>
-                    Suggested Allocation
-                </h2>
-
-                <p id="allocationDescription">
-                    A balanced educational allocation based on your profile.
-                </p>
-
-            </div>
-
-        </div>
-
-
-        <div class="investment-allocation-grid">
-
-            <div class="allocation-card">
-
-                <span class="allocation-icon">
-                    📈
-                </span>
-
-                <h3>
-                    Equity / Index Funds
-                </h3>
-
-                <strong id="equityAllocation">
-                    40%
-                </strong>
-
-                <p id="equityAmount">
-                    ₹0
-                </p>
-
-            </div>
-
-
-            <div class="allocation-card">
-
-                <span class="allocation-icon">
-                    🪙
-                </span>
-
-                <h3>
-                    Gold
-                </h3>
-
-                <strong id="goldAllocation">
-                    20%
-                </strong>
-
-                <p id="goldAmount">
-                    ₹0
-                </p>
-
-            </div>
-
-
-            <div class="allocation-card">
-
-                <span class="allocation-icon">
-                    🏦
-                </span>
-
-                <h3>
-                    Lower-Risk Options
-                </h3>
-
-                <strong id="safeAllocation">
-                    25%
-                </strong>
-
-                <p id="safeAmount">
-                    ₹0
-                </p>
-
-            </div>
-
-
-            <div class="allocation-card">
-
-                <span class="allocation-icon">
-                    💵
-                </span>
-
-                <h3>
-                    Cash Reserve
-                </h3>
-
-                <strong id="cashAllocation">
-                    15%
-                </strong>
-
-                <p id="cashAmount">
-                    ₹0
-                </p>
-
-            </div>
-
-        </div>
-
-    </section>
-    <!-- =========================
-     INVESTMENT WATCHLIST
-========================= -->
-<section class="invest-section">
-
-    <div class="invest-section-header">
-
-        <div>
-
-            <h2>
-                Investment Watchlist
-            </h2>
-
-            <p>
-                Save assets you want to research and track.
-            </p>
-
-            <p
-                id="marketUpdatedTime"
-                class="market-updated-time"
-            >
-                Market data
-            </p>
-
-        </div>
-
-    </div>
-
-
-    <!-- ADD WATCHLIST ITEM -->
-
-    <div class="watchlist-add-card">
-
-        <div class="watchlist-input-group">
-
-            <label>
-                Asset Name
-            </label>
-
-<div class="asset-search-wrapper">
-
-    <input
-        type="text"
-        id="assetSearch"
-        placeholder="Search stocks..."
-        oninput="handleAssetSearch(event)"
-        autocomplete="off"
-    >
-
-    <div
-        id="assetSearchResults"
-        class="asset-search-results hidden"
-    ></div>
-
-</div>
-<input
-    type="hidden"
-    id="watchlistAssetSymbol"
->
-
-        </div>
-
-
-        <div class="watchlist-input-group">
-
-            <label>
-                Asset Type
-            </label>
-
-            <select id="watchlistAssetType">
-
-                <option value="Stock">
-                    Stock
-                </option>
-
-                <option value="ETF">
-                    ETF
-                </option>
-
-                <option value="Mutual Fund">
-                    Mutual Fund
-                </option>
-
-                <option value="Gold">
-                    Gold
-                </option>
-
-                <option value="Index">
-                    Index
-                </option>
-
-                <option value="Other">
-                    Other
-                </option>
-
-            </select>
-
-        </div>
-
-
-        <button
-            type="button"
-            class="watchlist-add-btn"
-            onclick="addWatchlistItem()"
-        >
-            + Add to Watchlist
-        </button>
-
-    </div>
-    <!-- =========================================
-     WATCHLIST PERFORMANCE
-========================================= -->
-
-<div
-    id="watchlistPerformance"
-    class="watchlist-performance"
->
-
-    <div class="watchlist-performance-header">
-
-        <div>
-            <span class="watchlist-performance-eyebrow">
-                TODAY
-            </span>
-
-            <h3>
-                Watchlist Performance
-            </h3>
-        </div>
-
-        <span
-            id="watchlistMarketStatus"
-            class="watchlist-market-status"
-        >
-            Market data
-        </span>
-
-    </div>
-
-
-    <div class="watchlist-performance-grid">
-
-        <div class="watchlist-performance-card">
-
-            <span>
-                Tracked
-            </span>
-
-            <strong id="watchlistTracked">
-                0
-            </strong>
-
-            <small>
-                Assets
-            </small>
-
-        </div>
-
-
-        <div class="watchlist-performance-card">
-
-            <span>
-                Gainers
-            </span>
-
-            <strong
-                id="watchlistGainers"
-                class="positive"
-            >
-                0
-            </strong>
-
-            <small>
-                Up today
-            </small>
-
-        </div>
-
-
-        <div class="watchlist-performance-card">
-
-            <span>
-                Losers
-            </span>
-
-            <strong
-                id="watchlistLosers"
-                class="negative"
-            >
-                0
-            </strong>
-
-            <small>
-                Down today
-            </small>
-
-        </div>
-
-
-        <div class="watchlist-performance-card">
-
-            <span>
-                Average move
-            </span>
-
-            <strong id="watchlistAverageMove">
-                —
-            </strong>
-
-            <small>
-                Watchlist
-            </small>
-
-        </div>
-
-    </div>
-
-
-    <div class="watchlist-leaders">
-
-        <div class="watchlist-leader">
-
-            <span>
-                Best performer
-            </span>
-
-            <div>
-
-                <strong id="watchlistBestName">
-                    —
-                </strong>
-
-                <small
-                    id="watchlistBestChange"
-                    class="positive"
-                >
-                    —
-                </small>
-
-            </div>
-
-        </div>
-
-
-        <div class="watchlist-leader">
-
-            <span>
-                Weakest performer
-            </span>
-
-            <div>
-
-                <strong id="watchlistWorstName">
-                    —
-                </strong>
-
-                <small
-                    id="watchlistWorstChange"
-                    class="negative"
-                >
-                    —
-                </small>
-
-            </div>
-
-        </div>
-
-    </div>
-
-</div>
-
-
-    <!-- WATCHLIST ITEMS -->
-
-    <div
-        id="watchlistContainer"
-        class="watchlist-container"
-    >
-
-        <div class="watchlist-empty">
-
-            <div>
-                ☆
-            </div>
-
-            <h3>
-                Your watchlist is empty
-            </h3>
-
-            <p>
-                Add an asset above to start tracking it.
-            </p>
-
-        </div>
-
-    </div>
-
-</section>
-
-<section class="invest-section holdings-section">
-
-    <div class="invest-section-header">
-
-        <div>
-
-            <h2>
-                My Holdings
-            </h2>
-            <p
-    id="holdingsMarketUpdatedTime"
-    class="market-updated-time"
->
-    Market data
-</p>
-
-            <p>
-                Track stocks you own and monitor their performance.
-            </p>
-
-        </div>
-
-        <button
-            type="button"
-            class="primary-btn"
-            onclick="openAddHoldingModal()"
-        >
-            + Add Holding
-        </button>
-
-        
-
-    </div>
-
-
-    <div class="holdings-summary-grid">
-
-        <div class="holding-summary-card">
-            <span>Total Invested</span>
-            <strong id="holdingsTotalInvested">
-                ₹0
-            </strong>
-        </div>
-
-        <div class="holding-summary-card">
-            <span>Current Value</span>
-            <strong id="holdingsCurrentValue">
-                ₹0
-            </strong>
-        </div>
-
-        <div class="holding-summary-card">
-            <span>Total P/L</span>
-            <strong id="holdingsTotalProfit">
-                ₹0
-            </strong>
-        </div>
-
-        <div class="holding-summary-card">
-            <span>Overall Return</span>
-            <strong id="holdingsReturn">
-                0%
-            </strong>
-        </div>
-
-    </div>
-
-
-    <div
-        id="holdingsContainer"
-        class="holdings-container"
-    >
-
-        <div class="watchlist-empty">
-
-            <div>📊</div>
-
-            <h3>
-                No holdings yet
-            </h3>
-
-            <p>
-                Add a stock you own to start tracking your portfolio.
-            </p>
-
-        </div>
-
-    </div>
-   
-
-</section>
-
-
-    <!-- AI INVESTMENT NOTE -->
-
-    <section class="invest-section">
-
-        <div class="invest-ai-card">
-
-            <div class="invest-ai-icon">
-                ✦
-            </div>
-
-            <div>
-
-                <h2>
-                    Smart Invest Insight
-                </h2>
-
-                <p id="investmentInsight">
-                    Your investment insight will appear here after SmartBudget analyzes your savings.
-                </p>
-
-            </div>
-
-        </div>
-
-    </section>
-
-
-    <!-- DISCLAIMER -->
-
-    <div class="invest-disclaimer">
-
-        Smart Invest provides educational financial insights and allocation examples.
-        It does not provide personalized investment advice or guarantee returns.
-
-    </div>
-
-    <!-- END LEGACY SMART INVEST CONTAINERS -->
-    </div>
-
-</section>
-
-
 
         </main>
 
+        <!-- =========================================================
+             FLOATING BOTTOM NAVIGATION DOCK
+        ========================================================= -->
+        <nav id="mobileBottomNav" class="floating-bottom-nav">
+            <button type="button" id="navDashboardBtn" class="bottom-nav-tab active" onclick="navigateTo('dashboard')" aria-label="Home Dashboard">
+                <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m3 9 9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><polyline points="9 22 9 12 15 12 15 22"/></svg>
+                <span>Home</span>
+            </button>
+
+            <button type="button" id="navAnalyticsBtn" class="bottom-nav-tab" onclick="navigateTo('analytics')" aria-label="Analytics">
+                <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg>
+                <span>Analytics</span>
+            </button>
+
+            <!-- CENTER QUICK ADD FAB -->
+            <button type="button" class="bottom-nav-fab" onclick="openQuickAddModal()" aria-label="Quick Add Entry">
+                <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+            </button>
+
+            <button type="button" id="navTransactionsBtn" class="bottom-nav-tab" onclick="navigateTo('transactions')" aria-label="Activity Ledger">
+                <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>
+                <span>Activity</span>
+            </button>
+
+            <button type="button" id="navInvestBtn" class="bottom-nav-tab" onclick="navigateTo('invest')" aria-label="Smart Invest AI">
+                <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 7 13.5 15.5 8.5 10.5 2 17"/><polyline points="16 7 22 7 22 13"/></svg>
+                <span>Invest</span>
+            </button>
+        </nav>
     </div>
 
+    <!-- =========================================================
+         MODALS & BOTTOM SHEETS
+    ========================================================= -->
 
-    <!-- INCOME MODAL -->
-
-    <div id="incomeModal" class="modal hidden">
-
-        <div class="modal-box sheet-box">
-            <div class="sheet-handle"></div>
-
-            <div class="modal-header">
-
-                <div>
-
-                    <h2>
-                        Add Income
-                    </h2>
-
-                    <p>
-                        Record your earnings or budget
-                    </p>
-
-                </div>
-
-
-                <button type="button" class="close-btn" onclick="closeIncomeModal()">
-                    ×
+    <!-- 1. QUICK ADD SHEET -->
+    <div id="quickAddModal" class="modal-overlay hidden" onclick="handleModalOverlayClick(event, 'quickAddModal')">
+        <div class="bottom-sheet-card">
+            <div class="sheet-drag-handle"></div>
+            <div class="modal-header-row">
+                <h3>Record Transaction</h3>
+                <button type="button" class="modal-close-icon" onclick="closeModal('quickAddModal')" aria-label="Close">
+                    <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
                 </button>
+            </div>
+            <div class="quick-choice-grid">
+                <button type="button" class="quick-choice-btn income-choice" onclick="closeModal('quickAddModal'); openIncomeModal();">
+                    <div class="choice-icon-wrap">
+                        <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+                    </div>
+                    <strong>Add Income</strong>
+                    <small>Salary, freelance, or transfers</small>
+                </button>
+                <button type="button" class="quick-choice-btn expense-choice" onclick="closeModal('quickAddModal'); openExpenseModal();">
+                    <div class="choice-icon-wrap">
+                        <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="5" y1="12" x2="19" y2="12"/></svg>
+                    </div>
+                    <strong>Add Expense</strong>
+                    <small>Food, bills, travel, or shopping</small>
+                </button>
+            </div>
+        </div>
+    </div>
 
+    <!-- 2. ADD INCOME MODAL -->
+    <div id="incomeModal" class="modal-overlay hidden" onclick="handleModalOverlayClick(event, 'incomeModal')">
+        <div class="bottom-sheet-card">
+            <div class="sheet-drag-handle"></div>
+            <div class="modal-header-row">
+                <div class="modal-title-with-badge">
+                    <span class="sheet-badge income-badge">Inflow</span>
+                    <h3>Record Income</h3>
+                </div>
+                <button type="button" class="modal-close-icon" onclick="closeModal('incomeModal')" aria-label="Close">
+                    <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+                </button>
             </div>
 
-
-            <form id="incomeForm">
-
-                <div class="category-selection-group">
-                    <label class="chips-label">Quick Source</label>
-                    <div class="category-chips" id="incomeSourceChips">
-                        <button type="button" class="category-chip active" data-source="Salary" onclick="selectIncomeSource('Salary', this)">💼 Salary</button>
-                        <button type="button" class="category-chip" data-source="Freelance" onclick="selectIncomeSource('Freelance', this)">💻 Freelance</button>
-                        <button type="button" class="category-chip" data-source="Investment" onclick="selectIncomeSource('Investment', this)">📈 Investment</button>
-                        <button type="button" class="category-chip" data-source="Bonus" onclick="selectIncomeSource('Bonus', this)">🎁 Bonus</button>
-                        <button type="button" class="category-chip" data-source="Other" onclick="selectIncomeSource('Other', this)">💵 Other</button>
+            <form id="incomeForm" onsubmit="handleIncomeSubmit(event)">
+                <div class="amount-hero-input-wrap">
+                    <label for="incomeAmount">Amount (₹)</label>
+                    <div class="amount-display-row">
+                        <span class="currency-symbol">₹</span>
+                        <input type="number" id="incomeAmount" placeholder="0" min="1" step="any" required autofocus>
                     </div>
                 </div>
 
-                <div class="input-group">
-
-                    <label>
-                        Income Source Name
-                    </label>
-
-                    <input type="text" id="incomeSource" placeholder="e.g. Salary, Client project" value="Salary">
-
+                <div class="form-group">
+                    <label for="incomeSource">Income Source</label>
+                    <div class="input-wrap">
+                        <select id="incomeSource" required>
+                            <option value="Salary">Salary</option>
+                            <option value="Freelance">Freelance / Consulting</option>
+                            <option value="Investment">Investment Return</option>
+                            <option value="Rental">Rental Income</option>
+                            <option value="Gift">Gift / Bonus</option>
+                            <option value="Other">Other Income</option>
+                        </select>
+                    </div>
                 </div>
 
-                <div class="input-group">
-
-                    <label>
-                        Amount (₹)
-                    </label>
-
-                    <input type="number" id="incomeAmount" placeholder="Enter amount (e.g. 50000)" min="1" step="0.01" inputmode="decimal" required>
-
+                <div class="form-group">
+                    <label for="incomeNote">Optional Note</label>
+                    <div class="input-wrap">
+                        <input type="text" id="incomeNote" placeholder="e.g. October monthly payout">
+                    </div>
                 </div>
 
-
-                <button type="submit" class="primary-btn">
-                    Save Income
-                    <span>→</span>
+                <button type="submit" class="submit-btn income-submit-btn" id="saveIncomeBtn">
+                    <span>Confirm Income</span>
+                    <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>
                 </button>
-
             </form>
-
         </div>
-
     </div>
 
-
-    <!-- EXPENSE MODAL -->
-
-    <div id="expenseModal" class="modal hidden">
-
-        <div class="modal-box sheet-box">
-            <div class="sheet-handle"></div>
-
-            <div class="modal-header">
-
-                <div>
-
-                    <h2>
-                        Add Expense
-                    </h2>
-
-                    <p>
-                        Track where your money goes
-                    </p>
-
+    <!-- 3. ADD EXPENSE MODAL -->
+    <div id="expenseModal" class="modal-overlay hidden" onclick="handleModalOverlayClick(event, 'expenseModal')">
+        <div class="bottom-sheet-card">
+            <div class="sheet-drag-handle"></div>
+            <div class="modal-header-row">
+                <div class="modal-title-with-badge">
+                    <span class="sheet-badge expense-badge">Outflow</span>
+                    <h3>Record Expense</h3>
                 </div>
-
-
-                <button type="button" class="close-btn" onclick="closeExpenseModal()">
-                    ×
+                <button type="button" class="modal-close-icon" onclick="closeModal('expenseModal')" aria-label="Close">
+                    <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
                 </button>
-
             </div>
 
-
-            <form id="expenseForm">
-
-                <div class="category-selection-group">
-                    <label class="chips-label">Tap Category</label>
-                    <div class="category-chips" id="expenseCategoryChips">
-                        <button type="button" class="category-chip active" data-cat="Food" onclick="selectExpenseCategory('Food', this)">🍔 Food</button>
-                        <button type="button" class="category-chip" data-cat="Travel" onclick="selectExpenseCategory('Travel', this)">🚗 Travel</button>
-                        <button type="button" class="category-chip" data-cat="Shopping" onclick="selectExpenseCategory('Shopping', this)">🛍 Shopping</button>
-                        <button type="button" class="category-chip" data-cat="Bills" onclick="selectExpenseCategory('Bills', this)">⚡ Bills</button>
-                        <button type="button" class="category-chip" data-cat="Education" onclick="selectExpenseCategory('Education', this)">🎓 Education</button>
-                        <button type="button" class="category-chip" data-cat="Entertainment" onclick="selectExpenseCategory('Entertainment', this)">🍿 Leisure</button>
-                        <button type="button" class="category-chip" data-cat="Health" onclick="selectExpenseCategory('Health', this)">💊 Health</button>
-                        <button type="button" class="category-chip" data-cat="Other" onclick="selectExpenseCategory('Other', this)">💡 Other</button>
+            <form id="expenseForm" onsubmit="handleExpenseSubmit(event)">
+                <div class="amount-hero-input-wrap">
+                    <label for="expenseAmount">Amount (₹)</label>
+                    <div class="amount-display-row">
+                        <span class="currency-symbol">₹</span>
+                        <input type="number" id="expenseAmount" placeholder="0" min="1" step="any" required autofocus>
                     </div>
                 </div>
 
-                <div class="input-group">
-
-                    <label>
-                        Category
-                    </label>
-
-                    <select id="expenseCategory" required>
-
-                        <option value="Food">Food & Dining</option>
-                        <option value="Travel">Travel & Commute</option>
-                        <option value="Shopping">Shopping</option>
-                        <option value="Bills">Bills & Utilities</option>
-                        <option value="Education">Education</option>
-                        <option value="Entertainment">Entertainment & Leisure</option>
-                        <option value="Health">Health & Fitness</option>
-                        <option value="Other">Other</option>
-
-                    </select>
-
+                <div class="form-group">
+                    <label>Category</label>
+                    <div class="category-chips-grid">
+                        <button type="button" class="cat-chip active" data-cat="food" onclick="selectCatChip('food', this)">Food</button>
+                        <button type="button" class="cat-chip" data-cat="bills" onclick="selectCatChip('bills', this)">Bills</button>
+                        <button type="button" class="cat-chip" data-cat="travel" onclick="selectCatChip('travel', this)">Travel</button>
+                        <button type="button" class="cat-chip" data-cat="shopping" onclick="selectCatChip('shopping', this)">Shopping</button>
+                        <button type="button" class="cat-chip" data-cat="entertainment" onclick="selectCatChip('entertainment', this)">Fun</button>
+                        <button type="button" class="cat-chip" data-cat="health" onclick="selectCatChip('health', this)">Health</button>
+                        <button type="button" class="cat-chip" data-cat="education" onclick="selectCatChip('education', this)">Education</button>
+                        <button type="button" class="cat-chip" data-cat="other" onclick="selectCatChip('other', this)">Other</button>
+                    </div>
+                    <input type="hidden" id="expenseCategoryInput" value="food">
                 </div>
 
-
-                <div class="input-group">
-
-                    <label>
-                        Amount (₹)
-                    </label>
-
-                    <input type="number" id="expenseAmount" placeholder="Enter amount (e.g. 250)" min="1" step="0.01" inputmode="decimal" required>
-
+                <div class="form-group">
+                    <label for="expenseDescription">Description</label>
+                    <div class="input-wrap">
+                        <input type="text" id="expenseDescription" placeholder="e.g. Grocery store run" required>
+                    </div>
                 </div>
 
-
-                <div class="input-group">
-
-                    <label>
-                        Description (Optional)
-                    </label>
-
-                    <textarea id="expenseDescription" placeholder="What was this expense for? (e.g. Lunch with friends)"></textarea>
-
-                </div>
-
-
-                <button type="submit" class="primary-btn">
-                    Save Expense
-                    <span>→</span>
+                <button type="submit" class="submit-btn expense-submit-btn" id="saveExpenseBtn">
+                    <span>Confirm Expense</span>
+                    <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>
                 </button>
-
             </form>
-
         </div>
-
     </div>
 
-
-    <!-- EDIT EXPENSE MODAL -->
-
-    <div id="editExpenseModal" class="modal hidden">
-
-        <div class="modal-box">
-
-            <div class="modal-header">
-
-                <div>
-
-                    <h2>
-                        Edit Expense
-                    </h2>
-
-                    <p>
-                        Update your expense details
-                    </p>
-
+    <!-- 4. EDIT EXPENSE MODAL -->
+    <div id="editExpenseModal" class="modal-overlay hidden" onclick="handleModalOverlayClick(event, 'editExpenseModal')">
+        <div class="bottom-sheet-card">
+            <div class="sheet-drag-handle"></div>
+            <div class="modal-header-row">
+                <div class="modal-title-with-badge">
+                    <span class="sheet-badge">Edit Entry</span>
+                    <h3>Modify Expense</h3>
                 </div>
-
-
-                <button type="button" class="close-btn" onclick="closeEditExpenseModal()">
-                    ×
+                <button type="button" class="modal-close-icon" onclick="closeModal('editExpenseModal')" aria-label="Close">
+                    <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
                 </button>
-
             </div>
 
-
-            <form id="editExpenseForm">
-
-                <div class="input-group">
-
-                    <label>
-                        Category
-                    </label>
-
-                    <select id="editExpenseCategory" required>
-
-                        <option value="Food">Food</option>
-                        <option value="Travel">Travel</option>
-                        <option value="Shopping">Shopping</option>
-                        <option value="Bills">Bills</option>
-                        <option value="Education">Education</option>
-                        <option value="Entertainment">Entertainment</option>
-                        <option value="Health">Health</option>
-                        <option value="Other">Other</option>
-
-                    </select>
-
+            <form id="editExpenseForm" onsubmit="handleEditExpenseSubmit(event)">
+                <input type="hidden" id="editExpenseId">
+                <div class="amount-hero-input-wrap">
+                    <label for="editExpenseAmount">Amount (₹)</label>
+                    <div class="amount-display-row">
+                        <span class="currency-symbol">₹</span>
+                        <input type="number" id="editExpenseAmount" min="1" step="any" required>
+                    </div>
                 </div>
 
-
-                <div class="input-group">
-
-                    <label>
-                        Amount
-                    </label>
-
-                    <input type="number" id="editExpenseAmount" placeholder="Enter amount" min="1" step="0.01" inputmode="decimal" required>
-
+                <div class="form-group">
+                    <label for="editExpenseCategory">Category</label>
+                    <div class="input-wrap">
+                        <select id="editExpenseCategory" required>
+                            <option value="food">Food & Dining</option>
+                            <option value="bills">Bills & Utilities</option>
+                            <option value="travel">Travel & Fuel</option>
+                            <option value="shopping">Shopping</option>
+                            <option value="entertainment">Entertainment</option>
+                            <option value="health">Health & Medical</option>
+                            <option value="education">Education</option>
+                            <option value="other">Other</option>
+                        </select>
+                    </div>
                 </div>
 
-
-                <div class="input-group">
-
-                    <label>
-                        Description
-                    </label>
-
-                    <textarea id="editExpenseDescription" placeholder="What was this expense for?"></textarea>
-
+                <div class="form-group">
+                    <label for="editExpenseDescription">Description</label>
+                    <div class="input-wrap">
+                        <input type="text" id="editExpenseDescription" required>
+                    </div>
                 </div>
 
-
-                <button type="submit" class="primary-btn">
-                    Update Expense
-                    <span>→</span>
-                </button>
-
+                <div class="modal-actions-dual">
+                    <button type="button" class="delete-outline-btn" onclick="deleteCurrentEditingExpense()">
+                        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>
+                        <span>Delete</span>
+                    </button>
+                    <button type="submit" class="submit-btn primary-btn flex-1">
+                        <span>Save Changes</span>
+                    </button>
+                </div>
             </form>
-
         </div>
-
     </div>
 
-<!-- EXPORT MODAL -->
-
-<div id="exportModal" class="modal hidden">
-
-    <div class="modal-box export-modal-box">
-
-        <div class="modal-header">
-
-            <div>
-
-                <h2>
-                    Export Transactions
-                </h2>
-
-                <p>
-                    Choose what transactions you want to export
-                </p>
-
+    <!-- 5. USER PROFILE & SETTINGS MODAL -->
+    <div id="profileModal" class="modal-overlay hidden" onclick="handleModalOverlayClick(event, 'profileModal')">
+        <div class="bottom-sheet-card">
+            <div class="sheet-drag-handle"></div>
+            <div class="modal-header-row">
+                <h3>Account & Preferences</h3>
+                <button type="button" class="modal-close-icon" onclick="closeModal('profileModal')" aria-label="Close">
+                    <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+                </button>
             </div>
 
-            <button
-                type="button"
-                class="close-btn"
-                onclick="closeExportModal()"
-            >
-                ×
-            </button>
-
-        </div>
-
-
-        <div class="input-group">
-
-            <label>
-                Export Format
-            </label>
-
-            <select id="exportFormat">
-
-                <option value="csv">
-                    CSV File
-                </option>
-
-                <option value="pdf">
-                    PDF File
-                </option>
-
-            </select>
-
-        </div>
-
-
-        <div class="input-group">
-
-            <label>
-                Filter by Month
-            </label>
-
-            <input
-                type="month"
-                id="exportMonth"
-            >
-
-        </div>
-
-
-        <div class="input-group">
-
-            <label>
-                Filter by Category
-            </label>
-
-            <select id="exportCategory">
-
-                <option value="all">
-                    All Categories
-                </option>
-
-                <option value="Food">
-                    Food
-                </option>
-
-                <option value="Travel">
-                    Travel
-                </option>
-
-                <option value="Shopping">
-                    Shopping
-                </option>
-
-                <option value="Bills">
-                    Bills
-                </option>
-
-                <option value="Education">
-                    Education
-                </option>
-
-                <option value="Entertainment">
-                    Entertainment
-                </option>
-
-                <option value="Health">
-                    Health
-                </option>
-
-                <option value="Other">
-                    Other
-                </option>
-
-            </select>
-
-        </div>
-
-
-        <button
-            type="button"
-            class="primary-btn"
-            onclick="exportTransactions()"
-        >
-            Export Transactions
-            <span>↓</span>
-        </button>
-
-    </div>
-
-</div>
-
-<div id="stockDetailsModal" class="stock-details-overlay hidden">
-
-    <div class="stock-details-page">
-
-        <div class="modal-header">
-
-            <div>
-
-                <h2 id="stockDetailsName">
-                    Stock Details
-                </h2>
-
-                <p id="stockDetailsSymbol">
-                    —
-                </p>
-
-            </div>
-
-            <button
-    type="button"
-    class="stock-back-btn"
-    onclick="closeStockDetailsModal()"
->
-    ← Back
-</button>
-
-        </div>
-
-
-        <div class="stock-details-price">
-
-            <h1 id="stockDetailsPrice">
-                Loading...
-            </h1>
-
-            <span id="stockDetailsChange">
-                —
-            </span>
-
-        </div>
-
-        <div class="stock-chart-section">
-
-    <div class="stock-chart-top">
-
-        <div>
-
-            <span class="chart-label">
-                Price chart
-            </span>
-
-            <strong id="chartHoverPrice">
-                —
-            </strong>
-
-            <small id="chartHoverTime">
-                —
-            </small>
-
-        </div>
-
-    </div>
-
-
-    <div class="stock-chart-container">
-
-        <div
-            id="stockChartLoading"
-            class="stock-chart-loading hidden"
-        >
-            Loading chart...
-        </div>
-
-        <canvas
-            id="stockPriceChart"
-        ></canvas>
-
-    </div>
-
-
-    <div class="stock-chart-periods">
-
-        <button
-            type="button"
-            class="stock-period-btn"
-            data-period="1d"
-            onclick="changeStockChartPeriod('1d')"
-        >
-            1D
-        </button>
-
-
-        <button
-            type="button"
-            class="stock-period-btn"
-            data-period="5d"
-            onclick="changeStockChartPeriod('5d')"
-        >
-            5D
-        </button>
-
-
-        <button
-            type="button"
-            class="stock-period-btn active"
-            data-period="1mo"
-            onclick="changeStockChartPeriod('1mo')"
-        >
-            1M
-        </button>
-
-
-        <button
-            type="button"
-            class="stock-period-btn"
-            data-period="6mo"
-            onclick="changeStockChartPeriod('6mo')"
-        >
-            6M
-        </button>
-
-
-        <button
-            type="button"
-            class="stock-period-btn"
-            data-period="1y"
-            onclick="changeStockChartPeriod('1y')"
-        >
-            1Y
-        </button>
-
-        <button
-    type="button"
-    class="stock-period-btn"
-    data-period="5y"
-    onclick="changeStockChartPeriod('5y')"
->
-    5Y
-</button>
-
-    </div>
-
-</div>
-<div class="stock-fundamentals">
-
-    <h3>
-        Key statistics
-    </h3>
-
-    <div class="stock-fundamentals-grid">
-
-        <div class="stock-stat-box">
-            <span>52 Week High</span>
-            <strong id="stock52WeekHigh">—</strong>
-        </div>
-
-        <div class="stock-stat-box">
-            <span>52 Week Low</span>
-            <strong id="stock52WeekLow">—</strong>
-        </div>
-
-        <div class="stock-stat-box">
-            <span>Market Cap</span>
-            <strong id="stockMarketCap">—</strong>
-        </div>
-
-        <div class="stock-stat-box">
-            <span>P/E Ratio</span>
-            <strong id="stockPERatio">—</strong>
-        </div>
-
-    </div>
-
-</div>
-
-<!-- =========================================
-     SMART ANALYSIS
-========================================= -->
-
-<section class="smart-analysis-section">
-
-    <div class="smart-analysis-header">
-
-        <div>
-            <span class="smart-analysis-eyebrow">
-                SMARTBUDGET AI
-            </span>
-
-            <h3>Smart Analysis</h3>
-        </div>
-
-        <span class="analysis-badge">
-            Data based
-        </span>
-
-    </div>
-
-
-    <div class="analysis-grid">
-
-        <!-- DAILY MOVEMENT -->
-
-        <div class="analysis-card">
-
-            <span class="analysis-label">
-                Today's movement
-            </span>
-
-            <strong
-                id="analysisDailyMovement"
-                class="analysis-value"
-            >
-                —
-            </strong>
-
-            <p id="analysisDailyText">
-                Loading market analysis...
-            </p>
-
-        </div>
-
-
-        <!-- 52 WEEK POSITION -->
-
-        <div class="analysis-card">
-
-            <span class="analysis-label">
-                52-week position
-            </span>
-
-            <strong
-                id="analysis52WeekPosition"
-                class="analysis-value"
-            >
-                —
-            </strong>
-
-            <div class="range-bar">
-
-                <div
-                    id="analysisRangeFill"
-                    class="range-fill"
-                ></div>
-
-                <span
-                    id="analysisRangeMarker"
-                    class="range-marker"
-                ></span>
-
-            </div>
-
-            <div class="range-labels">
-
-                <span id="analysisRangeLow">
-                    Low
-                </span>
-
-                <span id="analysisRangeHigh">
-                    High
-                </span>
-
-            </div>
-
-        </div>
-
-
-        <!-- VALUATION -->
-
-        <div class="analysis-card">
-
-            <span class="analysis-label">
-                P/E Ratio
-            </span>
-
-            <strong
-                id="analysisPE"
-                class="analysis-value"
-            >
-                —
-            </strong>
-
-            <p id="analysisPEText">
-                Valuation data unavailable.
-            </p>
-
-        </div>
-
-
-        <!-- RISK -->
-
-        <div class="analysis-card">
-
-            <span class="analysis-label">
-                Daily range
-            </span>
-
-            <strong
-                id="analysisVolatility"
-                class="analysis-value"
-            >
-                —
-            </strong>
-
-            <p id="analysisVolatilityText">
-                Loading price range...
-            </p>
-
-        </div>
-
-    </div>
-
-
-    <div class="analysis-summary">
-
-        <div class="analysis-summary-icon">
-            ✦
-        </div>
-
-        <div>
-
-            <span>Market summary</span>
-
-            <p id="analysisSummary">
-                Loading analysis...
-            </p>
-
-        </div>
-
-    </div>
-
-
-    <p class="analysis-disclaimer">
-        Analysis is generated from available market data for
-        educational purposes and is not investment advice.
-    </p>
-
-</section>
-
-<!-- =========================
-     COMPANY INFORMATION
-========================= -->
-
-<section class="company-info-section">
-
-    <div class="company-section-header">
-
-        <div>
-
-            <span class="company-eyebrow">
-                COMPANY PROFILE
-            </span>
-
-            <h3>
-                About
-                <span id="companyAboutName"></span>
-            </h3>
-
-        </div>
-
-    </div>
-
-
-    <div class="company-meta-grid">
-
-        <div class="company-meta-item">
-            <span>Sector</span>
-            <strong id="companySector">—</strong>
-        </div>
-
-        <div class="company-meta-item">
-            <span>Industry</span>
-            <strong id="companyIndustry">—</strong>
-        </div>
-
-        <div class="company-meta-item">
-            <span>Location</span>
-            <strong id="companyLocation">—</strong>
-        </div>
-
-        <div class="company-meta-item">
-            <span>Employees</span>
-            <strong id="companyEmployees">—</strong>
-        </div>
-
-    </div>
-
-
-    <div class="company-about-box">
-
-        <p
-            id="companyDescription"
-            class="company-description collapsed"
-        >
-            Company information unavailable.
-        </p>
-
-        <button
-            id="companyReadMore"
-            type="button"
-            class="company-read-more hidden"
-            onclick="toggleCompanyDescription()"
-        >
-            Read more
-        </button>
-
-    </div>
-
-
-    <a
-        id="companyWebsite"
-        class="company-website-btn hidden"
-        href="#"
-        target="_blank"
-        rel="noopener noreferrer"
-    >
-        Visit official website ↗
-    </a>
-
-</section>
-
-
-        <div class="stock-details-grid">
-
-            <div>
-                <span>Open</span>
-                <strong id="stockDetailsOpen">—</strong>
-            </div>
-
-            <div>
-                <span>High</span>
-                <strong id="stockDetailsHigh">—</strong>
-            </div>
-
-            <div>
-                <span>Low</span>
-                <strong id="stockDetailsLow">—</strong>
-            </div>
-
-            <div>
-                <span>Previous Close</span>
-                <strong id="stockDetailsPreviousClose">—</strong>
-            </div>
-
-        </div>
-
-    </div>
-
-</div>
-
-<div
-    id="addHoldingModal"
-    class="modal hidden"
->
-
-    <div class="modal-box">
-
-        <div class="modal-header">
-
-            <h2>Add Holding</h2>
-
-            <button
-                type="button"
-                class="close-btn"
-                onclick="closeAddHoldingModal()"
-            >
-                ×
-            </button>
-
-        </div>
-
-
-        <div class="input-group">
-
-            <label>
-                Asset name
-            </label>
-
-            <input
-                id="holdingAssetName"
-                type="text"
-                placeholder="MRF Limited"
-            >
-
-        </div>
-
-
-        <div class="input-group">
-
-            <label>
-                Symbol
-            </label>
-
-            <input
-                id="holdingAssetSymbol"
-                type="text"
-                placeholder="MRF.NS"
-            >
-
-        </div>
-
-
-        <div class="input-group">
-
-            <label>
-                Quantity
-            </label>
-
-            <input
-                id="holdingQuantity"
-                type="number"
-                min="0.0001"
-                step="any"
-                inputmode="decimal"
-                placeholder="2"
-            >
-
-        </div>
-
-
-        <div class="input-group">
-
-            <label>
-                Average buy price
-            </label>
-
-            <input
-                id="holdingBuyPrice"
-                type="number"
-                min="0.01"
-                step="any"
-                inputmode="decimal"
-                placeholder="125000"
-            >
-
-        </div>
-
-
-        <button
-            type="button"
-            class="primary-btn full-width"
-            onclick="addHolding()"
-        >
-            Add Holding
-        </button>
-
-    </div>
-
-</div>
-
-
-
-<!-- EDIT HOLDING MODAL -->
-
-<div id="editHoldingModal" class="modal hidden">
-
-    <div class="modal-box">
-
-        <div class="modal-header">
-
-            <div>
-                <h2>Edit Holding</h2>
-                <p>Update quantity or average buy price</p>
-            </div>
-
-            <button
-                type="button"
-                class="close-btn"
-                onclick="closeEditHoldingModal()"
-            >
-                ×
-            </button>
-
-        </div>
-
-        <div class="input-group">
-            <label>Asset</label>
-            <input id="editHoldingAsset" type="text" disabled>
-        </div>
-
-        <div class="input-group">
-            <label>Quantity</label>
-            <input id="editHoldingQuantity" type="number" min="0.0001" step="any" inputmode="decimal">
-        </div>
-
-        <div class="input-group">
-            <label>Average Buy Price</label>
-            <input id="editHoldingBuyPrice" type="number" min="0.01" step="any" inputmode="decimal">
-        </div>
-
-        <button
-            type="button"
-            class="primary-btn"
-            onclick="updateHolding()"
-        >
-            Save Changes
-        </button>
-
-    </div>
-
-</div>
-
-
-
-    <!-- MOBILE BOTTOM NAVIGATION -->
-    <nav id="mobileBottomNav" class="mobile-bottom-nav">
-        <button id="dashboardNav" class="mobile-nav-item active" type="button" onclick="showDashboard()">
-            <span class="mobile-nav-icon">▦</span>
-            <span class="mobile-nav-label">Home</span>
-        </button>
-        <button id="analyticsNav" class="mobile-nav-item" type="button" onclick="showAnalytics()">
-            <span class="mobile-nav-icon">◈</span>
-            <span class="mobile-nav-label">Analytics</span>
-        </button>
-        <button class="mobile-nav-quick-add" type="button" onclick="openQuickAddModal()" aria-label="Quick Add" title="Quick Add">
-            <span>+</span>
-        </button>
-        <button id="transactionsNav" class="mobile-nav-item" type="button" onclick="showTransactions()">
-            <span class="mobile-nav-icon">↕</span>
-            <span class="mobile-nav-label">Activity</span>
-        </button>
-        <button id="smartInvestNav" class="mobile-nav-item" type="button" onclick="showSmartInvest()">
-            <span class="mobile-nav-icon">◆</span>
-            <span class="mobile-nav-label">Invest</span>
-        </button>
-    </nav>
-
-    <!-- QUICK ADD BOTTOM SHEET -->
-    <div id="quickAddModal" class="modal hidden">
-        <div class="modal-box sheet-box">
-            <div class="sheet-handle"></div>
-            <div class="modal-header">
-                <div>
-                    <h2>Quick Add</h2>
-                    <p>Record a new transaction</p>
+            <div class="profile-summary-header">
+                <div class="large-avatar-circle">
+                    <span id="profileAvatarLetter">S</span>
                 </div>
-                <button type="button" class="close-btn" onclick="closeQuickAddModal()">×</button>
+                <div class="profile-names-wrap">
+                    <h4 id="profileDisplayName">Saurav Kumar</h4>
+                    <p id="profileDisplayEmail">saurav@smartbudget.ai</p>
+                    <span class="user-id-badge" id="profileUserIdBadge">ID: SB948271</span>
+                </div>
             </div>
-            <div class="quick-action-cards">
-                <button type="button" class="quick-card income-card" onclick="closeQuickAddModal(); openIncomeModal();">
-                    <div class="quick-card-icon">↗</div>
-                    <div class="quick-card-info">
-                        <strong>Add Income</strong>
-                        <span>Salary, freelance, investment, bonus</span>
+
+            <div class="profile-options-list">
+                <button type="button" class="profile-option-row" onclick="exportDataAsCSV()">
+                    <div class="option-icon-label">
+                        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+                        <span>Export All Data (CSV)</span>
                     </div>
-                    <span class="quick-card-arrow">→</span>
+                    <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>
                 </button>
-                <button type="button" class="quick-card expense-card" onclick="closeQuickAddModal(); openExpenseModal();">
-                    <div class="quick-card-icon">↘</div>
-                    <div class="quick-card-info">
-                        <strong>Add Expense</strong>
-                        <span>Food, shopping, bills, entertainment</span>
-                    </div>
-                    <span class="quick-card-arrow">→</span>
-                </button>
-            </div>
-        </div>
-    </div>
 
-    <!-- PROFILE BOTTOM SHEET -->
-    <div id="profileModal" class="modal hidden">
-        <div class="modal-box sheet-box">
-            <div class="sheet-handle"></div>
-            <div class="modal-header">
-                <div>
-                    <h2>My Account</h2>
-                    <p>Profile details & settings</p>
-                </div>
-                <button type="button" class="close-btn" onclick="closeProfileModal()">×</button>
-            </div>
-            <div class="profile-card-content">
-                <div class="profile-avatar-large">
-                    <span id="userInitial">S</span>
-                </div>
-                <div class="profile-info-text">
-                    <h3 id="sidebarName">User</h3>
-                    <p id="profileEmail">SmartBudget Member</p>
-                </div>
-            </div>
-            <div class="profile-actions-list">
-                <button type="button" class="profile-action-row" onclick="closeProfileModal(); openIncomeModal();">
-                    <span>↗ Record Income</span>
-                    <span>→</span>
-                </button>
-                <button type="button" class="profile-action-row" onclick="closeProfileModal(); openExpenseModal();">
-                    <span>↘ Record Expense</span>
-                    <span>→</span>
-                </button>
-                <button type="button" class="profile-action-row" onclick="closeProfileModal(); openExportModal();">
-                    <span>📥 Export (CSV / PDF)</span>
-                    <span>→</span>
+                <button type="button" class="profile-option-row" onclick="resetToDemoData()">
+                    <div class="option-icon-label">
+                        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>
+                        <span>Reload Sample Financial Data</span>
+                    </div>
+                    <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>
                 </button>
             </div>
-            <button type="button" class="logout-btn-full" onclick="logout()">
-                ↪ Sign Out
+
+            <button type="button" class="logout-btn-full" onclick="handleLogout()">
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
+                <span>Sign Out</span>
             </button>
         </div>
     </div>
 
-    <!-- TOAST -->
+    <!-- 6. VOICE COMMAND ASSISTANT MODAL -->
+    <div id="voiceModal" class="modal-overlay hidden" onclick="handleModalOverlayClick(event, 'voiceModal')">
+        <div class="bottom-sheet-card voice-sheet-card">
+            <div class="sheet-drag-handle"></div>
+            <div class="modal-header-row">
+                <div class="modal-title-with-badge">
+                    <span class="sheet-badge voice-live-badge">Voice AI</span>
+                    <h3>Speak to Record</h3>
+                </div>
+                <button type="button" class="modal-close-icon" onclick="closeVoiceModal()" aria-label="Close">
+                    <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+                </button>
+            </div>
 
-    <div id="toast" class="toast">
+            <div class="voice-hero-box">
+                <div class="voice-mic-circle" id="voiceMicCircle" onclick="toggleVoiceListening()">
+                    <div class="voice-wave-ring wave-1"></div>
+                    <div class="voice-wave-ring wave-2"></div>
+                    <svg id="voiceMicIcon" viewBox="0 0 24 24" width="30" height="30" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/>
+                        <path d="M19 10v2a7 7 0 0 1-14 0v-2"/>
+                        <line x1="12" y1="19" x2="12" y2="22"/>
+                    </svg>
+                </div>
+                <span id="voiceStatusText" class="voice-status-text">Tap mic to speak</span>
+                <p id="voiceLiveTranscript" class="voice-transcript-text">"Add 450 for coffee in food"</p>
+            </div>
 
-        <span id="toastMessage"></span>
+            <!-- PREDICTED ACTION CARD -->
+            <div id="voiceParsedResult" class="voice-parsed-card hidden">
+                <div class="parsed-badge-row">
+                    <span id="voiceActionBadge" class="action-type-badge expense">Add Expense</span>
+                    <strong id="voiceActionAmount">₹0</strong>
+                </div>
+                <p id="voiceActionDetails">Category: Food • Description: Lunch</p>
+                <button type="button" class="confirm-voice-btn" onclick="executeVoiceCommand()">Confirm & Record</button>
+            </div>
 
+            <!-- QUICK SAMPLE VOICE COMMANDS -->
+            <div class="voice-samples-box">
+                <span class="voice-samples-title">Try saying or tap a command:</span>
+                <div class="voice-chips-scroll">
+                    <button type="button" class="voice-sample-chip" onclick="simulateVoiceCommand('Add 500 for coffee in food')">"Add 500 for coffee in food"</button>
+                    <button type="button" class="voice-sample-chip" onclick="simulateVoiceCommand('Spent 1850 on grocery in food')">"Spent 1850 on grocery in food"</button>
+                    <button type="button" class="voice-sample-chip" onclick="simulateVoiceCommand('Paid 2500 for electricity in bills')">"Paid 2500 for electricity in bills"</button>
+                    <button type="button" class="voice-sample-chip" onclick="simulateVoiceCommand('Received 25000 freelance income')">"Received 25000 freelance income"</button>
+                    <button type="button" class="voice-sample-chip" onclick="simulateVoiceCommand('Remove 500 from food')">"Remove 500 from food"</button>
+                </div>
+            </div>
+        </div>
     </div>
-    <script defer src="https://cdn.jsdelivr.net/npm/chart.js"></script>
-    <script defer src="https://cdn.jsdelivr.net/npm/jspdf@2.5.1/dist/jspdf.umd.min.js"></script>
-    <script defer src="https://cdn.jsdelivr.net/npm/jspdf-autotable@3.8.4/dist/jspdf.plugin.autotable.min.js"></script>
-    <script defer src="script.js"></script>
+
+    <!-- 7. MONTHLY BUDGET SETTINGS MODAL -->
+    <div id="budgetModal" class="modal-overlay hidden" onclick="handleModalOverlayClick(event, 'budgetModal')">
+        <div class="bottom-sheet-card">
+            <div class="sheet-drag-handle"></div>
+            <div class="modal-header-row">
+                <div class="modal-title-with-badge">
+                    <span class="sheet-badge">Spending Limits</span>
+                    <h3>Monthly Budget</h3>
+                </div>
+                <button type="button" class="modal-close-icon" onclick="closeModal('budgetModal')" aria-label="Close">
+                    <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+                </button>
+            </div>
+
+            <form id="budgetSettingsForm" onsubmit="handleBudgetSettingsSubmit(event)">
+                <div class="amount-hero-input-wrap">
+                    <label for="monthlyOverallBudget">Total Monthly Spending Limit (₹)</label>
+                    <div class="amount-display-row">
+                        <span class="currency-symbol">₹</span>
+                        <input type="number" id="monthlyOverallBudget" min="1000" step="500" required>
+                    </div>
+                </div>
+
+                <div class="category-limits-list">
+                    <label class="section-sublabel">Category Spending Limits</label>
+                    <div class="limit-input-row">
+                        <div class="cat-limit-label">
+                            <span class="limit-icon food-icon">Food</span>
+                        </div>
+                        <div class="limit-input-wrap">
+                            <span>₹</span>
+                            <input type="number" id="limitFood" placeholder="10000" min="0" step="500">
+                        </div>
+                    </div>
+
+                    <div class="limit-input-row">
+                        <div class="cat-limit-label">
+                            <span class="limit-icon bills-icon">Bills</span>
+                        </div>
+                        <div class="limit-input-wrap">
+                            <span>₹</span>
+                            <input type="number" id="limitBills" placeholder="8000" min="0" step="500">
+                        </div>
+                    </div>
+
+                    <div class="limit-input-row">
+                        <div class="cat-limit-label">
+                            <span class="limit-icon travel-icon">Travel</span>
+                        </div>
+                        <div class="limit-input-wrap">
+                            <span>₹</span>
+                            <input type="number" id="limitTravel" placeholder="5000" min="0" step="500">
+                        </div>
+                    </div>
+
+                    <div class="limit-input-row">
+                        <div class="cat-limit-label">
+                            <span class="limit-icon shopping-icon">Shopping</span>
+                        </div>
+                        <div class="limit-input-wrap">
+                            <span>₹</span>
+                            <input type="number" id="limitShopping" placeholder="6000" min="0" step="500">
+                        </div>
+                    </div>
+                </div>
+
+                <button type="submit" class="submit-btn primary-btn" style="margin-top: 14px;">
+                    <span>Save Budget Limits</span>
+                </button>
+            </form>
+        </div>
+    </div>
+
+    <!-- 8. SMARTADVISOR AI CHAT MODAL -->
+    <div id="aiAdvisorModal" class="modal-overlay hidden" onclick="handleModalOverlayClick(event, 'aiAdvisorModal')">
+        <div class="bottom-sheet-card advisor-sheet-card">
+            <div class="sheet-drag-handle"></div>
+            <div class="modal-header-row advisor-header-row">
+                <div class="advisor-title-badge">
+                    <div class="advisor-bot-avatar">
+                        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a8 8 0 0 0-8 8c0 3.36 2.08 6.23 5 7.42V20a2 2 0 0 0 2 2h2a2 2 0 0 0 2-2v-2.58c2.92-1.19 5-4.06 5-7.42a8 8 0 0 0-8-8z"/><line x1="9" y1="13" x2="15" y2="13"/></svg>
+                    </div>
+                    <div>
+                        <h3>SmartAdvisor AI</h3>
+                        <span class="advisor-status-pill">Active • Real-time Context</span>
+                    </div>
+                </div>
+                <button type="button" class="modal-close-icon" onclick="closeModal('aiAdvisorModal')" aria-label="Close">
+                    <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+                </button>
+            </div>
+
+            <!-- CHAT MESSAGES THREAD -->
+            <div id="advisorChatThread" class="advisor-chat-thread">
+                <div class="advisor-msg bot-msg">
+                    <p>Hello! I'm your SmartBudget AI Advisor. Based on your current balance and outflows, ask me anything about your finances or savings strategy.</p>
+                </div>
+            </div>
+
+            <!-- QUICK SUGGESTED QUESTIONS -->
+            <div class="advisor-prompt-chips">
+                <button type="button" class="advisor-chip" onclick="sendAdvisorPrompt('How can I save ₹5,000 more this month?')">"How can I save ₹5,000 more?"</button>
+                <button type="button" class="advisor-chip" onclick="sendAdvisorPrompt('Am I overspending on dining out?')">"Am I overspending on dining?"</button>
+                <button type="button" class="advisor-chip" onclick="sendAdvisorPrompt('Analyze my top spending category')">"Analyze top category"</button>
+                <button type="button" class="advisor-chip" onclick="sendAdvisorPrompt('How should I build my emergency fund?')">"Emergency fund plan"</button>
+            </div>
+
+            <!-- CHAT INPUT BAR -->
+            <form id="advisorChatForm" onsubmit="handleAdvisorChatSubmit(event)" class="advisor-chat-input-row">
+                <input type="text" id="advisorUserInput" placeholder="Ask financial question..." required autocomplete="off">
+                <button type="submit" class="advisor-send-btn" aria-label="Send message">
+                    <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
+                </button>
+            </form>
+        </div>
+    </div>
+
+    <!-- TOAST NOTIFICATIONS DOCK -->
+    <div id="toastContainer" class="toast-dock" aria-live="polite"></div>
+
+    <!-- MAIN SCRIPT -->
+    <script src="script.js"></script>
 </body>
-
 </html>
