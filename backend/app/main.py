@@ -87,9 +87,11 @@ frontend_dir = os.path.abspath(
         os.path.dirname(__file__),
         "..",
         "..",
-        "frontend"
+        "frontend-react",
+        "dist"
     )
 )
+
 
 if os.path.isdir(frontend_dir):
     app.mount(
@@ -99,4 +101,5 @@ if os.path.isdir(frontend_dir):
             html=True
         ),
         name="frontend"
-    )
+    )
+
