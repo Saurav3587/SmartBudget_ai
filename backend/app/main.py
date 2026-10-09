@@ -81,7 +81,7 @@ def health():
     }
 
 
-# Mount frontend static files
+# Mount React frontend static files
 frontend_dir = os.path.abspath(
     os.path.join(
         os.path.dirname(__file__),
@@ -91,7 +91,6 @@ frontend_dir = os.path.abspath(
         "dist"
     )
 )
-
 
 if os.path.isdir(frontend_dir):
     app.mount(

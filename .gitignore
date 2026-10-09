@@ -18,6 +18,11 @@ env/
 .vscode/
 .idea/
 
+# Node & Expo
+node_modules/
+.expo/
+
 # Operating System files
 .DS_Store
 Thumbs.db
+
