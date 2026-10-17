@@ -10,7 +10,7 @@
       "purpose": "any maskable"
     }
   ],
-  "start_url": "/?demo=true",
+  "start_url": "/",
   "background_color": "#080c14",
   "theme_color": "#b87b20",
   "display": "standalone",

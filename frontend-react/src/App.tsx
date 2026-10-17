@@ -602,18 +602,6 @@ export const App: React.FC = () => {
     }
   };
 
-  const enterDemoMode = () => {
-    const demoUser: User = {
-      name: 'Saurav Kumar',
-      email: 'saurav@kuberix.ai',
-      user_id: 'KB839210',
-    };
-    localStorage.setItem('kuberix_token', 'demo_live_token');
-    localStorage.setItem('kuberix_user', JSON.stringify(demoUser));
-    setCurrentUser(demoUser);
-    showToast('Live Demo Mode Activated');
-  };
-
   const handleLogout = () => {
     localStorage.removeItem('kuberix_token');
     localStorage.removeItem('kuberix_user');
@@ -1154,21 +1142,7 @@ export const App: React.FC = () => {
                 </button>
               </form>
 
-              <div className="auth-divider">
-                <span>or explore instantly</span>
-              </div>
-
-              <button type="button" className="demo-guest-btn" onClick={enterDemoMode}>
-                <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                  <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2" />
-                </svg>
-                <span>Instant Live Preview / Demo Mode</span>
-                <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                  <polyline points="9 18 15 12 9 6" />
-                </svg>
-              </button>
-
-              <div style={{ marginTop: '16px', textAlign: 'center', fontSize: '13px', color: 'var(--text-muted)' }}>
+              <div style={{ marginTop: '20px', textAlign: 'center', fontSize: '13px', color: 'var(--text-muted)' }}>
                 Don't have an account?{' '}
                 <button
                   type="button"
@@ -1296,21 +1270,7 @@ export const App: React.FC = () => {
                 </button>
               </form>
 
-              <div className="auth-divider">
-                <span>or explore instantly</span>
-              </div>
-
-              <button type="button" className="demo-guest-btn" onClick={enterDemoMode}>
-                <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                  <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2" />
-                </svg>
-                <span>Instant Live Preview / Demo Mode</span>
-                <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                  <polyline points="9 18 15 12 9 6" />
-                </svg>
-              </button>
-
-              <div style={{ marginTop: '16px', textAlign: 'center', fontSize: '13px', color: 'var(--text-muted)' }}>
+              <div style={{ marginTop: '20px', textAlign: 'center', fontSize: '13px', color: 'var(--text-muted)' }}>
                 Already have an account?{' '}
                 <button
                   type="button"
