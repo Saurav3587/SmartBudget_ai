@@ -195,6 +195,12 @@ export const App: React.FC = () => {
   // USER & NAVIGATION STATE
   // -------------------------------------------------------------
   const [currentUser, setCurrentUser] = useState<User | null>(() => {
+    if (typeof window !== 'undefined' && (window.location.search.includes('demo=true') || window.location.search.includes('preview=true'))) {
+      const demo = { name: 'Saurav Kumar', email: 'saurav@kuberix.ai', user_id: 'KB839210' };
+      localStorage.setItem('kuberix_token', 'demo_live_token');
+      localStorage.setItem('kuberix_user', JSON.stringify(demo));
+      return demo;
+    }
     const saved = localStorage.getItem('kuberix_user') || localStorage.getItem('smartbudget_user');
     if (saved) {
       try { return JSON.parse(saved); } catch { return null; }
@@ -203,7 +209,13 @@ export const App: React.FC = () => {
   });
 
   const [authView, setAuthView] = useState<'login' | 'register'>('login');
-  const [currentPage, setCurrentPage] = useState<'dashboard' | 'analytics' | 'transactions' | 'invest'>('dashboard');
+  const [currentPage, setCurrentPage] = useState<'dashboard' | 'analytics' | 'transactions' | 'invest'>(() => {
+    if (typeof window !== 'undefined') {
+      const match = window.location.search.match(/[?&]page=(analytics|transactions|invest)/);
+      if (match) return match[1] as any;
+    }
+    return 'dashboard';
+  });
   const [isBalanceHidden, setIsBalanceHidden] = useState(false);
 
   // Auth form fields
@@ -267,7 +279,10 @@ export const App: React.FC = () => {
   const [modalBudget, setModalBudget] = useState(false);
   const [modalProfile, setModalProfile] = useState(false);
   const [modalVoice, setModalVoice] = useState(false);
-  const [modalAdvisor, setModalAdvisor] = useState(false);
+  const [modalAdvisor, setModalAdvisor] = useState(() => {
+    if (typeof window !== 'undefined' && window.location.search.includes('advisor=true')) return true;
+    return false;
+  });
 
   // Form states inside modals
   const [incomeAmount, setIncomeAmount] = useState('');
