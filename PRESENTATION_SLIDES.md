@@ -97,47 +97,44 @@ graph TD
 
 ## SLIDE 4: Live In-App Showcase — The Smart Financial Command Center
 
-![SmartBudget AI Dashboard](file:///d:/SmartBudget_ai/assets/dashboard_screenshot.jpg)
+![SmartBudget AI Dashboard](file:///d:/SmartBudget_ai/assets/dashboard_screenshot.png)
 
 ### **Key Core Capabilities Built into the Live Interface:**
-- **Net Runway & Balance Display:** Live tracking of assets, liabilities, and liquid reserves with instant privacy eye masking.
-- **Dynamic 50/30/20 Cashflow Doughnut Chart:** Real-time breakdown across Food & Dining, Utilities, Travel, and Shopping.
-- **Voice-Activated Mic Button:** Direct speech-to-ledger transcription in the top navigation bar.
-- **Recent Transaction Ledger:** Categorized logs with visual status badges and 1-click expense deletion.
+- **Good Morning, Saurav Header:** Real-time financial command center with instant voice mic and user profile.
+- **Net Runway & Balance Display:** Live tracking of Net Balance (₹65,320), Total Inflow (₹75,000), Outflow (₹9,680), and Total Savings with 1-click privacy masking.
+- **Monthly Budget & Guardrail Limits:** Category pacing bars (Food 35%, Shopping 43%) warning users before limits are reached.
+- **AI Spending Insights Banner:** Contextual praise and savings velocity analysis (e.g. *"You are saving 87% of your income"*).
 
 > 🎙️ **Speaker Note (45 sec):**  
-> *"Here is the live command center of SmartBudget. Users immediately see their net balance, interactive category breakdowns, budget thresholds, and a one-click speech-to-ledger interface that completely removes manual input fatigue."*
+> *"Here is the genuine live interface of our SmartBudget application. Users see their real-time net balance, monthly budget progress bars, proactive AI spending insights, and instant transaction action buttons without manual friction."*
 
 ---
 
 ## SLIDE 5: Live In-App Showcase — The Conversational AI Wealth Advisor
 
-![AI Advisor Chat Interface](file:///d:/SmartBudget_ai/assets/ai_advisor_screenshot.jpg)
+![AI Advisor Chat Interface](file:///d:/SmartBudget_ai/assets/ai_advisor_screenshot.png)
 
 ### **Google Gemini + Context-Aware Mathematical Reasoning:**
-- **Dynamic Data Injection:** User income (₹75,000), total expenses, and top category concentrations are directly ingested into the prompt.
-- **Actionable Advice, Not Generic Theory:**
-  - Detects high dining outflow and recommends an immediate 15% reduction to save **₹2,800**.
-  - Automatically calculates target SIP contribution of **₹2,200** into Nifty 50 index funds.
-  - Builds 3-month and 6-month emergency reserve blueprints.
+- **Real-Time Context Extraction:** Directly digests active balance and cashflow metrics into Google Gemini prompt.
+- **Interactive Conversational Modal:**
+  - One-tap quick prompts (*"How can I save ₹5,000 more?"*, *"Am I overspending on dining?"*).
+  - Delivers actionable, personalized step-by-step financial strategies.
+  - Fail-safe fallback to local heuristic engine if network is absent.
 
 > 🎙️ **Speaker Note (45 sec):**  
-> *"Our AI Advisor doesn't speak in abstract generalities. As seen on the screen, when asked how to save ₹5,000 more, it pinpoints the exact category to trim and outlines how to channel the savings directly into an index SIP."*
+> *"This is the real AI Advisor modal embedded directly in the app. Users can tap quick question chips or type queries in natural language, receiving contextual, actionable advice powered by Google Gemini."*
 
 ---
 
-## SLIDE 6: Live Market Intelligence & Voice Transaction Logging
+## SLIDE 6: Financial Analytics & Market Intelligence
 
-```
-   🎙️ SPOKEN COMMAND                     ⚡ REAL-TIME PARSING                     📊 AUTOMATIC LEDGER
-┌──────────────────────────┐          ┌──────────────────────────┐          ┌──────────────────────────┐
-│ "Paid 450 rupees for     │  ─────►  │ Type: Expense            │  ─────►  │ • Travel: -₹450.00       │
-│ Uber ride to campus"     │          │ Amount: ₹450.00          │          │ • Runway: Updated        │
-└──────────────────────────┘          │ Category: Travel & Fuel  │          │ • Chart: Re-rendered     │
-                                      └──────────────────────────┘          └──────────────────────────┘
-```
+![Financial Analytics Distribution](file:///d:/SmartBudget_ai/assets/real_analytics.png)
 
-- **Speech-to-Ledger Engine:** Leverages natural language processing to extract intent, category, and amounts from colloquial speech in under 200ms.
+### **Interactive Visuals & Equity Portfolio Tracking:**
+- **Inflow vs Outflow Cashflow Chart:** Visual bar graphs comparing total incoming salary against monthly outflows.
+- **Spending Category Distribution:** Interactive doughnut chart displaying category share in real time.
+- **Live Equity Market Tracking (NSE / BSE):** Real-time stock quotes via `yfinance` (`RELIANCE.NS`, `TCS.NS`, `NIFTYBEES.NS`).
+- **Speech-to-Ledger Voice Logging:** Natural language voice command transcription in under 200 milliseconds.
 - **Live Equity Market Tracking:**
   - Integrated via `yfinance` for real-time tickers (`RELIANCE.NS`, `TCS.NS`, `NIFTYBEES.NS`).
   - Tracks average buy price, quantity, current market valuation, and unearned profit/loss.
