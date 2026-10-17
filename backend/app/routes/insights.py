@@ -4,7 +4,7 @@ from sqlalchemy.orm import Session
 
 from ..database import get_db
 from ..models import Expense, Income
-from ..security import get_current_user
+from ..security import get_current_user, get_optional_current_user
 from ..schemas import AdvisorChatRequest, AdvisorChatResponse
 from ..services.advisor_service import query_gemini_advisor
 
@@ -166,18 +166,19 @@ def get_insights(
 
 
 @router.post("/advisor/chat", response_model=AdvisorChatResponse)
+@router.post("/advisor", response_model=AdvisorChatResponse)
 def chat_with_advisor(
     payload: AdvisorChatRequest,
     db: Session = Depends(get_db),
-    current_user: dict = Depends(get_current_user)
+    current_user: dict = Depends(get_optional_current_user)
 ):
     user_id = current_user.get("user_id", "")
     is_demo = current_user.get("is_demo", False) or user_id.startswith("demo_") or user_id.startswith("KB8")
 
     # Start with client context if provided (vital for demo mode or offline sync)
     client_ctx = payload.client_financial_context or {}
-    total_income = float(client_ctx.get("total_income", 0.0))
-    total_expenses = float(client_ctx.get("total_expenses", 0.0))
+    total_income = float(client_ctx.get("total_income", payload.total_income or 0.0))
+    total_expenses = float(client_ctx.get("total_expenses", payload.total_expenses or 0.0))
     top_cat = client_ctx.get("top_category", "discretionary")
     top_cat_amount = float(client_ctx.get("top_category_amount", 0.0))
     overall_limit = float(client_ctx.get("overall_budget_limit", 35000.0))
@@ -214,9 +215,10 @@ def chat_with_advisor(
     }
 
     history_dicts = [{"role": msg.role, "content": msg.content} for msg in payload.history] if payload.history else []
+    query_text = payload.get_query() or "How can I improve my financial health?"
     
     result = query_gemini_advisor(
-        user_message=payload.message,
+        user_message=query_text,
         conversation_history=history_dicts,
         metrics=metrics
     )

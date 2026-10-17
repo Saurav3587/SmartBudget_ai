@@ -3,7 +3,7 @@ import logging
 import os
 import urllib.request
 import urllib.error
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -199,7 +199,7 @@ def query_gemini_advisor(
     }
 
     # Try reliable models supported on Google Gemini API
-    models_to_try = ["gemini-3.5-flash", "gemini-flash-latest", "gemini-3.8-flash"]
+    models_to_try = ["gemini-flash-latest", "gemini-2.0-flash", "gemini-2.5-flash", "gemini-1.5-flash"]
     
     for model_name in models_to_try:
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={api_key}"

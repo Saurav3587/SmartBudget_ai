@@ -44,7 +44,7 @@ def get_transactions(
             "description": "Income received",
             "amount": income.amount,
             "created_at": income.created_at.isoformat()
-            if income.created_at
+            if income.created_at is not None
             else None
         })
 
@@ -58,7 +58,7 @@ def get_transactions(
             "description": expense.description or "No description",
             "amount": expense.amount,
             "created_at": expense.created_at.isoformat()
-            if expense.created_at
+            if expense.created_at is not None
             else None
         })
 

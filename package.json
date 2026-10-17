@@ -9,5 +9,4 @@
     "web:dev": "npm --prefix frontend-react run dev",
     "web:build": "npm --prefix frontend-react run build"
   }
-
 }

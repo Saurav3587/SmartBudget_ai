@@ -1,8 +1,22 @@
-import { Platform } from 'react-native';
+import { Platform, NativeModules } from 'react-native';
 import type { User, Income, Expense, DashboardData, Holding, WatchlistItem } from '../types';
 
-// Default development API host (10.0.2.2 for Android emulator, localhost for iOS simulator/web)
-let API_HOST = Platform.OS === 'android' ? 'http://10.0.2.2:8000' : 'http://localhost:8000';
+function resolveDefaultHost(): string {
+  try {
+    const scriptURL: string | undefined = NativeModules?.SourceCode?.scriptURL;
+    if (scriptURL) {
+      const match = scriptURL.match(/https?:\/\/([^/:]+)/);
+      if (match && match[1] && match[1] !== 'localhost' && match[1] !== '127.0.0.1') {
+        return `http://${match[1]}:8000`;
+      }
+    }
+  } catch {
+    // Fallback
+  }
+  return Platform.OS === 'android' ? 'http://10.0.2.2:8000' : 'http://localhost:8000';
+}
+
+let API_HOST = resolveDefaultHost();
 let authToken: string | null = 'demo_token';
 
 export function setApiHost(newHost: string) {

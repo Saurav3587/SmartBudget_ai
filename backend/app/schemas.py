@@ -147,9 +147,16 @@ class ChatMessage(BaseModel):
 
 
 class AdvisorChatRequest(BaseModel):
-    message: str = Field(min_length=1, max_length=1500)
+    message: Optional[str] = Field(default=None, max_length=1500)
+    question: Optional[str] = Field(default=None, max_length=1500)
     history: Optional[list[ChatMessage]] = Field(default_factory=list)
     client_financial_context: Optional[dict] = None
+    total_income: Optional[float] = None
+    total_expenses: Optional[float] = None
+    net_savings: Optional[float] = None
+
+    def get_query(self) -> str:
+        return (self.message or self.question or "").strip()
 
 
 class AdvisorChatResponse(BaseModel):

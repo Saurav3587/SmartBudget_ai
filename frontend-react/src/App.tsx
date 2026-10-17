@@ -826,22 +826,43 @@ export const App: React.FC = () => {
     setChatLoading(true);
 
     try {
-      const res = await fetch('/api/insights/advisor', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          question: text,
+      const token = localStorage.getItem('kuberix_token') || localStorage.getItem('smartbudget_token');
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (token) {
+        headers['Authorization'] = `Bearer ${token}`;
+      }
+
+      const topCat = Object.keys(categoryTotals)[0] || 'food';
+      const topAmt = Object.values(categoryTotals)[0] || 0;
+
+      const payload = {
+        message: text,
+        question: text,
+        client_financial_context: {
           total_income: totalIncome,
           total_expenses: totalExpenses,
           net_savings: totalSavings,
-        }),
+          top_category: topCat,
+          top_category_amount: topAmt,
+          overall_budget_limit: budgetOverall,
+          categories_breakdown: categoryTotals,
+        },
+        total_income: totalIncome,
+        total_expenses: totalExpenses,
+        net_savings: totalSavings,
+      };
+
+      const res = await fetch('/api/insights/advisor/chat', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(payload),
       });
 
       if (res.ok) {
         const data = await res.json();
         setChatMessages((prev) => [...prev, { role: 'assistant', text: data.reply || data.message }]);
       } else {
-        throw new Error('Advisor API offline');
+        throw new Error('Advisor API response not ok');
       }
     } catch {
       // Smart contextual simulated response
