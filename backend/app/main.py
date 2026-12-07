@@ -3,7 +3,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
-from .database import Base, engine
+from .database import Base, engine, ensure_user_schema
 from . import models
 
 from .routes.auth import router as auth_router
@@ -16,9 +16,12 @@ from .routes.transactions import router as transactions_router
 from .routes.watchlist import router as watchlist_router
 from .routes.market import router as market_router
 from .routes.holdings import router as holdings_router
+from .routes.imports import router as imports_router
+from .routes.notifications import router as notifications_router
 
-# Create database tables
+# Create database tables & run lightweight column migrations
 Base.metadata.create_all(bind=engine)
+ensure_user_schema()
 
 
 # Create FastAPI application
@@ -47,7 +50,7 @@ app.add_middleware(
         "http://127.0.0.1:8080",
         "null",
     ],
-    allow_origin_regex=r"^https?://.*$",
+    allow_origin_regex=r"^(?:https?|capacitor|ionic)://.*$",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -64,6 +67,8 @@ app.include_router(transactions_router)
 app.include_router(watchlist_router)
 app.include_router(market_router)
 app.include_router(holdings_router)
+app.include_router(imports_router)
+app.include_router(notifications_router)
 # AI Insights Router
 app.include_router(
     insights_router,
@@ -101,4 +106,4 @@ if os.path.isdir(frontend_dir):
         ),
         name="frontend"
     )
-
+

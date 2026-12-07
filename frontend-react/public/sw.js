@@ -1,8 +1,6 @@
-// SmartBudget AI Service Worker
-const CACHE_NAME = 'smartbudget-cache-v1';
+// Kuberix Service Worker
+const CACHE_NAME = 'kuberix-cache-v2';
 const ASSETS_TO_CACHE = [
-  '/',
-  '/index.html',
   '/manifest.json',
   '/logo.svg',
   '/favicon.svg'
@@ -25,6 +23,7 @@ self.addEventListener('activate', (event) => {
           if (key !== CACHE_NAME) {
             return caches.delete(key);
           }
+          return Promise.resolve();
         })
       );
     })
@@ -33,13 +32,21 @@ self.addEventListener('activate', (event) => {
 });
 
 self.addEventListener('fetch', (event) => {
-  // Let API requests pass through to the network
-  if (event.request.url.includes('/api/')) {
+  if (event.request.method !== 'GET' || event.request.url.includes('/api/')) {
     return;
   }
+
+  // Network-first for HTML/navigation so rebuilt Vite bundles are never stale
+  if (event.request.mode === 'navigate') {
+    event.respondWith(
+      fetch(event.request).catch(() => caches.match('/'))
+    );
+    return;
+  }
+
   event.respondWith(
     caches.match(event.request).then((cachedResponse) => {
-      return cachedResponse || fetch(event.request).catch(() => caches.match('/'));
+      return cachedResponse || fetch(event.request);
     })
   );
 });

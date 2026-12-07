@@ -6,10 +6,16 @@ services:
     startCommand: "cd backend && uvicorn app.main:app --host 0.0.0.0 --port $PORT"
     envVars:
       - key: DATABASE_URL
-        value: "sqlite:///./smartbudget.db"
+        sync: false
       - key: SECRET_KEY
         generateValue: true
       - key: ACCESS_TOKEN_EXPIRE_MINUTES
         value: "60"
       - key: GEMINI_API_KEY
-        value: "AQ.Ab8RN6K5wYeaWezXpb16GwWg0ISAys2wKl-ba5O614Q9KCcLPg"
+        sync: false
+      - key: BREVO_API_KEY
+        sync: false
+      - key: BREVO_SENDER_EMAIL
+        sync: false
+      - key: BREVO_SENDER_NAME
+        value: "Kuberix"

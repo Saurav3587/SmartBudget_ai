@@ -198,9 +198,9 @@ def query_gemini_advisor(
         }
     }
 
-    # Try reliable models supported on Google Gemini API
-    models_to_try = ["gemini-flash-latest", "gemini-2.0-flash", "gemini-2.5-flash", "gemini-1.5-flash"]
-    
+    # Try active, low-latency models supported on Google Gemini API
+    models_to_try = ["gemini-3.5-flash-lite", "gemini-flash-lite-latest", "gemini-3-flash-preview"]
+
     for model_name in models_to_try:
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={api_key}"
         try:
@@ -210,7 +210,7 @@ def query_gemini_advisor(
                 headers={"Content-Type": "application/json"},
                 method="POST"
             )
-            with urllib.request.urlopen(req, timeout=12) as response:
+            with urllib.request.urlopen(req, timeout=8) as response:
                 if response.status == 200:
                     res_body = json.loads(response.read().decode("utf-8"))
                     candidates = res_body.get("candidates", [])
@@ -228,6 +228,8 @@ def query_gemini_advisor(
                             }
         except urllib.error.HTTPError as http_err:
             logger.warning("Gemini API HTTP Error on %s: %s", model_name, http_err.reason)
+            if http_err.code in (400, 401, 403):
+                break
         except Exception as e:
             logger.warning("Gemini API connection error on %s: %s", model_name, str(e))
 

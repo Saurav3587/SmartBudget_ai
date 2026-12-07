@@ -17,6 +17,16 @@ router = APIRouter(
 )
 
 
+def safe_float(value):
+    try:
+        number = float(value)
+        if not math.isfinite(number):
+            return None
+        return number
+    except (TypeError, ValueError):
+        return None
+
+
 # =========================================================
 # SEARCH ASSETS
 # =========================================================
@@ -183,29 +193,6 @@ def get_quote(
                 status_code=404,
                 detail="Valid market price not found"
             )
-
-
-        # =========================================
-        # SAFE NUMBER FUNCTION
-        # =========================================
-
-        def safe_float(value):
-
-            try:
-
-                number = float(value)
-
-                if not math.isfinite(number):
-                    return None
-
-                return number
-
-            except (
-                TypeError,
-                ValueError
-            ):
-
-                return None
 
 
         # =========================================
@@ -590,22 +577,25 @@ def get_multiple_quotes(
                     continue
 
 
-                current_price = float(
+                current_price = safe_float(
                     history["Close"].iloc[-1]
                 )
-
+                if current_price is None:
+                    results.append({
+                        "symbol": symbol,
+                        "available": False
+                    })
+                    continue
 
                 if len(history) >= 2:
-
-                    previous_close = float(
+                    previous_close = safe_float(
                         history["Close"].iloc[-2]
                     )
-
                 else:
+                    previous_close = current_price
 
-                    previous_close = (
-                        current_price
-                    )
+                if previous_close is None:
+                    previous_close = current_price
 
 
                 change = (
@@ -805,19 +795,8 @@ def get_stock_history(
             if close_price is None:
                 continue
 
-
-            import math
-            try:
-                price = float(
-                    close_price
-                )
-
-                if not math.isfinite(price):
-                    continue
-            except (
-                ValueError,
-                TypeError
-            ):
+            price = safe_float(close_price)
+            if price is None:
                 continue
 
             points.append({

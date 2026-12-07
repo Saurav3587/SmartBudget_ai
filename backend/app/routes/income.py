@@ -1,4 +1,3 @@
-from datetime import datetime
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
@@ -6,6 +5,7 @@ from ..database import get_db
 from ..models import Income
 from ..schemas import IncomeCreate, IncomeResponse
 from ..security import get_current_user
+from ..utils import parse_month_range
 
 router = APIRouter(prefix="/api/income", tags=["Income"])
 
@@ -16,10 +16,11 @@ def add_income(
     db: Session = Depends(get_db),
     current_user: dict = Depends(get_current_user)
 ):
+    source = income.source.strip() or "Salary"
     new_income = Income(
         user_id=current_user["user_id"],
         amount=income.amount,
-        source=income.source
+        source=source
     )
     db.add(new_income)
     db.commit()
@@ -40,36 +41,12 @@ def get_incomes(
         )
     )
 
-    if month:
-        try:
-            start_date = datetime.strptime(
-                month,
-                "%Y-%m"
-            )
-
-            if start_date.month == 12:
-                end_date = datetime(
-                    start_date.year + 1,
-                    1,
-                    1
-                )
-            else:
-                end_date = datetime(
-                    start_date.year,
-                    start_date.month + 1,
-                    1
-                )
-
-            query = query.filter(
-                Income.created_at >= start_date,
-                Income.created_at < end_date
-            )
-
-        except ValueError:
-            raise HTTPException(
-                status_code=400,
-                detail="Invalid month format. Use YYYY-MM"
-            )
+    start_date, end_date = parse_month_range(month)
+    if start_date and end_date:
+        query = query.filter(
+            Income.created_at >= start_date,
+            Income.created_at < end_date
+        )
 
     incomes = (
         query
@@ -80,4 +57,30 @@ def get_incomes(
     )
 
     return incomes
+
+
+@router.delete("/{income_id}")
+def delete_income(
+    income_id: int,
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(get_current_user)
+):
+    income = (
+        db.query(Income)
+        .filter(
+            Income.id == income_id,
+            Income.user_id == current_user["user_id"]
+        )
+        .first()
+    )
+
+    if not income:
+        raise HTTPException(
+            status_code=404,
+            detail="Income not found"
+        )
+
+    db.delete(income)
+    db.commit()
+    return {"message": "Income deleted successfully"}
 

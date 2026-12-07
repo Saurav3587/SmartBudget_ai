@@ -39,14 +39,23 @@ def create_access_token(data: dict) -> str:
     return jwt.encode(payload, SECRET_KEY, algorithm=ALGORITHM)
 
 
+def _demo_identity() -> dict:
+    return {
+        "user_id": "demo_guest",
+        "email": "demo@kuberix.ai",
+        "is_demo": True,
+    }
+
+
+def _is_demo_token(token: str) -> bool:
+    return token in ("demo_guest_token", "demo-token", "demo_live_token") or token.startswith("demo_")
+
+
 def get_current_user(
     credentials: HTTPAuthorizationCredentials = Depends(security_scheme)
 ) -> dict:
-    if credentials.credentials in ("demo_guest_token", "demo-token", "demo_live_token") or credentials.credentials.startswith("demo_"):
-        return {
-            "user_id": "SBE0UJUFIE",
-            "email": "kumarsaurav3587@gmail.com"
-        }
+    if _is_demo_token(credentials.credentials):
+        return _demo_identity()
 
     try:
         payload = jwt.decode(
@@ -65,7 +74,9 @@ def get_current_user(
 
         return {
             "user_id": user_id,
-            "email": payload.get("email")
+            "email": payload.get("email"),
+            "phone": payload.get("phone"),
+            "is_demo": False,
         }
 
     except HTTPException:
@@ -81,16 +92,8 @@ def get_optional_current_user(
     credentials: HTTPAuthorizationCredentials | None = Depends(security_scheme_optional)
 ) -> dict:
     if not credentials or not credentials.credentials:
-        return {
-            "user_id": "SBE0UJUFIE",
-            "email": "kumarsaurav3587@gmail.com",
-            "is_demo": True
-        }
+        return _demo_identity()
     try:
         return get_current_user(credentials)
     except Exception:
-        return {
-            "user_id": "SBE0UJUFIE",
-            "email": "kumarsaurav3587@gmail.com",
-            "is_demo": True
-        }
+        return _demo_identity()

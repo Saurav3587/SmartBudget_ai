@@ -1,5 +1,5 @@
 from datetime import datetime
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, Query
 from sqlalchemy.orm import Session
 
 from ..database import get_db
@@ -7,6 +7,7 @@ from ..models import Expense, Income
 from ..security import get_current_user, get_optional_current_user
 from ..schemas import AdvisorChatRequest, AdvisorChatResponse
 from ..services.advisor_service import query_gemini_advisor
+from ..utils import parse_month_range
 
 router = APIRouter(prefix="/insights", tags=["Insights"])
 
@@ -20,18 +21,7 @@ def get_insights(
     if not month:
         month = datetime.now().strftime("%Y-%m")
 
-    try:
-        start_date = datetime.strptime(month, "%Y-%m")
-    except ValueError:
-        raise HTTPException(
-            status_code=400,
-            detail="Invalid month format. Use YYYY-MM"
-        )
-
-    if start_date.month == 12:
-        end_date = datetime(start_date.year + 1, 1, 1)
-    else:
-        end_date = datetime(start_date.year, start_date.month + 1, 1)
+    start_date, end_date = parse_month_range(month)
 
     user_id = current_user["user_id"]
 

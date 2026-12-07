@@ -3,9 +3,6 @@
   "version": "1.0.0",
   "private": true,
   "scripts": {
-    "mobile": "npm --prefix mobile run start",
-    "mobile:android": "npm --prefix mobile run android",
-    "mobile:ios": "npm --prefix mobile run ios",
     "web:dev": "npm --prefix frontend-react run dev",
     "web:build": "npm --prefix frontend-react run build"
   }

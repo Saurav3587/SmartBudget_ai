@@ -1,13 +1,14 @@
 from datetime import datetime
 from dateutil.relativedelta import relativedelta
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, Query
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
-from ..database import get_db
+from ..database import engine, get_db
 from ..models import Income, Expense
 from ..security import get_current_user
+from ..utils import parse_month_range
 
 
 router = APIRouter(
@@ -16,38 +17,14 @@ router = APIRouter(
 )
 
 
-# ==========================================
-# MONTH RANGE
-# ==========================================
-
-def month_range(month: str | None):
-
-    if not month:
-        return None, None
-
-    try:
-        start = datetime.strptime(
-            month,
-            "%Y-%m"
-        )
-
-    except ValueError:
-        raise HTTPException(
-            status_code=400,
-            detail="Invalid month format. Use YYYY-MM"
-        )
-
-    end = (
-        datetime(start.year + 1, 1, 1)
-        if start.month == 12
-        else datetime(
-            start.year,
-            start.month + 1,
-            1
-        )
-    )
-
-    return start, end
+def month_bucket_expr(column):
+    """Return a dialect-compatible YYYY-MM grouping expression."""
+    dialect = engine.dialect.name
+    if dialect == "sqlite":
+        return func.strftime("%Y-%m", column)
+    if dialect == "postgresql":
+        return func.to_char(column, "YYYY-MM")
+    return func.date_format(column, "%Y-%m")
 
 
 # ==========================================
@@ -63,7 +40,7 @@ def get_analytics(
 
     user_id = current_user["user_id"]
 
-    start_date, end_date = month_range(month)
+    start_date, end_date = parse_month_range(month)
 
 
     # ==========================================
@@ -187,33 +164,22 @@ def get_analytics(
 
     monthly_income_data = (
         income_history
+        .filter(Income.created_at.isnot(None))
         .with_entities(
-            func.date_format(
-                Income.created_at,
-                "%Y-%m"
-            ).label("month"),
-
-            func.sum(
-                Income.amount
-            ).label("total")
+            month_bucket_expr(Income.created_at).label("month"),
+            func.sum(Income.amount).label("total")
         )
         .group_by("month")
         .order_by("month")
         .all()
     )
 
-
     monthly_expense_data = (
         expense_history
+        .filter(Expense.created_at.isnot(None))
         .with_entities(
-            func.date_format(
-                Expense.created_at,
-                "%Y-%m"
-            ).label("month"),
-
-            func.sum(
-                Expense.amount
-            ).label("total")
+            month_bucket_expr(Expense.created_at).label("month"),
+            func.sum(Expense.amount).label("total")
         )
         .group_by("month")
         .order_by("month")

@@ -1,0 +1,199 @@
+import { Capacitor, registerPlugin } from '@capacitor/core';
+
+export interface NativeAutoTrackStatus {
+  isAndroid: boolean;
+  enabled: boolean;
+  hasToken: boolean;
+  apiBaseUrl: string;
+  notificationAccessGranted: boolean;
+  postNotificationsGranted: boolean;
+}
+
+export interface AutoTxEventPayload {
+  title?: string;
+  body?: string;
+  amount?: number;
+  type?: string;
+}
+
+interface KuberixAutoTrackPluginInterface {
+  syncConfig(options: { enabled: boolean; token: string; apiBaseUrl: string }): Promise<NativeAutoTrackStatus>;
+  clearConfig(): Promise<void>;
+  getStatus(): Promise<NativeAutoTrackStatus>;
+  openNotificationAccessSettings(): Promise<void>;
+  requestPostNotifications(): Promise<{ granted: boolean }>;
+  addListener(
+    eventName: 'transactionAutoAdded',
+    listenerFunc: (event: AutoTxEventPayload) => void
+  ): Promise<{ remove: () => Promise<void> }>;
+}
+
+const KuberixAutoTrack = registerPlugin<KuberixAutoTrackPluginInterface>('KuberixAutoTrack');
+
+const STORAGE_SERVER_URL = 'kuberix_server_url';
+const STORAGE_AUTOTRACK_ENABLED = 'kuberix_autotrack_enabled';
+const ENV_API_BASE_URL = (import.meta.env.VITE_API_BASE_URL || '').trim().replace(/\/+$/, '');
+
+let fetchInterceptorInstalled = false;
+
+export function isAndroidNative(): boolean {
+  return Capacitor.isNativePlatform() && Capacitor.getPlatform() === 'android';
+}
+
+export function getSavedServerUrl(): string {
+  if (typeof window === 'undefined') return ENV_API_BASE_URL;
+  const saved = (localStorage.getItem(STORAGE_SERVER_URL) || '').trim().replace(/\/+$/, '');
+  if (saved) return saved;
+  if (ENV_API_BASE_URL) return ENV_API_BASE_URL;
+  return '';
+}
+
+export function setSavedServerUrl(url: string): string {
+  const normalized = url.trim().replace(/\/+$/, '');
+  if (typeof window !== 'undefined') {
+    if (normalized && normalized !== ENV_API_BASE_URL) {
+      localStorage.setItem(STORAGE_SERVER_URL, normalized);
+    } else {
+      localStorage.removeItem(STORAGE_SERVER_URL);
+    }
+  }
+  return normalized || ENV_API_BASE_URL;
+}
+
+export function getEffectiveApiOrigin(override?: string): string {
+  const candidate = (override ?? getSavedServerUrl()).trim().replace(/\/+$/, '');
+  if (candidate) return candidate;
+  if (typeof window !== 'undefined' && !Capacitor.isNativePlatform() && window.location.protocol.startsWith('http')) {
+    return window.location.origin.replace(/\/+$/, '');
+  }
+  return '';
+}
+
+export function getAutoTrackEnabledPref(): boolean {
+  if (typeof window === 'undefined') return true;
+  const raw = localStorage.getItem(STORAGE_AUTOTRACK_ENABLED);
+  return raw === null ? true : raw === 'true';
+}
+
+export function setAutoTrackEnabledPref(enabled: boolean): void {
+  if (typeof window !== 'undefined') {
+    localStorage.setItem(STORAGE_AUTOTRACK_ENABLED, enabled ? 'true' : 'false');
+  }
+}
+
+export function installApiBaseInterceptor(): void {
+  if (typeof window === 'undefined' || fetchInterceptorInstalled) return;
+  fetchInterceptorInstalled = true;
+
+  const originalFetch = window.fetch.bind(window);
+  window.fetch = (input: RequestInfo | URL, init?: RequestInit) => {
+    const base = getSavedServerUrl();
+    if (base && typeof input === 'string' && input.startsWith('/api/')) {
+      return originalFetch(`${base}${input}`, init);
+    }
+    return originalFetch(input, init);
+  };
+}
+
+export async function syncNativeAutoTrack(
+  enabled: boolean,
+  token: string,
+  serverUrlOverride?: string
+): Promise<NativeAutoTrackStatus | null> {
+  if (!isAndroidNative()) return null;
+  const apiBaseUrl = getEffectiveApiOrigin(serverUrlOverride);
+  try {
+    return await KuberixAutoTrack.syncConfig({
+      enabled,
+      token,
+      apiBaseUrl,
+    });
+  } catch {
+    return null;
+  }
+}
+
+export async function clearNativeAutoTrack(): Promise<void> {
+  if (!isAndroidNative()) return;
+  try {
+    await KuberixAutoTrack.clearConfig();
+  } catch {
+    // Ignore outside Android runtime
+  }
+}
+
+export async function fetchNativeAutoTrackStatus(): Promise<NativeAutoTrackStatus | null> {
+  if (!isAndroidNative()) return null;
+  try {
+    return await KuberixAutoTrack.getStatus();
+  } catch {
+    return null;
+  }
+}
+
+export async function openAndroidNotificationSettings(): Promise<boolean> {
+  if (!isAndroidNative()) return false;
+  try {
+    await KuberixAutoTrack.openNotificationAccessSettings();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function requestAlertNotificationPermission(): Promise<'granted' | 'denied' | 'unsupported'> {
+  if (isAndroidNative()) {
+    try {
+      const res = await KuberixAutoTrack.requestPostNotifications();
+      return res.granted ? 'granted' : 'denied';
+    } catch {
+      return 'denied';
+    }
+  }
+  if (typeof window === 'undefined' || !('Notification' in window)) {
+    return 'unsupported';
+  }
+  if (Notification.permission === 'granted') {
+    return 'granted';
+  }
+  const perm = await Notification.requestPermission();
+  return perm === 'granted' ? 'granted' : 'denied';
+}
+
+export function getWebNotificationPermission(): NotificationPermission | 'unsupported' {
+  if (typeof window === 'undefined' || !('Notification' in window)) {
+    return 'unsupported';
+  }
+  return Notification.permission;
+}
+
+export function fireConfirmationNotification(title: string, body: string): void {
+  if (isAndroidNative()) {
+    // Native KuberixNotificationListenerService displays OS notifications for real incoming alerts;
+    // keep simulator feedback crisp via app toast/banner in Capacitor WebView.
+    return;
+  }
+  if (typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'granted') {
+    try {
+      new Notification(title, { body });
+    } catch {
+      // Ignore Notification constructor failures in restricted contexts
+    }
+  }
+}
+
+export async function subscribeNativeAutoTrackEvents(
+  handler: (payload: AutoTxEventPayload) => void
+): Promise<() => void> {
+  if (!isAndroidNative()) {
+    return () => {};
+  }
+  try {
+    const handle = await KuberixAutoTrack.addListener('transactionAutoAdded', handler);
+    return () => {
+      void handle.remove();
+    };
+  } catch {
+    return () => {};
+  }
+}

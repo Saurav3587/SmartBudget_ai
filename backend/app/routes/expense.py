@@ -1,4 +1,3 @@
-from datetime import datetime
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
@@ -6,6 +5,7 @@ from ..database import get_db
 from ..models import Expense
 from ..schemas import ExpenseCreate, ExpenseResponse, ExpenseUpdate
 from ..security import get_current_user
+from ..utils import parse_month_range
 
 router = APIRouter(prefix="/api/expenses", tags=["Expenses"])
 
@@ -17,11 +17,16 @@ def create_expense(
     db: Session = Depends(get_db),
     current_user: dict = Depends(get_current_user)
 ):
+    category = expense.category.strip()
+    if not category:
+        raise HTTPException(status_code=400, detail="Category is required")
+    description = expense.description.strip() if expense.description else None
+
     new_expense = Expense(
         user_id=current_user["user_id"],
-        category=expense.category,
+        category=category,
         amount=expense.amount,
-        description=expense.description
+        description=description
     )
     db.add(new_expense)
     db.commit()
@@ -40,23 +45,12 @@ def get_expenses(
         Expense.user_id == current_user["user_id"]
     )
 
-    if month:
-        try:
-            start_date = datetime.strptime(month, "%Y-%m")
-            if start_date.month == 12:
-                end_date = datetime(start_date.year + 1, 1, 1)
-            else:
-                end_date = datetime(start_date.year, start_date.month + 1, 1)
-
-            query = query.filter(
-                Expense.created_at >= start_date,
-                Expense.created_at < end_date
-            )
-        except ValueError:
-            raise HTTPException(
-                status_code=400,
-                detail="Invalid month format. Use YYYY-MM"
-            )
+    start_date, end_date = parse_month_range(month)
+    if start_date and end_date:
+        query = query.filter(
+            Expense.created_at >= start_date,
+            Expense.created_at < end_date
+        )
 
     return query.order_by(Expense.created_at.desc()).all()
 
@@ -85,11 +79,14 @@ def update_expense(
         )
 
     if expense_data.category is not None:
-        expense.category = expense_data.category
+        cleaned_cat = expense_data.category.strip()
+        if not cleaned_cat:
+            raise HTTPException(status_code=400, detail="Category cannot be empty")
+        expense.category = cleaned_cat
     if expense_data.amount is not None:
         expense.amount = expense_data.amount
     if expense_data.description is not None:
-        expense.description = expense_data.description
+        expense.description = expense_data.description.strip() or None
 
     db.commit()
     db.refresh(expense)
