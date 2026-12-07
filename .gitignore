@@ -33,4 +33,5 @@ cloudflared.exe
 **/android/app/build/
 **/android/build/
 scratch_edge/
+~$*
 
