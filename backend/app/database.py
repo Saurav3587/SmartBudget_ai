@@ -73,7 +73,28 @@ def _prepare_database_config(raw_url: str) -> tuple[str, dict]:
     return clean_url, kwargs
 
 
+def _ensure_mysql_database_exists(clean_url: str, kwargs: dict) -> None:
+    """Auto-create the target MySQL/TiDB schema if it does not exist yet."""
+    if not clean_url.startswith("mysql+pymysql"):
+        return
+    parsed = urllib.parse.urlsplit(clean_url)
+    db_name = parsed.path.lstrip("/")
+    if not db_name or not db_name.replace("_", "").replace("-", "").isalnum():
+        return
+    server_url = urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, "/", parsed.query, ""))
+    tmp_engine = create_engine(server_url, **kwargs)
+    try:
+        with tmp_engine.connect() as conn:
+            conn.execute(text(f"CREATE DATABASE IF NOT EXISTS `{db_name}`"))
+            conn.commit()
+    except Exception:
+        pass
+    finally:
+        tmp_engine.dispose()
+
+
 DATABASE_URL, engine_kwargs = _prepare_database_config(os.getenv("DATABASE_URL", "sqlite:///./smartbudget.db"))
+_ensure_mysql_database_exists(DATABASE_URL, engine_kwargs)
 
 engine = create_engine(
     DATABASE_URL,
