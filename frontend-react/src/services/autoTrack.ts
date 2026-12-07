@@ -44,7 +44,7 @@ export function getSavedServerUrl(): string {
   if (typeof window === 'undefined') return ENV_API_BASE_URL;
   const saved = (localStorage.getItem(STORAGE_SERVER_URL) || '').trim().replace(/\/+$/, '');
   if (saved) return saved;
-  if (ENV_API_BASE_URL) return ENV_API_BASE_URL;
+  if (Capacitor.isNativePlatform() && ENV_API_BASE_URL) return ENV_API_BASE_URL;
   return '';
 }
 
@@ -57,7 +57,7 @@ export function setSavedServerUrl(url: string): string {
       localStorage.removeItem(STORAGE_SERVER_URL);
     }
   }
-  return normalized || ENV_API_BASE_URL;
+  return normalized || (Capacitor.isNativePlatform() ? ENV_API_BASE_URL : '');
 }
 
 export function getEffectiveApiOrigin(override?: string): string {
@@ -65,6 +65,9 @@ export function getEffectiveApiOrigin(override?: string): string {
   if (candidate) return candidate;
   if (typeof window !== 'undefined' && !Capacitor.isNativePlatform() && window.location.protocol.startsWith('http')) {
     return window.location.origin.replace(/\/+$/, '');
+  }
+  if (Capacitor.isNativePlatform() && ENV_API_BASE_URL) {
+    return ENV_API_BASE_URL;
   }
   return '';
 }
