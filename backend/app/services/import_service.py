@@ -89,12 +89,12 @@ def _call_gemini_multimodal(prompt: str, mime_type: str, b64_data: str, max_toke
 
     last_error: Optional[str] = None
     for model_name in MULTIMODAL_MODELS:
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={api_key}"
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
         try:
             req = urllib.request.Request(
                 url,
                 data=json.dumps(payload).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
+                headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
                 method="POST",
             )
             with urllib.request.urlopen(req, timeout=25) as response:

@@ -240,6 +240,12 @@ public class KuberixNotificationListenerService extends NotificationListenerServ
                     showConfirmationNotification(notifTitle, notifBody);
                     notifyOpenApp(notifTitle, notifBody, res.optJSONObject("transaction"));
                 }
+            } else if (code == 401) {
+                AutoTrackPrefs.clearToken(this);
+                showConfirmationNotification(
+                        "Kuberix Auto-Track Paused",
+                        "Your session expired. Open Kuberix and sign in once to resume auto-tracking."
+                );
             }
         } catch (Exception e) {
             Log.w(TAG, "Auto-track ingest skipped: " + e.getMessage());

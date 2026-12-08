@@ -5,6 +5,7 @@ from fastapi.staticfiles import StaticFiles
 
 from .database import Base, engine, ensure_user_schema
 from . import models
+from .rate_limit import add_rate_limiting
 
 from .routes.auth import router as auth_router
 from .routes.income import router as income_router
@@ -31,26 +32,21 @@ app = FastAPI(
     version="1.0.0",
 )
 
+# Add rate limiting
+add_rate_limiting(app)
 
-# CORS: Allow localhost ports, live-server, file origin, and regex
+
+# CORS: Configurable allowed origins via environment variable with local dev defaults
+raw_allowed_origins = os.getenv(
+    "ALLOWED_ORIGINS",
+    "http://localhost:3000,http://127.0.0.1:3000,http://localhost:5173,http://127.0.0.1:5173,http://localhost:8000,http://127.0.0.1:8000,http://localhost:8080,http://127.0.0.1:8080"
+)
+allowed_origins = [origin.strip() for origin in raw_allowed_origins.split(",") if origin.strip()]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://localhost:3000",
-        "http://127.0.0.1:3000",
-        "http://localhost:5500",
-        "http://127.0.0.1:5500",
-        "http://localhost:5501",
-        "http://127.0.0.1:5501",
-        "http://localhost:5173",
-        "http://127.0.0.1:5173",
-        "http://localhost:8000",
-        "http://127.0.0.1:8000",
-        "http://localhost:8080",
-        "http://127.0.0.1:8080",
-        "null",
-    ],
-    allow_origin_regex=r"^(?:https?|capacitor|ionic)://.*$",
+    allow_origins=allowed_origins,
+    allow_origin_regex=r"^(?:https?://(?:localhost|127\.0\.0\.1)(?::\d+)?|capacitor://localhost|ionic://localhost|https://smartbudget-ai-9fjl\.onrender\.com)$",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -76,8 +72,8 @@ app.include_router(
 )
 
 
-# Health check
-@app.get("/api/health")
+# Health check (supports GET + HEAD for UptimeRobot HTTP and Keyword monitors)
+@app.api_route("/api/health", methods=["GET", "HEAD"])
 def health():
     return {
         "status": "healthy",

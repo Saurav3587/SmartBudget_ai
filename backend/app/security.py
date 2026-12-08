@@ -9,7 +9,12 @@ from jose import JWTError, jwt
 
 load_dotenv()
 
-SECRET_KEY = os.getenv("SECRET_KEY", "smartbudget_kuberix_secure_jwt_token_key_2026")
+SECRET_KEY = os.getenv("SECRET_KEY", "").strip()
+if not SECRET_KEY:
+    raise RuntimeError(
+        "SECRET_KEY is not set. Add a long random value to backend/.env, "
+        "e.g. python -c \"import secrets; print(secrets.token_urlsafe(64))\""
+    )
 
 ALGORITHM = os.getenv("ALGORITHM", "HS256")
 ACCESS_TOKEN_EXPIRE_MINUTES = int(os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES", 60))
@@ -31,11 +36,10 @@ def verify_password(plain_password: str, hashed_password: str) -> bool:
         return False
 
 
-def create_access_token(data: dict) -> str:
+def create_access_token(data: dict, expires_minutes: int | None = None) -> str:
     payload = data.copy()
-    payload["exp"] = datetime.now(timezone.utc) + timedelta(
-        minutes=ACCESS_TOKEN_EXPIRE_MINUTES
-    )
+    minutes = expires_minutes if expires_minutes and expires_minutes > 0 else ACCESS_TOKEN_EXPIRE_MINUTES
+    payload["exp"] = datetime.now(timezone.utc) + timedelta(minutes=minutes)
     return jwt.encode(payload, SECRET_KEY, algorithm=ALGORITHM)
 
 
@@ -47,7 +51,14 @@ def _demo_identity() -> dict:
     }
 
 
+def _demo_mode_enabled() -> bool:
+    # Off by default. Set ENABLE_DEMO_MODE=true explicitly for local demos only.
+    return os.getenv("ENABLE_DEMO_MODE", "").strip().lower() in ("1", "true", "yes")
+
+
 def _is_demo_token(token: str) -> bool:
+    if not _demo_mode_enabled():
+        return False
     return token in ("demo_guest_token", "demo-token", "demo_live_token") or token.startswith("demo_")
 
 
@@ -92,8 +103,18 @@ def get_optional_current_user(
     credentials: HTTPAuthorizationCredentials | None = Depends(security_scheme_optional)
 ) -> dict:
     if not credentials or not credentials.credentials:
-        return _demo_identity()
+        if _demo_mode_enabled():
+            return _demo_identity()
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authentication required"
+        )
     try:
         return get_current_user(credentials)
     except Exception:
-        return _demo_identity()
+        if _demo_mode_enabled():
+            return _demo_identity()
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or expired authentication token"
+        )

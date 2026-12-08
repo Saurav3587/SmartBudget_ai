@@ -9,6 +9,7 @@ from fastapi import (
     APIRouter,
     Depends,
     HTTPException,
+    Request,
     status
 )
 
@@ -39,6 +40,7 @@ from ..services.email_service import (
     is_brevo_configured,
     send_password_reset_email,
 )
+from ..rate_limit import limiter
 
 
 router = APIRouter(
@@ -108,7 +110,9 @@ def _naive_utc(dt: datetime | None) -> datetime | None:
     response_model=TokenResponse,
     status_code=status.HTTP_201_CREATED
 )
+@limiter.limit("5/minute")
 def register(
+    request: Request,
     user: UserRegister,
     db: Session = Depends(get_db)
 ):
@@ -190,7 +194,9 @@ def register(
     "/login",
     response_model=TokenResponse
 )
+@limiter.limit("5/minute")
 def login(
+    request: Request,
     credentials: UserLogin,
     db: Session = Depends(get_db)
 ):
@@ -226,12 +232,14 @@ def login(
             detail="Invalid credentials"
         )
 
+    expires_minutes = 60 * 24 * 30 if credentials.remember_me else None
     token = create_access_token(
         {
             "sub": user.user_id,
             "email": user.email,
             "phone": user.phone,
-        }
+        },
+        expires_minutes=expires_minutes,
     )
 
     return {
@@ -390,7 +398,9 @@ def remove_profile_photo(
 
 
 @router.post("/forgot-password")
+@limiter.limit("3/minute")
 def forgot_password(
+    request: Request,
     payload: ForgotPasswordRequest,
     db: Session = Depends(get_db),
 ):
@@ -466,7 +476,9 @@ def forgot_password(
 
 
 @router.post("/reset-password")
+@limiter.limit("5/minute")
 def reset_password(
+    request: Request,
     payload: ResetPasswordRequest,
     db: Session = Depends(get_db),
 ):

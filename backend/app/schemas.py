@@ -34,6 +34,7 @@ class UserLogin(BaseModel):
     email: Optional[EmailStr] = None
     phone: Optional[str] = Field(default=None, max_length=20)
     password: str = Field(min_length=1, max_length=128)
+    remember_me: bool = False
 
 
 class UserResponse(BaseModel):

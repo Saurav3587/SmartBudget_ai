@@ -34,4 +34,6 @@ cloudflared.exe
 **/android/build/
 scratch_edge/
 ~$*
+*.db
+test_kuberix.db*
 
