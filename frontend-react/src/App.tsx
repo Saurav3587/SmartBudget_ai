@@ -3,7 +3,6 @@ import {
   AlertTriangle,
   BarChart3,
   BookOpen,
-  Check,
   Eye,
   EyeOff,
   FileText,
@@ -38,6 +37,8 @@ import {
   syncNativeAutoTrack,
   type NativeAutoTrackStatus,
 } from './services/autoTrack';
+
+import { AuthScreen } from './components/AuthScreen';
 import {
   Chart,
   ArcElement,
@@ -234,6 +235,11 @@ export const App: React.FC = () => {
   const [checkingAuth, setCheckingAuth] = useState<boolean>(() => Boolean(getStoredUser()));
 
   const [authView, setAuthView] = useState<'login' | 'register' | 'forgot'>('login');
+
+  // Deferred sign-in: set after a successful login/register so the new
+  // auth screen can play its green-tick success animation first.
+  const [pendingUser, setPendingUser] = useState<User | null>(null);
+  const [authSuccess, setAuthSuccess] = useState<{ firstName: string; isNew: boolean } | null>(null);
   const [currentPage, setCurrentPage] = useState<'dashboard' | 'analytics' | 'transactions' | 'invest' | 'profile'>(() => {
     if (typeof window !== 'undefined') {
       const match = window.location.search.match(/[?&]page=(analytics|transactions|invest|profile)/);
@@ -812,10 +818,9 @@ export const App: React.FC = () => {
         return;
       }
       saveAuthSession(data.access_token, user, rememberMe);
-      setTransactions([]);
-      setCurrentUser(user);
       setLoginPassword('');
-      showToast(`Signed in as ${user.name.split(' ')[0]}`);
+      setPendingUser(user);
+      setAuthSuccess({ firstName: user.name.split(' ')[0], isNew: false });
     } catch {
       setAuthError('Unable to reach server. Please ensure the backend is running.');
     } finally {
@@ -879,11 +884,10 @@ export const App: React.FC = () => {
         return;
       }
       saveAuthSession(data.access_token, user, true);
-      setTransactions([]);
-      setCurrentUser(user);
       setRegPassword('');
       setRegConfirmPassword('');
-      showToast('Account created successfully');
+      setPendingUser(user);
+      setAuthSuccess({ firstName: user.name.split(' ')[0], isNew: true });
     } catch {
       setAuthError('Unable to reach server. Please ensure the backend is running.');
     } finally {
@@ -990,6 +994,25 @@ export const App: React.FC = () => {
     setAuthView('login');
     setAuthError('');
     showToast('Signed out successfully');
+  };
+
+  // Called by the auth screen once its green-tick success animation
+  // has played (or the user taps "Open my Kuberix").
+  const confirmAuth = () => {
+    if (!pendingUser) return;
+    const user = pendingUser;
+    setTransactions([]);
+    setCurrentUser(user);
+    setPendingUser(null);
+    setAuthSuccess(null);
+    showToast(`Signed in as ${user.name.split(' ')[0]}`);
+  };
+
+  const restartAuth = () => {
+    setPendingUser(null);
+    setAuthSuccess(null);
+    setAuthView('login');
+    setAuthError('');
   };
 
   const openProfilePage = () => {
@@ -2367,653 +2390,67 @@ export const App: React.FC = () => {
   }
 
   if (!currentUser) {
-    const hasLength = regPassword.length >= 8 && regPassword.length <= 12;
-    const hasAlpha = /[A-Za-z]/.test(regPassword);
-    const hasNumber = /\d/.test(regPassword);
-    const hasSpecial = /[^A-Za-z0-9\s]/.test(regPassword);
-
     return (
-      <div className="auth-screen">
-        <div className="auth-container">
-          {/* BRAND WORDMARK & HEADER */}
-          <div className="auth-brand-header">
-            <div className="brand-logo-pill">
-              <div className="brand-icon">
-                <svg viewBox="0 0 24 24" width="18" height="18" fill="none">
-                  <path d="M7 5v14" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" />
-                  <path d="M10 12l6-7" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" />
-                  <path d="M10 12l6 7" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" />
-                </svg>
-              </div>
-              <span className="brand-name">Kuberix</span>
-            </div>
-            <p className="auth-kicker">Personal expense & UPI ledger</p>
-          </div>
-
-              {/* SEGMENTED TABS (SIGN IN / CREATE ACCOUNT) */}
-              {authView !== 'forgot' && (
-                <div className="auth-tabs-row">
-                  <button
-                    type="button"
-                    className={`auth-tab-btn ${authView === 'login' ? 'active' : ''}`}
-                    onClick={() => {
-                      setAuthView('login');
-                      setAuthError('');
-                    }}
-                  >
-                    Sign In
-                  </button>
-                  <button
-                    type="button"
-                    className={`auth-tab-btn ${authView === 'register' ? 'active' : ''}`}
-                    onClick={() => {
-                      setAuthView('register');
-                      setAuthError('');
-                    }}
-                  >
-                    Create Account
-                  </button>
-                </div>
-              )}
-
-              {authError && (
-                <div className="auth-error-box">
-                  {authError}
-                </div>
-              )}
-
-              {/* -------------------- PAGE A: LOGIN PAGE -------------------- */}
-              {authView === 'login' && (
-                <div className="auth-card-body" key="auth-login">
-                  <div className="auth-welcome-text">
-                    <h2>Sign in</h2>
-                    <p>Enter your registered email ID or phone number</p>
-                  </div>
-
-                  <form onSubmit={handleLogin}>
-                    <div className="form-group">
-                      <label htmlFor="loginIdentifier">Email ID or Phone Number</label>
-                      <div className="input-wrap">
-                        <span className="input-icon">
-                          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                            <path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2" />
-                            <circle cx="12" cy="7" r="4" />
-                          </svg>
-                        </span>
-                        <input
-                          type="text"
-                          id="loginIdentifier"
-                          value={loginIdentifier}
-                          onChange={(e) => {
-                            setLoginIdentifier(e.target.value);
-                            if (authError) setAuthError('');
-                          }}
-                          placeholder="you@example.com or +91 98765 43210"
-                          required
-                          autoComplete="username"
-                        />
-                      </div>
-                    </div>
-
-                    <div className="form-group">
-                      <div className="label-split">
-                        <label htmlFor="loginPassword">Password</label>
-                        <a
-                          href="#forgot"
-                          onClick={(e) => {
-                            e.preventDefault();
-                            openForgotPasswordView();
-                          }}
-                          className="forgot-link"
-                        >
-                          Forgot?
-                        </a>
-                      </div>
-                      <div className="input-wrap">
-                        <span className="input-icon">
-                          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                            <rect width="18" height="11" x="3" y="11" rx="2" ry="2" />
-                            <path d="M7 11V7a5 5 0 0 1 10 0v4" />
-                          </svg>
-                        </span>
-                        <input
-                          type={showLoginPassword ? 'text' : 'password'}
-                          id="loginPassword"
-                          value={loginPassword}
-                          onChange={(e) => {
-                            setLoginPassword(e.target.value);
-                            if (authError) setAuthError('');
-                          }}
-                          placeholder="Enter your password"
-                          required
-                          autoComplete="current-password"
-                        />
-                        <button
-                          type="button"
-                          className="eye-btn"
-                          onClick={() => setShowLoginPassword(!showLoginPassword)}
-                          aria-label="Toggle password visibility"
-                        >
-                          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                            {showLoginPassword ? (
-                              <>
-                                <path d="M9.88 9.88a3 3 0 1 0 4.24 4.24" />
-                                <path d="M10.73 5.08A10.43 10.43 0 0 1 12 5c7 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68" />
-                                <path d="M6.61 6.61A13.526 13.526 0 0 0 2 12s3 7 10 7a9.74 9.74 0 0 0 5.39-1.61" />
-                                <line x1="2" y1="2" x2="22" y2="22" />
-                              </>
-                            ) : (
-                              <>
-                                <path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z" />
-                                <circle cx="12" cy="12" r="3" />
-                              </>
-                            )}
-                          </svg>
-                        </button>
-                      </div>
-                    </div>
-
-                    <div className="remember-row">
-                      <label className="custom-checkbox-wrap">
-                        <input
-                          type="checkbox"
-                          checked={rememberMe}
-                          onChange={(e) => setRememberMe(e.target.checked)}
-                        />
-                        <span className="custom-checkbox-box"></span>
-                        <span className="custom-checkbox-label">Keep me signed in</span>
-                      </label>
-                    </div>
-
-                    <button type="submit" className="submit-btn primary-btn" disabled={authLoading}>
-                      <span>{authLoading ? 'Signing in...' : 'Sign in to Account'}</span>
-                      <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
-                        <line x1="5" y1="12" x2="19" y2="12" />
-                        <polyline points="12 5 19 12 12 19" />
-                      </svg>
-                    </button>
-                  </form>
-
-                  <div style={{ marginTop: '20px', textAlign: 'center', fontSize: '13px', color: 'var(--text-muted)' }}>
-                    Don't have an account?{' '}
-                    <button
-                      type="button"
-                      style={{ color: 'var(--primary-dark)', fontWeight: 700, textDecoration: 'underline' }}
-                      onClick={() => {
-                        setAuthView('register');
-                        setAuthError('');
-                      }}
-                    >
-                      Create Account
-                    </button>
-                  </div>
-                </div>
-              )}
-
-              {/* -------------------- PAGE B: SIGN UP PAGE -------------------- */}
-              {authView === 'register' && (
-                <div className="auth-card-body" key="auth-register">
-                  <div className="auth-welcome-text">
-                    <h2>Create your account</h2>
-                    <p>Enter your details to get started with Kuberix AI</p>
-                  </div>
-
-                  <form onSubmit={handleRegister}>
-                    <div className="form-group">
-                      <label htmlFor="regName">Full Name</label>
-                      <div className="input-wrap">
-                        <span className="input-icon">
-                          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                            <path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2" />
-                            <circle cx="12" cy="7" r="4" />
-                          </svg>
-                        </span>
-                        <input
-                          type="text"
-                          id="regName"
-                          value={regName}
-                          onChange={(e) => {
-                            setRegName(e.target.value);
-                            if (authError) setAuthError('');
-                          }}
-                          placeholder="Your full name"
-                          required
-                          autoComplete="name"
-                        />
-                      </div>
-                    </div>
-
-                    <div className="form-group">
-                      <label htmlFor="regPhone">Phone Number</label>
-                      <div className="input-wrap">
-                        <span className="input-icon">
-                          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                            <path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7A2 2 0 0 1 22 16.92z" />
-                          </svg>
-                        </span>
-                        <input
-                          type="tel"
-                          id="regPhone"
-                          value={regPhone}
-                          onChange={(e) => {
-                            setRegPhone(e.target.value);
-                            if (authError) setAuthError('');
-                          }}
-                          placeholder="+91 98765 43210"
-                          required
-                          autoComplete="tel"
-                        />
-                      </div>
-                    </div>
-
-                    <div className="form-group">
-                      <label htmlFor="regEmail">Email ID</label>
-                      <div className="input-wrap">
-                        <span className="input-icon">
-                          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                            <rect width="20" height="16" x="2" y="4" rx="2" />
-                            <path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7" />
-                          </svg>
-                        </span>
-                        <input
-                          type="email"
-                          id="regEmail"
-                          value={regEmail}
-                          onChange={(e) => {
-                            setRegEmail(e.target.value);
-                            if (authError) setAuthError('');
-                          }}
-                          placeholder="you@example.com"
-                          required
-                          autoComplete="email"
-                        />
-                      </div>
-                    </div>
-
-                    <div className="form-group">
-                      <label htmlFor="regPassword">Password</label>
-                      <div className="input-wrap">
-                        <span className="input-icon">
-                          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                            <rect width="18" height="11" x="3" y="11" rx="2" ry="2" />
-                            <path d="M7 11V7a5 5 0 0 1 10 0v4" />
-                          </svg>
-                        </span>
-                        <input
-                          type={showRegPassword ? 'text' : 'password'}
-                          id="regPassword"
-                          value={regPassword}
-                          onChange={(e) => {
-                            setRegPassword(e.target.value);
-                            if (authError) setAuthError('');
-                          }}
-                          placeholder="8–12 chars (e.g. Kuber@26)"
-                          minLength={8}
-                          maxLength={12}
-                          required
-                          autoComplete="new-password"
-                        />
-                        <button
-                          type="button"
-                          className="eye-btn"
-                          onClick={() => setShowRegPassword(!showRegPassword)}
-                          aria-label="Toggle password visibility"
-                        >
-                          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                            {showRegPassword ? (
-                              <>
-                                <path d="M9.88 9.88a3 3 0 1 0 4.24 4.24" />
-                                <path d="M10.73 5.08A10.43 10.43 0 0 1 12 5c7 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68" />
-                                <path d="M6.61 6.61A13.526 13.526 0 0 0 2 12s3 7 10 7a9.74 9.74 0 0 0 5.39-1.61" />
-                                <line x1="2" y1="2" x2="22" y2="22" />
-                              </>
-                            ) : (
-                              <>
-                                <path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z" />
-                                <circle cx="12" cy="12" r="3" />
-                              </>
-                            )}
-                          </svg>
-                        </button>
-                      </div>
-                      <div className="password-rules-grid">
-                        <span className={`password-rule-item ${hasLength ? 'met' : ''}`}>
-                          {hasLength ? <Check size={13} strokeWidth={1.75} /> : <span>·</span>} 8–12 characters
-                        </span>
-                        <span className={`password-rule-item ${hasAlpha ? 'met' : ''}`}>
-                          {hasAlpha ? <Check size={13} strokeWidth={1.75} /> : <span>·</span>} Alphabet (A–Z)
-                        </span>
-                        <span className={`password-rule-item ${hasNumber ? 'met' : ''}`}>
-                          {hasNumber ? <Check size={13} strokeWidth={1.75} /> : <span>·</span>} Number (0–9)
-                        </span>
-                        <span className={`password-rule-item ${hasSpecial ? 'met' : ''}`}>
-                          {hasSpecial ? <Check size={13} strokeWidth={1.75} /> : <span>·</span>} Special symbol
-                        </span>
-                      </div>
-                    </div>
-
-                    <div className="form-group">
-                      <label htmlFor="regConfirmPassword">Confirm Password</label>
-                      <div className="input-wrap">
-                        <span className="input-icon">
-                          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                            <rect width="18" height="11" x="3" y="11" rx="2" ry="2" />
-                            <path d="M7 11V7a5 5 0 0 1 10 0v4" />
-                          </svg>
-                        </span>
-                        <input
-                          type={showRegConfirmPassword ? 'text' : 'password'}
-                          id="regConfirmPassword"
-                          value={regConfirmPassword}
-                          onChange={(e) => {
-                            setRegConfirmPassword(e.target.value);
-                            if (authError) setAuthError('');
-                          }}
-                          placeholder="Re-enter your password"
-                          minLength={8}
-                          maxLength={12}
-                          required
-                          autoComplete="new-password"
-                        />
-                        <button
-                          type="button"
-                          className="eye-btn"
-                          onClick={() => setShowRegConfirmPassword(!showRegConfirmPassword)}
-                          aria-label="Toggle confirm password visibility"
-                        >
-                          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                            {showRegConfirmPassword ? (
-                              <>
-                                <path d="M9.88 9.88a3 3 0 1 0 4.24 4.24" />
-                                <path d="M10.73 5.08A10.43 10.43 0 0 1 12 5c7 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68" />
-                                <path d="M6.61 6.61A13.526 13.526 0 0 0 2 12s3 7 10 7a9.74 9.74 0 0 0 5.39-1.61" />
-                                <line x1="2" y1="2" x2="22" y2="22" />
-                              </>
-                            ) : (
-                              <>
-                                <path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z" />
-                                <circle cx="12" cy="12" r="3" />
-                              </>
-                            )}
-                          </svg>
-                        </button>
-                      </div>
-                    </div>
-
-                    <div className="remember-row">
-                      <label className="custom-checkbox-wrap">
-                        <input
-                          type="checkbox"
-                          checked={agreeTerms}
-                          onChange={(e) => setAgreeTerms(e.target.checked)}
-                        />
-                        <span className="custom-checkbox-box"></span>
-                        <span className="custom-checkbox-label">I agree to Terms & Privacy Policy</span>
-                      </label>
-                    </div>
-
-                    <button type="submit" className="submit-btn primary-btn" disabled={authLoading}>
-                      <span>{authLoading ? 'Creating account...' : 'Create Free Account'}</span>
-                      <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
-                        <line x1="5" y1="12" x2="19" y2="12" />
-                        <polyline points="12 5 19 12 12 19" />
-                      </svg>
-                    </button>
-                  </form>
-
-                  <div style={{ marginTop: '20px', textAlign: 'center', fontSize: '13px', color: 'var(--text-muted)' }}>
-                    Already have an account?{' '}
-                    <button
-                      type="button"
-                      style={{ color: 'var(--primary-dark)', fontWeight: 700, textDecoration: 'underline' }}
-                      onClick={() => {
-                        setAuthView('login');
-                        setAuthError('');
-                      }}
-                    >
-                      Sign In
-                    </button>
-                  </div>
-                </div>
-              )}
-
-              {/* -------------------- PAGE C: FORGOT / RESET PASSWORD -------------------- */}
-              {authView === 'forgot' && (
-                <div className="auth-card-body" key="auth-forgot">
-                  <div className="auth-welcome-text">
-                    <h2>Reset Password</h2>
-                    <p>
-                      {forgotStep === 'request'
-                        ? 'Enter your email ID or phone number to get a 6-digit code via email'
-                        : `Enter the 6-digit code sent to ${forgotMaskedEmail}`}
-                    </p>
-                  </div>
-
-                  {forgotStep === 'request' ? (
-                    <form onSubmit={handleForgotSendOtp}>
-                      <div className="form-group">
-                        <label htmlFor="forgotIdentifier">Email ID or Phone Number</label>
-                        <div className="input-wrap">
-                          <span className="input-icon">
-                            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                              <rect width="20" height="16" x="2" y="4" rx="2" />
-                              <path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7" />
-                            </svg>
-                          </span>
-                          <input
-                            type="text"
-                            id="forgotIdentifier"
-                            value={forgotIdentifier}
-                            onChange={(e) => {
-                              setForgotIdentifier(e.target.value);
-                              if (authError) setAuthError('');
-                            }}
-                            placeholder="you@example.com or +91 98765 43210"
-                            required
-                          />
-                        </div>
-                      </div>
-
-                      <button type="submit" className="submit-btn primary-btn" disabled={authLoading}>
-                        <span>{authLoading ? 'Sending code...' : 'Send 6-Digit Reset Code'}</span>
-                        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
-                          <line x1="5" y1="12" x2="19" y2="12" />
-                          <polyline points="12 5 19 12 12 19" />
-                        </svg>
-                      </button>
-                    </form>
-                  ) : (
-                    <form onSubmit={handleResetPasswordSubmit}>
-                      <div
-                        style={{
-                          background: '#ecfdf5',
-                          border: '1px solid #a7f3d0',
-                          color: '#065f46',
-                          padding: '10px 12px',
-                          borderRadius: '12px',
-                          fontSize: '12px',
-                          fontWeight: 600,
-                          marginBottom: '14px',
-                        }}
-                      >
-                        Reset code emailed to <strong>{forgotMaskedEmail}</strong> (expires in 10 minutes).
-                      </div>
-
-                      <div className="form-group">
-                        <label htmlFor="forgotOtpInput">6-Digit Verification Code</label>
-                        <div className="input-wrap">
-                          <span className="input-icon">
-                            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                              <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
-                            </svg>
-                          </span>
-                          <input
-                            type="text"
-                            inputMode="numeric"
-                            id="forgotOtpInput"
-                            value={forgotOtp}
-                            onChange={(e) => {
-                              setForgotOtp(e.target.value.replace(/\D/g, '').slice(0, 6));
-                              if (authError) setAuthError('');
-                            }}
-                            placeholder="Enter 6-digit code"
-                            maxLength={6}
-                            required
-                          />
-                        </div>
-                      </div>
-
-                      <div className="form-group">
-                        <label htmlFor="forgotNewPassword">New Password</label>
-                        <div className="input-wrap">
-                          <span className="input-icon">
-                            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                              <rect width="18" height="11" x="3" y="11" rx="2" ry="2" />
-                              <path d="M7 11V7a5 5 0 0 1 10 0v4" />
-                            </svg>
-                          </span>
-                          <input
-                            type={showForgotPassword ? 'text' : 'password'}
-                            id="forgotNewPassword"
-                            value={forgotNewPassword}
-                            onChange={(e) => {
-                              setForgotNewPassword(e.target.value);
-                              if (authError) setAuthError('');
-                            }}
-                            placeholder="8–12 chars, letters, numbers & symbol"
-                            minLength={8}
-                            maxLength={12}
-                            required
-                            autoComplete="new-password"
-                          />
-                          <button
-                            type="button"
-                            className="eye-btn"
-                            onClick={() => setShowForgotPassword(!showForgotPassword)}
-                            aria-label="Toggle new password visibility"
-                          >
-                            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                              <path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z" />
-                              <circle cx="12" cy="12" r="3" />
-                            </svg>
-                          </button>
-                        </div>
-                      </div>
-
-                      <div className="form-group">
-                        <label htmlFor="forgotConfirmPassword">Confirm New Password</label>
-                        <div className="input-wrap">
-                          <span className="input-icon">
-                            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                              <rect width="18" height="11" x="3" y="11" rx="2" ry="2" />
-                              <path d="M7 11V7a5 5 0 0 1 10 0v4" />
-                            </svg>
-                          </span>
-                          <input
-                            type={showForgotConfirmPassword ? 'text' : 'password'}
-                            id="forgotConfirmPassword"
-                            value={forgotConfirmPassword}
-                            onChange={(e) => {
-                              setForgotConfirmPassword(e.target.value);
-                              if (authError) setAuthError('');
-                            }}
-                            placeholder="Re-enter your new password"
-                            minLength={8}
-                            maxLength={12}
-                            required
-                            autoComplete="new-password"
-                          />
-                          <button
-                            type="button"
-                            className="eye-btn"
-                            onClick={() => setShowForgotConfirmPassword(!showForgotConfirmPassword)}
-                            aria-label="Toggle confirm new password visibility"
-                          >
-                            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                              <path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z" />
-                              <circle cx="12" cy="12" r="3" />
-                            </svg>
-                          </button>
-                        </div>
-                      </div>
-
-                      <button type="submit" className="submit-btn primary-btn" disabled={authLoading}>
-                        <span>{authLoading ? 'Updating password...' : 'Set New Password'}</span>
-                      </button>
-
-                      <div style={{ marginTop: '12px', display: 'flex', justifyContent: 'space-between', fontSize: '12.5px' }}>
-                        <button
-                          type="button"
-                          style={{ color: 'var(--primary-dark)', fontWeight: 700, textDecoration: 'underline' }}
-                          onClick={() => void handleForgotSendOtp()}
-                          disabled={authLoading}
-                        >
-                          Resend Code
-                        </button>
-                        <button
-                          type="button"
-                          style={{ color: 'var(--text-muted)', fontWeight: 600 }}
-                          onClick={() => {
-                            setForgotStep('request');
-                            setAuthError('');
-                          }}
-                        >
-                          Change Email / Phone
-                        </button>
-                      </div>
-                    </form>
-                  )}
-
-                  <div style={{ marginTop: '20px', textAlign: 'center', fontSize: '13px', color: 'var(--text-muted)' }}>
-                    Remembered your password?{' '}
-                    <button
-                      type="button"
-                      style={{ color: 'var(--primary-dark)', fontWeight: 700, textDecoration: 'underline' }}
-                      onClick={() => {
-                        setAuthView('login');
-                        setAuthError('');
-                      }}
-                    >
-                      Back to Sign In
-                    </button>
-                  </div>
-                </div>
-              )}
-
-              {/* MOBILE APK SERVER ENDPOINT (ONLY SHOWN IN UNCONFIGURED ANDROID APK) */}
-              {isAndroidNative() && !getEffectiveApiOrigin() && (
-                <form className="auth-server-box" onSubmit={handleSaveServerUrl}>
-                  <label htmlFor="authServerUrlInput">App Server Link</label>
-                  <div className="auth-server-row">
-                    <input
-                      id="authServerUrlInput"
-                      type="url"
-                      value={autoTrackServerUrl}
-                      onChange={(e) => setAutoTrackServerUrl(e.target.value)}
-                      placeholder="https://your-deployed-app.onrender.com"
-                    />
-                    <button type="submit" className="mini-save-btn">
-                      Save
-                    </button>
-                  </div>
-                </form>
-              )}
-
-              {/* SECURITY ASSURANCE */}
-              <div className="auth-security-footer">
-                <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                  <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
-                </svg>
-                <span>Bank-grade 256-bit encryption & privacy guaranteed</span>
-              </div>
-            </div>
-
-        {toastMessage && (
-          <div className="toast-dock" aria-live="polite">
-            <div className="toast-msg">{toastMessage}</div>
-          </div>
-        )}
-      </div>
+      <AuthScreen
+        authView={authView}
+        setAuthView={setAuthView}
+        authError={authError}
+        setAuthError={setAuthError}
+        authLoading={authLoading}
+        loginIdentifier={loginIdentifier}
+        setLoginIdentifier={setLoginIdentifier}
+        loginPassword={loginPassword}
+        setLoginPassword={setLoginPassword}
+        showLoginPassword={showLoginPassword}
+        setShowLoginPassword={setShowLoginPassword}
+        rememberMe={rememberMe}
+        setRememberMe={setRememberMe}
+        onLogin={handleLogin}
+        regName={regName}
+        setRegName={setRegName}
+        regEmail={regEmail}
+        setRegEmail={setRegEmail}
+        regPhone={regPhone}
+        setRegPhone={setRegPhone}
+        regPassword={regPassword}
+        setRegPassword={setRegPassword}
+        regConfirmPassword={regConfirmPassword}
+        setRegConfirmPassword={setRegConfirmPassword}
+        showRegPassword={showRegPassword}
+        setShowRegPassword={setShowRegPassword}
+        showRegConfirmPassword={showRegConfirmPassword}
+        setShowRegConfirmPassword={setShowRegConfirmPassword}
+        agreeTerms={agreeTerms}
+        setAgreeTerms={setAgreeTerms}
+        onRegister={handleRegister}
+        forgotStep={forgotStep}
+        setForgotStep={setForgotStep}
+        forgotIdentifier={forgotIdentifier}
+        setForgotIdentifier={setForgotIdentifier}
+        forgotMaskedEmail={forgotMaskedEmail}
+        forgotOtp={forgotOtp}
+        setForgotOtp={setForgotOtp}
+        forgotNewPassword={forgotNewPassword}
+        setForgotNewPassword={setForgotNewPassword}
+        forgotConfirmPassword={forgotConfirmPassword}
+        setForgotConfirmPassword={setForgotConfirmPassword}
+        showForgotPassword={showForgotPassword}
+        setShowForgotPassword={setShowForgotPassword}
+        showForgotConfirmPassword={showForgotConfirmPassword}
+        setShowForgotConfirmPassword={setShowForgotConfirmPassword}
+        onForgotSendOtp={handleForgotSendOtp}
+        onResetPassword={handleResetPasswordSubmit}
+        onOpenForgot={openForgotPasswordView}
+        authSuccess={authSuccess}
+        onEnter={confirmAuth}
+        onRestart={restartAuth}
+        toastMessage={toastMessage}
+        isAndroidNative={isAndroidNative()}
+        apiOriginConfigured={Boolean(getEffectiveApiOrigin())}
+        serverUrl={autoTrackServerUrl}
+        setServerUrl={setAutoTrackServerUrl}
+        onSaveServerUrl={handleSaveServerUrl}
+      />
     );
   }
 
