@@ -7,124 +7,95 @@ const FALLBACK_SECRET = crypto.randomBytes(32).toString('hex');
 
 export function getJwtSecret(): string {
   const configured = (process.env.SECRET_KEY || '').trim();
-  return configured || FALLBACK_SECRET;
+  if (configured) {
+    return configured;
+  }
+  if (process.env.NODE_ENV === 'production') {
+    // Fail fast: a random per-boot secret would silently log every user out
+    // on restart and break multi-instance deployments. Render sets SECRET_KEY
+    // via render.yaml (generateValue), so this only fires on misconfiguration.
+    throw new Error(
+      'SECRET_KEY is not set. Set SECRET_KEY in production (Render generates one via render.yaml).',
+    );
+  }
+  return FALLBACK_SECRET;
 }
 
-export const ACCESS_TOKEN_EXPIRE_MINUTES = (() => {
-  const parsed = Number(process.env.ACCESS_TOKEN_EXPIRE_MINUTES || '60');
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : 60;
-})();
+export const ACCESS_TOKEN_EXPIRE_MINUTES = Number(process.env.ACCESS_TOKEN_EXPIRE_MINUTES || 60) || 60;
 
 export interface AuthUser {
   user_id: string;
   email: string | null;
   phone: string | null;
+  // Demo mode was removed (audit fix #3): there is no demo identity anymore.
+  // Kept for backwards compatibility with route guards; always false.
   is_demo: boolean;
 }
 
-export interface AuthenticatedRequest extends Request {
-  currentUser?: AuthUser;
+export async function hashPassword(password: string): Promise<string> {
+  const salt = await bcrypt.genSalt(10);
+  return bcrypt.hash(password, salt);
 }
 
-export function hashPassword(password: string): string {
-  return bcrypt.hashSync(password.slice(0, 72), 10);
+export async function verifyPassword(password: string, hash: string): Promise<boolean> {
+  if (!password || !hash) return false;
+  return bcrypt.compare(password, hash);
 }
 
-export function verifyPassword(plainPassword: string, hashedPassword: string): boolean {
-  try {
-    return bcrypt.compareSync(plainPassword.slice(0, 72), hashedPassword);
-  } catch {
-    return false;
-  }
-}
-
-export function validatePasswordComplexity(password: string): string | null {
+export function validatePasswordStrength(password: string): string | null {
   if (typeof password !== 'string' || password.length < 8 || password.length > 12) {
-    return 'Password must be between 8 and 12 characters';
+    return 'Password must be 8-12 characters long';
   }
-  if (!/[A-Za-z]/.test(password)) {
-    return 'Password must include at least one alphabet letter';
-  }
-  if (!/\d/.test(password)) {
-    return 'Password must include at least one number';
-  }
-  if (!/[^A-Za-z0-9\s]/.test(password)) {
-    return 'Password must include at least one special character';
+  if (!/[A-Za-z]/.test(password) || !/[0-9]/.test(password) || !/[^A-Za-z0-9]/.test(password)) {
+    return 'Password must include a letter, a digit, and a special character';
   }
   return null;
 }
 
-export function normalizePhone(raw?: string | null): { value: string | null; error?: string } {
-  if (raw === undefined || raw === null) return { value: null };
-  const cleaned = String(raw).trim().replace(/[\s\-()]+/g, '');
-  if (!cleaned) return { value: null };
-  if (!/^\+?\d{10,15}$/.test(cleaned)) {
-    return { value: null, error: 'Enter a valid phone number (10 to 15 digits)' };
+export function normalizePhone(rawPhone: string): { value: string | null; error?: string } {
+  const trimmed = (rawPhone || '').trim();
+  if (!trimmed) return { value: null, error: 'Phone number is required' };
+  let digits = trimmed.replace(/[^0-9]/g, '');
+  if (digits.length === 12 && digits.startsWith('91')) digits = digits.slice(2);
+  if (digits.length === 11 && digits.startsWith('0')) digits = digits.slice(1);
+  if (digits.length !== 10 || !/^[6-9]/.test(digits)) {
+    return { value: null, error: 'Enter a valid 10-digit Indian mobile number' };
   }
-  return { value: cleaned };
+  return { value: digits };
 }
 
-export function isValidEmail(raw: string): boolean {
-  const email = raw.trim();
+export function isValidEmail(email: string): boolean {
   return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
 }
 
 export function generateUserId(): string {
-  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
-  const bytes = crypto.randomBytes(8);
-  let suffix = '';
-  for (let i = 0; i < 8; i += 1) {
-    suffix += alphabet[bytes[i] % alphabet.length];
-  }
-  return `SB${suffix}`;
+  return `KB${crypto.randomBytes(8).toString('hex').toUpperCase().slice(0, 8)}`;
 }
 
-export function hashResetOtp(userId: string, otp: string): string {
-  return crypto
-    .createHmac('sha256', getJwtSecret())
-    .update(`${userId}:${otp.trim()}`)
-    .digest('hex');
+export function hashResetOtp(otp: string): string {
+  return crypto.createHmac('sha256', getJwtSecret()).update(otp).digest('hex');
 }
 
-export function createAccessToken(
-  payload: { sub: string; email?: string | null; phone?: string | null },
-  expiresMinutes?: number
-): string {
-  const mins = expiresMinutes && expiresMinutes > 0 ? expiresMinutes : ACCESS_TOKEN_EXPIRE_MINUTES;
-  return jwt.sign(payload, getJwtSecret(), {
-    algorithm: 'HS256',
-    expiresIn: mins * 60,
-  });
-}
-
-function isDemoModeEnabled(): boolean {
-  const raw = (process.env.ENABLE_DEMO_MODE || '').trim().toLowerCase();
-  return raw === '1' || raw === 'true' || raw === 'yes';
-}
-
-function isDemoToken(token: string): boolean {
-  if (!isDemoModeEnabled()) return false;
-  return (
-    token === 'demo_guest_token' ||
-    token === 'demo-token' ||
-    token === 'demo_live_token' ||
-    token.startsWith('demo_')
+export function createAccessToken(user: {
+  user_id: string;
+  email: string | null;
+  phone: string | null;
+}): string {
+  return jwt.sign(
+    {
+      sub: user.user_id,
+      email: user.email,
+      phone: user.phone,
+    },
+    getJwtSecret(),
+    {
+      algorithm: 'HS256',
+      expiresIn: `${ACCESS_TOKEN_EXPIRE_MINUTES}m`,
+    },
   );
 }
 
-function demoIdentity(): AuthUser {
-  return {
-    user_id: 'demo_guest',
-    email: 'demo@kuberix.ai',
-    phone: null,
-    is_demo: true,
-  };
-}
-
 export function verifyBearerToken(token: string): AuthUser | null {
-  if (isDemoToken(token)) {
-    return demoIdentity();
-  }
   try {
     const decoded = jwt.verify(token, getJwtSecret(), { algorithms: ['HS256'] }) as jwt.JwtPayload;
     const sub = decoded.sub;
@@ -143,13 +114,13 @@ export function verifyBearerToken(token: string): AuthUser | null {
 }
 
 function extractBearerToken(req: Request): string | null {
-  const header = req.headers.authorization;
-  if (!header || typeof header !== 'string') return null;
-  const match = header.match(/^Bearer\s+(.+)$/i);
+  const rawHeader = req.headers.authorization;
+  if (!rawHeader || typeof rawHeader !== 'string') return null;
+  const match = rawHeader.match(/^Bearer\s+(.+)$/i);
   return match ? match[1].trim() : null;
 }
 
-export function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunction): void {
+export function requireAuth(req: Request, res: Response, next: NextFunction): void {
   const token = extractBearerToken(req);
   if (!token) {
     res.status(401).json({ detail: 'Not authenticated' });
@@ -157,34 +128,16 @@ export function requireAuth(req: AuthenticatedRequest, res: Response, next: Next
   }
   const user = verifyBearerToken(token);
   if (!user) {
-    res.status(401).json({ detail: 'Invalid or expired authentication token' });
+    res.status(401).json({ detail: 'Invalid or expired token' });
     return;
   }
-  req.currentUser = user;
+  req.authUser = user;
   next();
 }
 
-export function optionalAuth(req: AuthenticatedRequest, res: Response, next: NextFunction): void {
-  const token = extractBearerToken(req);
-  if (!token) {
-    if (isDemoModeEnabled()) {
-      req.currentUser = demoIdentity();
-      next();
-      return;
-    }
-    res.status(401).json({ detail: 'Authentication required' });
-    return;
-  }
-  const user = verifyBearerToken(token);
-  if (!user) {
-    if (isDemoModeEnabled()) {
-      req.currentUser = demoIdentity();
-      next();
-      return;
-    }
-    res.status(401).json({ detail: 'Invalid or expired authentication token' });
-    return;
-  }
-  req.currentUser = user;
-  next();
+export function optionalAuth(req: Request, res: Response, next: NextFunction): void {
+  // Demo mode was removed (audit fix #3). optionalAuth now fails closed,
+  // exactly like requireAuth: a missing or invalid token is a 401, never a
+  // silent demo identity. Kept as an export so existing imports keep working.
+  requireAuth(req, res, next);
 }

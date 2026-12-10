@@ -1,16 +1,30 @@
+# Render configuration for SmartBudget AI (Kuberix)
+# Real stack: Node.js + Express backend (server.ts + server/) serving the
+# built React/Vite frontend from frontend-react/dist. One web service, no
+# separate backend process.
 services:
   - type: web
     name: smartbudget-ai
-    runtime: python
-    buildCommand: "pip install -r requirements.txt"
-    startCommand: "cd backend && uvicorn app.main:app --host 0.0.0.0 --port $PORT"
+    env: node
+    buildCommand: "npm install && npm run build"
+    startCommand: "npm start"
+    healthCheckPath: /api/health
     envVars:
-      - key: DATABASE_URL
-        sync: false
+      - key: NODE_ENV
+        value: production
       - key: SECRET_KEY
         generateValue: true
       - key: ACCESS_TOKEN_EXPIRE_MINUTES
         value: "60"
+      # Demo mode was removed from the code (audit fix #3); this is kept as
+      # an explicit off-switch and has no effect on the server.
+      - key: ENABLE_DEMO_MODE
+        value: "false"
+      # File-backed data store (see README "Data persistence"). On Render's
+      # free tier the filesystem is ephemeral: data survives restarts but
+      # NOT redeploys. A persistent disk or Postgres is the durable fix.
+      - key: KUBERIX_DATA_FILE
+        value: "data/kuberix-data.json"
       - key: GEMINI_API_KEY
         sync: false
       - key: BREVO_API_KEY
@@ -19,3 +33,6 @@ services:
         sync: false
       - key: BREVO_SENDER_NAME
         value: "Kuberix"
+      # Reserved for future Postgres support; not used by the server yet.
+      - key: DATABASE_URL
+        sync: false
