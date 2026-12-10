@@ -2267,21 +2267,12 @@ export const App: React.FC = () => {
 
       if (res.ok) {
         const data = await res.json();
-        setChatMessages((prev) => [...prev, { role: 'assistant', text: data.reply || data.message }]);
+        setChatMessages((prev) => [...prev, { role: 'assistant', text: data.reply || data.message || 'Sorry, I could not generate a reply.' }]);
       } else {
         throw new Error('Advisor API response not ok');
       }
     } catch {
-      // Smart contextual simulated response
-      let reply = `Based on your net balance of ${formatCurrency(netBalance)} and current expenses of ${formatCurrency(totalExpenses)}, `;
-      if (text.toLowerCase().includes('save')) {
-        reply += `you can save ₹5,000 extra by reducing your top category (${topCategoryInfo.topAmt > 0 ? topCategoryInfo.topCat : 'Discretionary'}) by 18% this month.`;
-      } else if (text.toLowerCase().includes('dining') || text.toLowerCase().includes('food')) {
-        reply += `Food spending is currently ${formatCurrency(categoryTotals.food || 0)}. Keeping weekly dining under ₹1,200 will boost your monthly savings rate by 7%.`;
-      } else {
-        reply += `your savings rate is currently healthy. Maintaining a strict ceiling on discretionary outflows will protect your runway.`;
-      }
-      setChatMessages((prev) => [...prev, { role: 'assistant', text: reply }]);
+      setChatMessages((prev) => [...prev, { role: 'assistant', text: 'Advisor is unavailable — check your connection and retry.' }]);
     } finally {
       setChatLoading(false);
     }
