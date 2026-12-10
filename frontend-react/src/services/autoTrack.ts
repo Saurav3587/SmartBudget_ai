@@ -88,14 +88,31 @@ export function installApiBaseInterceptor(): void {
   if (typeof window === 'undefined' || fetchInterceptorInstalled) return;
   fetchInterceptorInstalled = true;
 
-  const originalFetch = window.fetch.bind(window);
-  window.fetch = (input: RequestInfo | URL, init?: RequestInit) => {
+  const originalFetch = typeof window.fetch === 'function' ? window.fetch.bind(window) : null;
+  if (!originalFetch) return;
+
+  const wrappedFetch: typeof window.fetch = (input: RequestInfo | URL, init?: RequestInit) => {
     const base = getSavedServerUrl();
     if (base && typeof input === 'string' && input.startsWith('/api/')) {
       return originalFetch(`${base}${input}`, init);
     }
     return originalFetch(input, init);
   };
+
+  try {
+    const descriptor =
+      Object.getOwnPropertyDescriptor(window, 'fetch') ||
+      Object.getOwnPropertyDescriptor(Object.getPrototypeOf(window), 'fetch');
+
+    if (descriptor && !descriptor.writable && !descriptor.set) {
+      return;
+    }
+
+    window.fetch = wrappedFetch;
+  } catch {
+    // Some embedded preview environments expose a read-only window.fetch getter;
+    // relative /api/* calls already target the current origin directly.
+  }
 }
 
 export async function syncNativeAutoTrack(

@@ -1,0 +1,1286 @@
+import crypto from 'node:crypto';
+import { Router } from 'express';
+import type { Request, Response } from 'express';
+import {
+  isInDateRange,
+  parseMonthRange,
+  store,
+  toPublicUser,
+  type UserRecord,
+} from './store.ts';
+import {
+  createAccessToken,
+  generateUserId,
+  hashPassword,
+  hashResetOtp,
+  isValidEmail,
+  normalizePhone,
+  optionalAuth,
+  requireAuth,
+  validatePasswordComplexity,
+  verifyPassword,
+  type AuthenticatedRequest,
+} from './security.ts';
+import { isEmailServiceConfigured, sendPasswordResetEmail } from './email.ts';
+import { queryGeminiAdvisor } from './advisor.ts';
+import {
+  extractUpiOrReceipt,
+  normalizeCategory,
+  normalizeDateStr,
+  parseBankStatement,
+} from './imports.ts';
+import { processAndIngestNotification } from './notifications.ts';
+
+function maskEmail(email: string): string {
+  const [local, domain] = email.split('@');
+  if (!domain) return '***';
+  const prefix = local.length > 2 ? local.slice(0, 2) : local.slice(0, 1);
+  return `${prefix}***@${domain}`;
+}
+
+function findUserByIdentifier(identifier: string): { user: UserRecord | null; error?: string } {
+  const ident = (identifier || '').trim();
+  if (!ident) {
+    return { user: null, error: 'Please enter your email ID or phone number' };
+  }
+  if (ident.includes('@')) {
+    const email = ident.toLowerCase();
+    return { user: store.users.find((u) => u.email === email) || null };
+  }
+  const norm = normalizePhone(ident);
+  if (norm.error) return { user: null, error: norm.error };
+  if (!norm.value) return { user: null };
+  return { user: store.users.find((u) => u.phone === norm.value) || null };
+}
+
+function safePositiveNumber(val: unknown): number | null {
+  const n = Number(val);
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+export function createApiRouter(): Router {
+  const router = Router();
+
+  // =========================================================
+  // HEALTH
+  // =========================================================
+  const healthHandler = (_req: Request, res: Response) => {
+    res.json({
+      status: 'healthy',
+      application: 'Kuberix',
+      version: '1.0.0',
+    });
+  };
+  router.get('/health', healthHandler);
+  router.head('/health', healthHandler);
+
+  // =========================================================
+  // AUTH ROUTES
+  // =========================================================
+  router.post('/auth/register', (req: Request, res: Response) => {
+    const body = req.body || {};
+    const name = String(body.name || '').trim();
+    const emailRaw = String(body.email || '').trim().toLowerCase();
+    const phoneRaw = String(body.phone || '');
+    const password = String(body.password || '');
+
+    if (!name || name.length > 100) {
+      res.status(400).json({ detail: 'Name is required' });
+      return;
+    }
+    if (!isValidEmail(emailRaw)) {
+      res.status(400).json({ detail: 'Please enter a valid email address' });
+      return;
+    }
+    const phoneNorm = normalizePhone(phoneRaw);
+    if (phoneNorm.error || !phoneNorm.value) {
+      res.status(400).json({ detail: phoneNorm.error || 'Phone number is required' });
+      return;
+    }
+    const pwErr = validatePasswordComplexity(password);
+    if (pwErr) {
+      res.status(422).json({ detail: pwErr });
+      return;
+    }
+
+    if (store.users.some((u) => u.email === emailRaw)) {
+      res.status(400).json({ detail: 'Email is already registered' });
+      return;
+    }
+    if (store.users.some((u) => u.phone === phoneNorm.value)) {
+      res.status(400).json({ detail: 'Phone number is already registered' });
+      return;
+    }
+
+    let userId = generateUserId();
+    while (store.users.some((u) => u.user_id === userId)) {
+      userId = generateUserId();
+    }
+
+    const newUser: UserRecord = {
+      id: store.nextId('user'),
+      user_id: userId,
+      name,
+      email: emailRaw,
+      phone: phoneNorm.value,
+      password_hash: hashPassword(password),
+      profile_photo: null,
+      created_at: new Date().toISOString(),
+    };
+    store.users.push(newUser);
+
+    const token = createAccessToken({
+      sub: newUser.user_id,
+      email: newUser.email,
+      phone: newUser.phone,
+    });
+
+    res.status(201).json({
+      access_token: token,
+      token_type: 'bearer',
+      user: toPublicUser(newUser),
+    });
+  });
+
+  router.post('/auth/login', (req: Request, res: Response) => {
+    const body = req.body || {};
+    const password = String(body.password || '');
+    const rememberMe = Boolean(body.remember_me);
+
+    let user: UserRecord | null = null;
+    if (body.email) {
+      const normalized = String(body.email).trim().toLowerCase();
+      user = store.users.find((u) => u.email === normalized) || null;
+    } else if (body.phone) {
+      const norm = normalizePhone(String(body.phone));
+      if (norm.error) {
+        res.status(400).json({ detail: norm.error });
+        return;
+      }
+      user = store.users.find((u) => u.phone === norm.value) || null;
+    } else if (body.identifier) {
+      const found = findUserByIdentifier(String(body.identifier));
+      if (found.error) {
+        res.status(400).json({ detail: found.error });
+        return;
+      }
+      user = found.user;
+    } else {
+      res.status(400).json({ detail: 'Please enter your email address or phone number' });
+      return;
+    }
+
+    if (!user || !verifyPassword(password, user.password_hash)) {
+      res.status(401).json({ detail: 'Invalid credentials' });
+      return;
+    }
+
+    const expiresMinutes = rememberMe ? 60 * 24 * 30 : undefined;
+    const token = createAccessToken(
+      { sub: user.user_id, email: user.email, phone: user.phone },
+      expiresMinutes
+    );
+
+    res.json({
+      access_token: token,
+      token_type: 'bearer',
+      user: toPublicUser(user),
+    });
+  });
+
+  router.get('/auth/me', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    if (req.currentUser?.is_demo) {
+      res.status(401).json({ detail: 'Demo session is not a registered account' });
+      return;
+    }
+    const user = store.users.find((u) => u.user_id === req.currentUser?.user_id);
+    if (!user) {
+      res.status(401).json({ detail: 'Account not found' });
+      return;
+    }
+    res.json(toPublicUser(user));
+  });
+
+  router.put('/auth/profile', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    if (req.currentUser?.is_demo) {
+      res.status(401).json({ detail: 'Authentication required' });
+      return;
+    }
+    const user = store.users.find((u) => u.user_id === req.currentUser?.user_id);
+    if (!user) {
+      res.status(404).json({ detail: 'Account not found' });
+      return;
+    }
+    const body = req.body || {};
+    const name = String(body.name || '').trim();
+    const email = String(body.email || '').trim().toLowerCase();
+    const phoneNorm = normalizePhone(String(body.phone || ''));
+
+    if (!name) {
+      res.status(400).json({ detail: 'Name is required' });
+      return;
+    }
+    if (!isValidEmail(email)) {
+      res.status(400).json({ detail: 'Please enter a valid email address' });
+      return;
+    }
+    if (phoneNorm.error || !phoneNorm.value) {
+      res.status(400).json({ detail: phoneNorm.error || 'Phone number is required' });
+      return;
+    }
+
+    if (store.users.some((u) => u.email === email && u.user_id !== user.user_id)) {
+      res.status(400).json({ detail: 'Email is already registered to another account' });
+      return;
+    }
+    if (store.users.some((u) => u.phone === phoneNorm.value && u.user_id !== user.user_id)) {
+      res.status(400).json({ detail: 'Phone number is already registered to another account' });
+      return;
+    }
+
+    user.name = name;
+    user.email = email;
+    user.phone = phoneNorm.value;
+    res.json(toPublicUser(user));
+  });
+
+  router.put('/auth/password', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    if (req.currentUser?.is_demo) {
+      res.status(401).json({ detail: 'Authentication required' });
+      return;
+    }
+    const user = store.users.find((u) => u.user_id === req.currentUser?.user_id);
+    if (!user) {
+      res.status(404).json({ detail: 'Account not found' });
+      return;
+    }
+    const currentPassword = String(req.body?.current_password || '');
+    const newPassword = String(req.body?.new_password || '');
+    if (!verifyPassword(currentPassword, user.password_hash)) {
+      res.status(400).json({ detail: 'Current password is incorrect' });
+      return;
+    }
+    const pwErr = validatePasswordComplexity(newPassword);
+    if (pwErr) {
+      res.status(422).json({ detail: pwErr });
+      return;
+    }
+    user.password_hash = hashPassword(newPassword);
+    res.json({ message: 'Password updated successfully' });
+  });
+
+  router.put('/auth/profile-photo', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    if (req.currentUser?.is_demo) {
+      res.status(401).json({ detail: 'Authentication required' });
+      return;
+    }
+    const user = store.users.find((u) => u.user_id === req.currentUser?.user_id);
+    if (!user) {
+      res.status(404).json({ detail: 'Account not found' });
+      return;
+    }
+    const raw = req.body?.profile_photo;
+    if (raw === null || raw === undefined || String(raw).trim() === '') {
+      user.profile_photo = null;
+      res.json(toPublicUser(user));
+      return;
+    }
+    const cleaned = String(raw).trim();
+    if (
+      cleaned.length > 1_500_000 ||
+      !/^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/.test(cleaned)
+    ) {
+      res.status(422).json({ detail: 'Profile photo must be a valid base64 image' });
+      return;
+    }
+    user.profile_photo = cleaned;
+    res.json(toPublicUser(user));
+  });
+
+  router.delete('/auth/profile-photo', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    if (req.currentUser?.is_demo) {
+      res.status(401).json({ detail: 'Authentication required' });
+      return;
+    }
+    const user = store.users.find((u) => u.user_id === req.currentUser?.user_id);
+    if (!user) {
+      res.status(404).json({ detail: 'Account not found' });
+      return;
+    }
+    user.profile_photo = null;
+    res.json(toPublicUser(user));
+  });
+
+  router.post('/auth/forgot-password', async (req: Request, res: Response) => {
+    if (!isEmailServiceConfigured()) {
+      res.status(503).json({
+        detail: 'Email reset service is not configured yet. Set BREVO_API_KEY and BREVO_SENDER_EMAIL.',
+      });
+      return;
+    }
+    const found = findUserByIdentifier(String(req.body?.identifier || ''));
+    if (found.error) {
+      res.status(400).json({ detail: found.error });
+      return;
+    }
+    const user = found.user;
+    if (!user || !user.email) {
+      res.status(404).json({ detail: 'No account found matching that email ID or phone number' });
+      return;
+    }
+
+    const nowMs = Date.now();
+    const latest = store.passwordResetOtps
+      .filter((o) => o.user_id === user.user_id && !o.used)
+      .sort((a, b) => b.id - a.id)[0];
+
+    if (latest) {
+      const elapsedSec = (nowMs - new Date(latest.created_at).getTime()) / 1000;
+      if (elapsedSec < 45) {
+        const waitSec = Math.max(1, Math.floor(45 - elapsedSec));
+        res.status(429).json({ detail: `Please wait ${waitSec}s before requesting another reset code` });
+        return;
+      }
+    }
+
+    store.passwordResetOtps
+      .filter((o) => o.user_id === user.user_id && !o.used)
+      .forEach((o) => {
+        o.used = true;
+      });
+
+    const otpCode = String(crypto.randomInt(100000, 1000000));
+    try {
+      await sendPasswordResetEmail(user.email, user.name, otpCode);
+    } catch (err) {
+      res.status(502).json({ detail: err instanceof Error ? err.message : 'Failed to send reset email' });
+      return;
+    }
+
+    store.passwordResetOtps.push({
+      id: store.nextId('otp'),
+      user_id: user.user_id,
+      email: user.email,
+      otp_hash: hashResetOtp(user.user_id, otpCode),
+      attempts: 0,
+      used: false,
+      expires_at: new Date(nowMs + 10 * 60 * 1000).toISOString(),
+      created_at: new Date(nowMs).toISOString(),
+    });
+
+    res.json({
+      message: `6-digit reset code sent to ${maskEmail(user.email)}`,
+      masked_email: maskEmail(user.email),
+      expires_in_minutes: 10,
+    });
+  });
+
+  router.post('/auth/reset-password', (req: Request, res: Response) => {
+    const found = findUserByIdentifier(String(req.body?.identifier || ''));
+    if (found.error) {
+      res.status(400).json({ detail: found.error });
+      return;
+    }
+    const user = found.user;
+    if (!user) {
+      res.status(404).json({ detail: 'No account found matching that email ID or phone number' });
+      return;
+    }
+    const otp = String(req.body?.otp || '').trim();
+    if (!/^\d{6}$/.test(otp)) {
+      res.status(422).json({ detail: 'Reset code must be a 6-digit number' });
+      return;
+    }
+    const newPassword = String(req.body?.new_password || '');
+    const pwErr = validatePasswordComplexity(newPassword);
+    if (pwErr) {
+      res.status(422).json({ detail: pwErr });
+      return;
+    }
+
+    const otpRow = store.passwordResetOtps
+      .filter((o) => o.user_id === user.user_id && !o.used)
+      .sort((a, b) => b.id - a.id)[0];
+
+    if (!otpRow) {
+      res.status(400).json({ detail: 'No active reset code found. Please request a new code.' });
+      return;
+    }
+
+    if (Date.now() > new Date(otpRow.expires_at).getTime()) {
+      otpRow.used = true;
+      res.status(400).json({ detail: 'Reset code has expired. Please request a new one.' });
+      return;
+    }
+
+    if (otpRow.attempts >= 5) {
+      otpRow.used = true;
+      res.status(400).json({ detail: 'Too many incorrect attempts. Please request a new reset code.' });
+      return;
+    }
+
+    const expectedHash = hashResetOtp(user.user_id, otp);
+    const match =
+      expectedHash.length === otpRow.otp_hash.length &&
+      crypto.timingSafeEqual(Buffer.from(expectedHash), Buffer.from(otpRow.otp_hash));
+
+    if (!match) {
+      otpRow.attempts += 1;
+      if (otpRow.attempts >= 5) otpRow.used = true;
+      const remaining = Math.max(0, 5 - otpRow.attempts);
+      res.status(400).json({
+        detail:
+          remaining === 0
+            ? 'Invalid reset code. Please request a new one.'
+            : `Invalid reset code (${remaining} attempts remaining)`,
+      });
+      return;
+    }
+
+    user.password_hash = hashPassword(newPassword);
+    store.passwordResetOtps
+      .filter((o) => o.user_id === user.user_id && !o.used)
+      .forEach((o) => {
+        o.used = true;
+      });
+
+    res.json({ message: 'Password reset successfully. You can now sign in.' });
+  });
+
+  // =========================================================
+  // INCOME ROUTES
+  // =========================================================
+  router.post(['/income', '/income/'], requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    const amount = safePositiveNumber(req.body?.amount);
+    if (!amount) {
+      res.status(422).json({ detail: 'Amount must be greater than 0' });
+      return;
+    }
+    const source = String(req.body?.source || 'Salary').trim().slice(0, 100) || 'Salary';
+    const record = {
+      id: store.nextId('income'),
+      user_id: req.currentUser!.user_id,
+      amount: Math.round(amount * 100) / 100,
+      source,
+      created_at: new Date().toISOString(),
+    };
+    store.incomes.push(record);
+    res.json(record);
+  });
+
+  router.get(['/income', '/income/'], requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    const range = parseMonthRange(typeof req.query.month === 'string' ? req.query.month : null);
+    const items = store.incomes
+      .filter((i) => i.user_id === req.currentUser!.user_id && isInDateRange(i.created_at, range))
+      .sort((a, b) => b.created_at.localeCompare(a.created_at));
+    res.json(items);
+  });
+
+  router.delete('/income/:id', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    const id = Number(req.params.id);
+    const idx = store.incomes.findIndex(
+      (i) => i.id === id && i.user_id === req.currentUser!.user_id
+    );
+    if (idx < 0) {
+      res.status(404).json({ detail: 'Income not found' });
+      return;
+    }
+    store.incomes.splice(idx, 1);
+    res.json({ message: 'Income deleted successfully' });
+  });
+
+  // =========================================================
+  // EXPENSE ROUTES
+  // =========================================================
+  router.post(['/expenses', '/expenses/'], requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    const amount = safePositiveNumber(req.body?.amount);
+    if (!amount) {
+      res.status(422).json({ detail: 'Amount must be greater than 0' });
+      return;
+    }
+    const category = String(req.body?.category || '').trim().slice(0, 100);
+    if (!category) {
+      res.status(400).json({ detail: 'Category is required' });
+      return;
+    }
+    const rawDesc = req.body?.description;
+    const description = rawDesc ? String(rawDesc).trim().slice(0, 255) || null : null;
+
+    const record = {
+      id: store.nextId('expense'),
+      user_id: req.currentUser!.user_id,
+      amount: Math.round(amount * 100) / 100,
+      category,
+      description,
+      created_at: new Date().toISOString(),
+    };
+    store.expenses.push(record);
+    res.json(record);
+  });
+
+  router.get(['/expenses', '/expenses/'], requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    const range = parseMonthRange(typeof req.query.month === 'string' ? req.query.month : null);
+    const items = store.expenses
+      .filter((e) => e.user_id === req.currentUser!.user_id && isInDateRange(e.created_at, range))
+      .sort((a, b) => b.created_at.localeCompare(a.created_at));
+    res.json(items);
+  });
+
+  router.put('/expenses/:id', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    const id = Number(req.params.id);
+    const expense = store.expenses.find(
+      (e) => e.id === id && e.user_id === req.currentUser!.user_id
+    );
+    if (!expense) {
+      res.status(404).json({ detail: 'Expense not found' });
+      return;
+    }
+    if (req.body?.category !== undefined && req.body?.category !== null) {
+      const cleanedCat = String(req.body.category).trim().slice(0, 100);
+      if (!cleanedCat) {
+        res.status(400).json({ detail: 'Category cannot be empty' });
+        return;
+      }
+      expense.category = cleanedCat;
+    }
+    if (req.body?.amount !== undefined && req.body?.amount !== null) {
+      const amount = safePositiveNumber(req.body.amount);
+      if (!amount) {
+        res.status(422).json({ detail: 'Amount must be greater than 0' });
+        return;
+      }
+      expense.amount = Math.round(amount * 100) / 100;
+    }
+    if (req.body?.description !== undefined) {
+      expense.description = req.body.description ? String(req.body.description).trim().slice(0, 255) || null : null;
+    }
+    res.json(expense);
+  });
+
+  router.delete('/expenses/:id', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    const id = Number(req.params.id);
+    const idx = store.expenses.findIndex(
+      (e) => e.id === id && e.user_id === req.currentUser!.user_id
+    );
+    if (idx < 0) {
+      res.status(404).json({ detail: 'Expense not found' });
+      return;
+    }
+    store.expenses.splice(idx, 1);
+    res.json({ message: 'Expense deleted successfully' });
+  });
+
+  // =========================================================
+  // TRANSACTIONS (UNIFIED LEDGER)
+  // =========================================================
+  router.get(['/transactions', '/transactions/'], requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    const userId = req.currentUser!.user_id;
+    const incomes = store.incomes.filter((i) => i.user_id === userId);
+    const expenses = store.expenses.filter((e) => e.user_id === userId);
+
+    const transactions = [
+      ...incomes.map((inc) => ({
+        id: inc.id,
+        type: 'income' as const,
+        title: inc.source || 'Income',
+        description: 'Income received',
+        amount: inc.amount,
+        created_at: inc.created_at,
+      })),
+      ...expenses.map((exp) => ({
+        id: exp.id,
+        type: 'expense' as const,
+        title: exp.category,
+        description: exp.description || 'No description',
+        amount: exp.amount,
+        created_at: exp.created_at,
+      })),
+    ].sort((a, b) => (b.created_at || '').localeCompare(a.created_at || ''));
+
+    res.json({ total: transactions.length, transactions });
+  });
+
+  // =========================================================
+  // DASHBOARD & ANALYTICS
+  // =========================================================
+  router.get(['/dashboard', '/dashboard/'], requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    const userId = req.currentUser!.user_id;
+    const month = typeof req.query.month === 'string' ? req.query.month : null;
+    const range = parseMonthRange(month);
+
+    const incomes = store.incomes.filter((i) => i.user_id === userId && isInDateRange(i.created_at, range));
+    const expenses = store.expenses.filter((e) => e.user_id === userId && isInDateRange(e.created_at, range));
+
+    const totalIncome = incomes.reduce((s, i) => s + i.amount, 0);
+    const totalExpenses = expenses.reduce((s, e) => s + e.amount, 0);
+    const balance = totalIncome - totalExpenses;
+
+    const catMap: Record<string, number> = {};
+    expenses.forEach((e) => {
+      catMap[e.category] = (catMap[e.category] || 0) + e.amount;
+    });
+
+    res.json({
+      month,
+      total_income: totalIncome,
+      total_expenses: totalExpenses,
+      balance,
+      savings: balance,
+      expense_categories: Object.entries(catMap).map(([category, amount]) => ({ category, amount })),
+    });
+  });
+
+  router.get(['/analytics', '/analytics/'], requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    const userId = req.currentUser!.user_id;
+    const month = typeof req.query.month === 'string' ? req.query.month : null;
+    const range = parseMonthRange(month);
+
+    const allIncomes = store.incomes.filter((i) => i.user_id === userId);
+    const allExpenses = store.expenses.filter((e) => e.user_id === userId);
+
+    const incomes = allIncomes.filter((i) => isInDateRange(i.created_at, range));
+    const expenses = allExpenses.filter((e) => isInDateRange(e.created_at, range));
+
+    const totalIncome = incomes.reduce((s, i) => s + i.amount, 0);
+    const totalExpenses = expenses.reduce((s, e) => s + e.amount, 0);
+
+    const catMap: Record<string, number> = {};
+    expenses.forEach((e) => {
+      catMap[e.category] = (catMap[e.category] || 0) + e.amount;
+    });
+    const categories = Object.entries(catMap)
+      .map(([category, amount]) => ({ category, amount }))
+      .sort((a, b) => b.amount - a.amount);
+
+    const monthlyIncMap: Record<string, number> = {};
+    allIncomes.forEach((i) => {
+      const m = i.created_at.slice(0, 7);
+      monthlyIncMap[m] = (monthlyIncMap[m] || 0) + i.amount;
+    });
+    const monthlyExpMap: Record<string, number> = {};
+    allExpenses.forEach((e) => {
+      const m = e.created_at.slice(0, 7);
+      monthlyExpMap[m] = (monthlyExpMap[m] || 0) + e.amount;
+    });
+
+    let previousMonth: string | null = null;
+    let previousExpenses = 0;
+    let difference = 0;
+    let percentageChange: number | null = 0;
+
+    if (month && range) {
+      const prevDate = new Date(Date.UTC(range.start.getUTCFullYear(), range.start.getUTCMonth() - 1, 1));
+      previousMonth = `${prevDate.getUTCFullYear()}-${String(prevDate.getUTCMonth() + 1).padStart(2, '0')}`;
+      const prevRange = parseMonthRange(previousMonth);
+      previousExpenses = allExpenses
+        .filter((e) => isInDateRange(e.created_at, prevRange))
+        .reduce((s, e) => s + e.amount, 0);
+      difference = totalExpenses - previousExpenses;
+      if (previousExpenses > 0) {
+        percentageChange = Math.round((difference / previousExpenses) * 1000) / 10;
+      } else if (totalExpenses > 0) {
+        percentageChange = null;
+      }
+    }
+
+    res.json({
+      month,
+      total_income: totalIncome,
+      total_expenses: totalExpenses,
+      savings: totalIncome - totalExpenses,
+      total_transactions: incomes.length + expenses.length,
+      income_transactions: incomes.length,
+      expense_transactions: expenses.length,
+      highest_spending_category: categories[0] || null,
+      expense_categories: categories,
+      monthly_income: Object.entries(monthlyIncMap)
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([m, amount]) => ({ month: m, amount })),
+      monthly_expenses: Object.entries(monthlyExpMap)
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([m, amount]) => ({ month: m, amount })),
+      monthly_comparison: {
+        current_month: month,
+        previous_month: previousMonth,
+        current_expenses: totalExpenses,
+        previous_expenses: previousExpenses,
+        difference,
+        percentage_change: percentageChange,
+      },
+    });
+  });
+
+  // =========================================================
+  // INSIGHTS & AI ADVISOR
+  // =========================================================
+  router.get(['/insights', '/insights/'], requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    const userId = req.currentUser!.user_id;
+    const now = new Date();
+    const defaultMonth = `${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, '0')}`;
+    const month = typeof req.query.month === 'string' && /^\d{4}-\d{2}$/.test(req.query.month)
+      ? req.query.month
+      : defaultMonth;
+    const range = parseMonthRange(month);
+
+    const incomes = store.incomes.filter((i) => i.user_id === userId && isInDateRange(i.created_at, range));
+    const expenses = store.expenses.filter((e) => e.user_id === userId && isInDateRange(e.created_at, range));
+
+    const totalIncome = incomes.reduce((s, i) => s + i.amount, 0);
+    const totalExpenses = expenses.reduce((s, e) => s + e.amount, 0);
+    const netSavings = Math.max(0, totalIncome - totalExpenses);
+    const savingsRate = totalIncome > 0 ? Math.round((netSavings / totalIncome) * 1000) / 10 : 0;
+
+    const insights: Array<{ icon: string; type: string; title: string; message: string }> = [];
+    if (totalIncome > 0) {
+      if (totalExpenses > totalIncome) {
+        insights.push({
+          icon: '!',
+          type: 'danger',
+          title: 'Cashflow Deficit Warning',
+          message: `You have spent ₹${(totalExpenses - totalIncome).toLocaleString('en-IN')} more than your income in ${month}.`,
+        });
+      } else if (savingsRate >= 30) {
+        insights.push({
+          icon: '*',
+          type: 'success',
+          title: 'Excellent Savings Pace',
+          message: `Your savings rate is ${savingsRate}% (₹${netSavings.toLocaleString('en-IN')} retained).`,
+        });
+      } else {
+        insights.push({
+          icon: '+',
+          type: savingsRate >= 15 ? 'info' : 'warning',
+          title: savingsRate >= 15 ? 'Healthy Savings Margin' : 'Low Savings Rate',
+          message: `You are retaining ${savingsRate}% of your income in ${month}.`,
+        });
+      }
+    }
+
+    res.json({
+      month,
+      total_income: totalIncome,
+      total_expenses: totalExpenses,
+      net_savings: netSavings,
+      savings_rate: savingsRate,
+      insights,
+    });
+  });
+
+  const advisorHandler = async (req: AuthenticatedRequest, res: Response) => {
+    const body = req.body || {};
+    const userId = req.currentUser?.user_id || '';
+    const isDemo = Boolean(req.currentUser?.is_demo) || userId.startsWith('demo_') || userId.startsWith('KB8');
+
+    const clientCtx = body.client_financial_context || {};
+    let totalIncome = Number(clientCtx.total_income ?? body.total_income ?? 0);
+    let totalExpenses = Number(clientCtx.total_expenses ?? body.total_expenses ?? 0);
+    let topCat = String(clientCtx.top_category || 'discretionary');
+    let topCatAmount = Number(clientCtx.top_category_amount || 0);
+    const overallLimit = Number(clientCtx.overall_budget_limit || 35000);
+    let categoriesBreakdown: Record<string, number> = clientCtx.categories_breakdown || {};
+
+    if (!isDemo && userId) {
+      const dbExpenses = store.expenses.filter((e) => e.user_id === userId);
+      const dbIncomes = store.incomes.filter((i) => i.user_id === userId);
+      if (dbExpenses.length > 0 || dbIncomes.length > 0) {
+        totalIncome = dbIncomes.reduce((s, i) => s + i.amount, 0);
+        totalExpenses = dbExpenses.reduce((s, e) => s + e.amount, 0);
+        const catMap: Record<string, number> = {};
+        dbExpenses.forEach((e) => {
+          const cat = e.category || 'other';
+          catMap[cat] = (catMap[cat] || 0) + e.amount;
+        });
+        categoriesBreakdown = catMap;
+        const entries = Object.entries(catMap);
+        if (entries.length > 0) {
+          entries.sort((a, b) => b[1] - a[1]);
+          topCat = entries[0][0];
+          topCatAmount = entries[0][1];
+        }
+      }
+    }
+
+    const history = Array.isArray(body.history)
+      ? body.history.map((m: { role?: string; content?: string }) => ({
+          role: String(m.role || 'user'),
+          content: String(m.content || ''),
+        }))
+      : [];
+    const queryText = String(body.message || body.question || '').trim() || 'How can I improve my financial health?';
+
+    const result = await queryGeminiAdvisor(queryText, history, {
+      total_income: totalIncome,
+      total_expenses: totalExpenses,
+      top_category: topCat,
+      top_category_amount: topCatAmount,
+      overall_budget_limit: overallLimit,
+      categories_breakdown: categoriesBreakdown,
+    });
+
+    res.json(result);
+  };
+
+  router.post('/insights/advisor/chat', optionalAuth, advisorHandler);
+  router.post('/insights/advisor', optionalAuth, advisorHandler);
+
+  // =========================================================
+  // IMPORTS (RECEIPT OCR & BANK STATEMENTS)
+  // =========================================================
+  router.post('/imports/scan-receipt', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+    if (req.currentUser?.is_demo) {
+      res.status(401).json({ detail: 'Authentication required' });
+      return;
+    }
+    const imageData = String(req.body?.image_data || '');
+    if (imageData.length < 32 || imageData.length > 8_000_000) {
+      res.status(400).json({ detail: 'Invalid receipt image payload' });
+      return;
+    }
+    try {
+      const result = await extractUpiOrReceipt(imageData);
+      res.json(result);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Receipt scan failed';
+      const statusCode = msg.includes('Invalid') || msg.includes('must be an image') ? 400 : 502;
+      res.status(statusCode).json({ detail: statusCode === 502 ? `AI scanner unavailable: ${msg}` : msg });
+    }
+  });
+
+  router.post('/imports/parse-statement', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+    if (req.currentUser?.is_demo) {
+      res.status(401).json({ detail: 'Authentication required' });
+      return;
+    }
+    const fileName = String(req.body?.file_name || '').trim();
+    const fileData = String(req.body?.file_data || '');
+    if (!fileName || fileData.length < 20 || fileData.length > 14_000_000) {
+      res.status(400).json({ detail: 'Invalid statement file payload' });
+      return;
+    }
+    try {
+      const result = await parseBankStatement(fileName, fileData);
+      if (result.transactions.length === 0) {
+        res.status(422).json({
+          detail: 'No transactions could be extracted from this statement. Check the file format and try again.',
+        });
+        return;
+      }
+      res.json(result);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Statement parse failed';
+      const statusCode = msg.includes('Unsupported') || msg.includes('Invalid') ? 400 : 502;
+      res.status(statusCode).json({ detail: statusCode === 502 ? `Statement parser failed: ${msg}` : msg });
+    }
+  });
+
+  router.post('/imports/commit', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    if (req.currentUser?.is_demo) {
+      res.status(401).json({ detail: 'Authentication required' });
+      return;
+    }
+    const items = Array.isArray(req.body?.transactions) ? req.body.transactions : [];
+    if (items.length === 0 || items.length > 200) {
+      res.status(400).json({ detail: 'Provide between 1 and 200 transactions to import' });
+      return;
+    }
+
+    const userId = req.currentUser!.user_id;
+    let incomeCount = 0;
+    let expenseCount = 0;
+
+    for (const item of items) {
+      const amount = safePositiveNumber(item?.amount);
+      const txType = item?.type === 'income' ? 'income' : item?.type === 'expense' ? 'expense' : null;
+      if (!amount || !txType) continue;
+
+      const normDate = normalizeDateStr(typeof item.date === 'string' ? item.date : null);
+      const createdAt = normDate ? new Date(`${normDate}T00:00:00.000Z`).toISOString() : new Date().toISOString();
+      const cleanCat = normalizeCategory(String(item.category || ''), txType);
+      const cleanDesc = item.description ? String(item.description).trim().slice(0, 255) || null : null;
+
+      if (txType === 'income') {
+        store.incomes.push({
+          id: store.nextId('income'),
+          user_id: userId,
+          amount: Math.round(amount * 100) / 100,
+          source: cleanCat,
+          created_at: createdAt,
+        });
+        incomeCount += 1;
+      } else {
+        store.expenses.push({
+          id: store.nextId('expense'),
+          user_id: userId,
+          amount: Math.round(amount * 100) / 100,
+          category: cleanCat,
+          description: cleanDesc,
+          created_at: createdAt,
+        });
+        expenseCount += 1;
+      }
+    }
+
+    res.json({
+      imported_count: incomeCount + expenseCount,
+      income_count: incomeCount,
+      expense_count: expenseCount,
+      message: `Imported ${incomeCount + expenseCount} transactions successfully`,
+    });
+  });
+
+  // =========================================================
+  // AUTO-TRACK NOTIFICATIONS
+  // =========================================================
+  router.post('/notifications/ingest', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    if (req.currentUser?.is_demo) {
+      res.status(401).json({ detail: 'Please sign in to your account to use Auto-Track Notifications' });
+      return;
+    }
+    const text = String(req.body?.text || '').trim();
+    if (text.length < 3 || text.length > 2500) {
+      res.status(422).json({ detail: 'Notification text must be between 3 and 2500 characters' });
+      return;
+    }
+    const result = processAndIngestNotification(
+      store,
+      req.currentUser!.user_id,
+      String(req.body?.package_name || 'unknown').slice(0, 150),
+      String(req.body?.app_name || '').slice(0, 100),
+      String(req.body?.title || '').slice(0, 255),
+      text
+    );
+    res.json(result);
+  });
+
+  router.get('/notifications/logs', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    if (req.currentUser?.is_demo) {
+      res.status(401).json({ detail: 'Please sign in to your account to use Auto-Track Notifications' });
+      return;
+    }
+    const userId = req.currentUser!.user_id;
+    const rawLimit = Number(req.query.limit || 30);
+    const safeLimit = Math.max(1, Math.min(Number.isFinite(rawLimit) ? rawLimit : 30, 100));
+
+    const userRows = store.notifications.filter((n) => n.user_id === userId);
+    const createdCount = userRows.filter((n) => n.status === 'created').length;
+    const dedupCount = userRows.filter((n) => n.status === 'deduplicated').length;
+    const logs = userRows
+      .sort((a, b) => b.id - a.id)
+      .slice(0, safeLimit)
+      .map((row) => ({
+        id: row.id,
+        package_name: row.package_name,
+        app_name: row.app_name,
+        source_kind: row.source_kind,
+        title: row.title,
+        raw_text: row.raw_text,
+        utr_ref: row.utr_ref,
+        tx_type: row.tx_type,
+        amount: row.amount,
+        category: row.category,
+        counterparty: row.counterparty,
+        status: row.status,
+        dedup_reason: row.dedup_reason,
+        linked_tx_id: row.linked_tx_id,
+        received_at: row.received_at,
+      }));
+
+    res.json({
+      created_count: createdCount,
+      deduplicated_count: dedupCount,
+      logs,
+    });
+  });
+
+  router.delete('/notifications/logs/:captureId', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    if (req.currentUser?.is_demo) {
+      res.status(401).json({ detail: 'Please sign in to your account to use Auto-Track Notifications' });
+      return;
+    }
+    const userId = req.currentUser!.user_id;
+    const captureId = Number(req.params.captureId);
+    const idx = store.notifications.findIndex((n) => n.id === captureId && n.user_id === userId);
+    if (idx < 0) {
+      res.status(404).json({ detail: 'Notification capture log not found' });
+      return;
+    }
+
+    const row = store.notifications[idx];
+    let deletedTx = false;
+    if (row.status === 'created' && row.linked_tx_id !== null) {
+      if (row.tx_type === 'income') {
+        const incIdx = store.incomes.findIndex((i) => i.id === row.linked_tx_id && i.user_id === userId);
+        if (incIdx >= 0) {
+          store.incomes.splice(incIdx, 1);
+          deletedTx = true;
+        }
+      } else if (row.tx_type === 'expense') {
+        const expIdx = store.expenses.findIndex((e) => e.id === row.linked_tx_id && e.user_id === userId);
+        if (expIdx >= 0) {
+          store.expenses.splice(expIdx, 1);
+          deletedTx = true;
+        }
+      }
+      store.notifications = store.notifications.filter(
+        (n) => !(n.user_id === userId && n.linked_capture_id === row.id)
+      );
+    }
+
+    store.notifications = store.notifications.filter((n) => !(n.id === captureId && n.user_id === userId));
+    res.json({
+      message: deletedTx
+        ? 'Captured notification and linked transaction removed'
+        : 'Capture log removed',
+      deleted_transaction: deletedTx,
+    });
+  });
+
+  // =========================================================
+  // HOLDINGS & WATCHLIST
+  // =========================================================
+  router.get(['/holdings', '/holdings/'], requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    const items = store.holdings
+      .filter((h) => h.user_id === req.currentUser!.user_id)
+      .sort((a, b) => b.created_at.localeCompare(a.created_at));
+    res.json(items);
+  });
+
+  router.post(['/holdings', '/holdings/'], requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    const userId = req.currentUser!.user_id;
+    const symbol = String(req.body?.asset_symbol || '').trim().toUpperCase();
+    const name = String(req.body?.asset_name || '').trim();
+    const quantity = safePositiveNumber(req.body?.quantity);
+    const avgPrice = safePositiveNumber(req.body?.average_buy_price);
+    if (!symbol) {
+      res.status(400).json({ detail: 'Asset symbol is required' });
+      return;
+    }
+    if (!name) {
+      res.status(400).json({ detail: 'Asset name is required' });
+      return;
+    }
+    if (!quantity || !avgPrice) {
+      res.status(422).json({ detail: 'Quantity and average buy price must be greater than 0' });
+      return;
+    }
+    if (store.holdings.some((h) => h.user_id === userId && h.asset_symbol === symbol)) {
+      res.status(409).json({
+        detail: 'This asset already exists in your holdings. Update the existing holding instead.',
+      });
+      return;
+    }
+    const record = {
+      id: store.nextId('holding'),
+      user_id: userId,
+      asset_name: name,
+      asset_symbol: symbol,
+      asset_type: String(req.body?.asset_type || 'Stock').trim() || 'Stock',
+      quantity,
+      average_buy_price: avgPrice,
+      created_at: new Date().toISOString(),
+    };
+    store.holdings.push(record);
+    res.status(201).json(record);
+  });
+
+  router.put('/holdings/:id', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    const id = Number(req.params.id);
+    const existing = store.holdings.find(
+      (h) => h.id === id && h.user_id === req.currentUser!.user_id
+    );
+    if (!existing) {
+      res.status(404).json({ detail: 'Holding not found' });
+      return;
+    }
+    if (req.body?.quantity !== undefined && req.body?.quantity !== null) {
+      const q = safePositiveNumber(req.body.quantity);
+      if (!q) {
+        res.status(422).json({ detail: 'Quantity must be greater than 0' });
+        return;
+      }
+      existing.quantity = q;
+    }
+    if (req.body?.average_buy_price !== undefined && req.body?.average_buy_price !== null) {
+      const p = safePositiveNumber(req.body.average_buy_price);
+      if (!p) {
+        res.status(422).json({ detail: 'Average buy price must be greater than 0' });
+        return;
+      }
+      existing.average_buy_price = p;
+    }
+    res.json(existing);
+  });
+
+  router.delete('/holdings/:id', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    const id = Number(req.params.id);
+    const idx = store.holdings.findIndex(
+      (h) => h.id === id && h.user_id === req.currentUser!.user_id
+    );
+    if (idx < 0) {
+      res.status(404).json({ detail: 'Holding not found' });
+      return;
+    }
+    store.holdings.splice(idx, 1);
+    res.json({ message: 'Holding removed successfully' });
+  });
+
+  router.get(['/watchlist', '/watchlist/'], requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    const items = store.watchlist
+      .filter((w) => w.user_id === req.currentUser!.user_id)
+      .sort((a, b) => b.created_at.localeCompare(a.created_at));
+    res.json(items);
+  });
+
+  router.post(['/watchlist', '/watchlist/'], requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    const userId = req.currentUser!.user_id;
+    const assetName = String(req.body?.asset_name || '').trim();
+    const assetType = String(req.body?.asset_type || '').trim();
+    if (!assetName) {
+      res.status(400).json({ detail: 'Asset name is required' });
+      return;
+    }
+    if (!assetType) {
+      res.status(400).json({ detail: 'Asset type is required' });
+      return;
+    }
+    if (store.watchlist.some((w) => w.user_id === userId && w.asset_name === assetName)) {
+      res.status(400).json({ detail: 'Asset already exists in your watchlist' });
+      return;
+    }
+    const item = {
+      id: store.nextId('watchlist'),
+      user_id: userId,
+      asset_name: assetName,
+      asset_type: assetType,
+      asset_symbol: req.body?.asset_symbol ? String(req.body.asset_symbol).trim() || null : null,
+      created_at: new Date().toISOString(),
+    };
+    store.watchlist.push(item);
+    res.json({ message: 'Asset added to watchlist', item });
+  });
+
+  router.delete('/watchlist/:id', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    const id = Number(req.params.id);
+    const idx = store.watchlist.findIndex(
+      (w) => w.id === id && w.user_id === req.currentUser!.user_id
+    );
+    if (idx < 0) {
+      res.status(404).json({ detail: 'Watchlist item not found' });
+      return;
+    }
+    store.watchlist.splice(idx, 1);
+    res.json({ message: 'Asset removed from watchlist' });
+  });
+
+  // =========================================================
+  // MARKET DATA (Yahoo Finance Public API)
+  // =========================================================
+  router.get('/market/search', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+    const q = String(req.query.q || '').trim();
+    if (q.length < 2) {
+      res.json([]);
+      return;
+    }
+    try {
+      const url = `https://query1.finance.yahoo.com/v1/finance/search?q=${encodeURIComponent(q)}&quotesCount=20&newsCount=0`;
+      const resp = await fetch(url, { headers: { 'User-Agent': 'Kuberix/1.0' } });
+      if (!resp.ok) {
+        res.json([]);
+        return;
+      }
+      const data = (await resp.json()) as {
+        quotes?: Array<{ symbol?: string; longname?: string; shortname?: string; quoteType?: string; exchange?: string }>;
+      };
+      const results = (data.quotes || [])
+        .filter((item) => item.symbol)
+        .map((item) => ({
+          symbol: item.symbol!,
+          name: item.longname || item.shortname || item.symbol!,
+          type: item.quoteType || '',
+          exchange: item.exchange || '',
+        }));
+      const indian = results.filter(
+        (r) =>
+          r.symbol.toUpperCase().endsWith('.NS') ||
+          r.symbol.toUpperCase().endsWith('.BO') ||
+          ['NSI', 'NSE', 'BSE', 'BOM'].includes(r.exchange.toUpperCase())
+      );
+      res.json((indian.length > 0 ? indian : results).slice(0, 10));
+    } catch {
+      res.status(500).json({ detail: 'Unable to search assets' });
+    }
+  });
+
+  router.get('/market/quote', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+    const symbol = String(req.query.symbol || '').trim().toUpperCase();
+    if (!symbol) {
+      res.status(400).json({ detail: 'Symbol is required' });
+      return;
+    }
+    try {
+      const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}?range=5d&interval=1d`;
+      const resp = await fetch(url, { headers: { 'User-Agent': 'Kuberix/1.0' } });
+      if (!resp.ok) {
+        res.status(404).json({ detail: 'Market data not found' });
+        return;
+      }
+      const json = (await resp.json()) as {
+        chart?: {
+          result?: Array<{
+            meta?: {
+              regularMarketPrice?: number;
+              chartPreviousClose?: number;
+              regularMarketDayHigh?: number;
+              regularMarketDayLow?: number;
+              regularMarketOpen?: number;
+              fiftyTwoWeekHigh?: number;
+              fiftyTwoWeekLow?: number;
+              currency?: string;
+              exchangeName?: string;
+              longName?: string;
+              shortName?: string;
+            };
+          }>;
+        };
+      };
+      const meta = json.chart?.result?.[0]?.meta;
+      if (!meta || typeof meta.regularMarketPrice !== 'number') {
+        res.status(404).json({ detail: 'Market data not found' });
+        return;
+      }
+      const price = Math.round(meta.regularMarketPrice * 100) / 100;
+      const prev = typeof meta.chartPreviousClose === 'number' ? Math.round(meta.chartPreviousClose * 100) / 100 : price;
+      const change = Math.round((price - prev) * 100) / 100;
+      const changePct = prev !== 0 ? Math.round((change / prev) * 10000) / 100 : 0;
+
+      res.json({
+        symbol,
+        name: meta.longName || meta.shortName || symbol,
+        price,
+        previous_close: prev,
+        change,
+        change_percent: changePct,
+        open: meta.regularMarketOpen ?? null,
+        high: meta.regularMarketDayHigh ?? null,
+        low: meta.regularMarketDayLow ?? null,
+        fifty_two_week_high: meta.fiftyTwoWeekHigh ?? null,
+        fifty_two_week_low: meta.fiftyTwoWeekLow ?? null,
+        market_cap: null,
+        pe_ratio: null,
+        sector: null,
+        industry: null,
+        website: null,
+        business_summary: null,
+        employees: null,
+        country: null,
+        city: null,
+        currency: meta.currency || 'INR',
+        exchange: meta.exchangeName || '',
+      });
+    } catch {
+      res.status(500).json({ detail: 'Unable to fetch market data' });
+    }
+  });
+
+  return router;
+}

@@ -1,0 +1,572 @@
+import crypto from 'node:crypto';
+import { categorizeNarration } from './imports.ts';
+import type { CapturedNotificationRecord, InMemoryStore } from './store.ts';
+
+const UPI_APP_PACKAGES: Record<string, string> = {
+  'com.phonepe.app': 'PhonePe',
+  'com.google.android.apps.nbu.paisa.user': 'Google Pay',
+  'net.one97.paytm': 'Paytm',
+  'in.org.npci.upiapp': 'BHIM UPI',
+  'in.amazon.mShop.android.shopping': 'Amazon Pay',
+  'com.dreamplug.androidapp': 'CRED',
+  'money.super.payments': 'super.money',
+  'com.whatsapp': 'WhatsApp Pay',
+  'com.slice': 'slice',
+  'com.freecharge.android': 'Freecharge',
+  'com.mobikwik_new': 'MobiKwik',
+  'com.myairtelapp': 'Airtel Thanks',
+  'com.jio.myjio': 'JioPay',
+};
+
+const SMS_APP_PACKAGES: Record<string, string> = {
+  'com.google.android.apps.messaging': 'Messages',
+  'com.samsung.android.messaging': 'Samsung Messages',
+  'com.android.mms': 'Messages',
+  'com.oneplus.mms': 'Messages',
+  'com.miui.mms': 'Messages',
+  'com.truecaller': 'Truecaller',
+  'com.microsoft.android.smsorganizer': 'SMS Organizer',
+};
+
+const BANK_APP_PACKAGES: Record<string, string> = {
+  'com.snapwork.hdfc': 'HDFC Bank',
+  'com.hdfc.payzapp': 'PayZapp',
+  'com.csam.icici.bank.imobile': 'iMobile Pay',
+  'com.sbi.lotusintouch': 'YONO SBI',
+  'com.sbi.SBIFreedomPlus': 'YONO Lite SBI',
+  'com.axis.mobile': 'Axis Mobile',
+  'com.msf.kbank.mobile': 'Kotak Mahindra Bank',
+  'com.kotak811mobilebankingapp': 'Kotak 811',
+  'com.bankofbaroda.mconnect': 'bob World',
+  'com.infrasofttech.CentralBank': 'Cent Mobile',
+  'com.canarabank.mobility': 'Canara ai1',
+  'com.Version1': 'PNB ONE',
+  'com.fss.indus': 'IndusMobile',
+  'com.idfcfirstbank.optimus': 'IDFC FIRST Bank',
+  'com.fedmobile': 'FedMobile',
+  'money.jupiter': 'Jupiter',
+  'com.epifi.paisa': 'Fi Money',
+  'com.yesbank': 'IRIS by YES BANK',
+  'com.infrasoft.uboi': 'Vyom Union Bank',
+};
+
+const BANK_KEYWORDS = [
+  'hdfc', 'icici', 'sbi', 'axis', 'kotak', 'baroda', 'pnb', 'canara',
+  'indusind', 'idfc', 'federal', 'yes bank', 'union bank', 'imobile',
+  'yono', 'jupiter', 'bank', 'payzapp',
+];
+
+const UPI_KEYWORDS = ['phonepe', 'gpay', 'google pay', 'paytm', 'bhim', 'cred', 'upi', 'amazon pay'];
+
+const STRONG_INCOME_PHRASES = [
+  'sent you', 'paid you', 'has sent you', 'money received', 'received from',
+  'credited to', 'credited with', 'credited by', 'is credited', 'has been credited',
+  'was credited', 'deposited in', 'deposited to', 'refund of', 'refunded',
+  'cashback received', 'cashback credited',
+];
+
+const STRONG_EXPENSE_PHRASES = [
+  'debited from', 'debited by', 'debited with', 'debited for', 'is debited',
+  'has been debited', 'was debited', 'you paid', 'paid to', 'sent to',
+  'payment of', 'paid via', 'spent on', 'spent at', 'withdrawn',
+  'transferred to', 'auto-debited', 'autodebited', 'mandate executed', 'purchase of',
+];
+
+const IGNORE_ONLY_NOISE_PHRASES = [
+  'otp', 'one time password', 'one-time password', 'verification code', 'do not share',
+  'has requested', 'requested money', 'collect request', 'payment request',
+  'accept request', 'decline request', 'approve request', 'due date', 'bill is due',
+  'payment due', 'reminder to pay', 'scratch card', 'cashback offer', 'win up to',
+  'win upto', 'pre-approved', 'apply now', 'increase limit', 'transaction failed',
+  'payment failed', 'has failed', 'declined', 'unsuccessful',
+];
+
+const BALANCE_CLAUSE_RE =
+  /\b(?:avl\.?\s*bal(?:ance)?|available\s+bal(?:ance)?|clear\s+bal(?:ance)?|closing\s+bal(?:ance)?|curr(?:ent)?\s+bal(?:ance)?|total\s+bal(?:ance)?|bal(?:ance)?\s*(?:is|:))\b/i;
+
+const AMOUNT_PATTERNS = [
+  /(?:₹|rs\.?|inr)\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)/gi,
+  /\b([0-9][0-9,]*(?:\.[0-9]{1,2})?)\s*(?:₹|rs\.?|inr)\b/gi,
+];
+
+const UTR_PATTERNS = [
+  /(?:upi\s*ref(?:\s*no\.?|\s*id)?|utr(?:\s*no\.?)?|rrn|ref(?:erence)?\s*(?:no\.?|id)|txn\s*id)\s*[:#-]?\s*([A-Za-z0-9]{8,24})/i,
+  /\bUPI\/(\d{9,16})\b/i,
+];
+
+const GENERIC_COUNTERPARTIES = new Set([
+  '', 'upi', 'bank', 'transfer', 'upi transfer', 'merchant', 'unknown', 'payment', 'credit', 'debit',
+]);
+
+export function classifySource(packageName: string, appName: string, title: string, text: string): [string, string] {
+  const pkg = (packageName || '').trim();
+  const pkgLower = pkg.toLowerCase();
+  const appClean = (appName || '').trim();
+
+  if (UPI_APP_PACKAGES[pkg]) return ['upi_app', appClean || UPI_APP_PACKAGES[pkg]];
+  if (SMS_APP_PACKAGES[pkg]) return ['sms', appClean || SMS_APP_PACKAGES[pkg]];
+  if (BANK_APP_PACKAGES[pkg]) return ['bank_app', appClean || BANK_APP_PACKAGES[pkg]];
+
+  const hint = `${pkgLower} ${appClean.toLowerCase()}`.trim();
+  if (['sms', 'messaging', 'mms', 'truecaller', 'messages'].some((k) => hint.includes(k))) {
+    return ['sms', appClean || 'SMS'];
+  }
+  if (UPI_KEYWORDS.some((k) => hint.includes(k))) {
+    return ['upi_app', appClean || 'UPI App'];
+  }
+  if (BANK_KEYWORDS.some((k) => hint.includes(k))) {
+    return ['bank_app', appClean || 'Bank App'];
+  }
+
+  const combined = `${title} ${text}`.toLowerCase();
+  if (['a/c', 'acct', 'account', 'avl bal', 'imps', 'neft'].some((k) => combined.includes(k))) {
+    return ['bank_app', appClean || 'Bank Alert'];
+  }
+  const fallbackName = pkg ? pkg.split('.').pop() || 'Notification' : 'Notification';
+  return ['other', appClean || fallbackName[0].toUpperCase() + fallbackName.slice(1)];
+}
+
+export function computeFingerprint(packageName: string, title: string, rawText: string): string {
+  const normPkg = (packageName || '').trim().toLowerCase().replace(/\s+/g, ' ');
+  const normTitle = (title || '').trim().toLowerCase().replace(/\s+/g, ' ');
+  const normText = (rawText || '').trim().toLowerCase().replace(/\s+/g, ' ');
+  return crypto.createHash('sha256').update(`${normPkg}|${normTitle}|${normText}`).digest('hex');
+}
+
+export function extractAmount(fullText: string): number | null {
+  if (!fullText) return null;
+  const primaryClause = fullText.split(BALANCE_CLAUSE_RE)[0];
+  for (const candidateText of [primaryClause, fullText]) {
+    for (const pat of AMOUNT_PATTERNS) {
+      pat.lastIndex = 0;
+      let match = pat.exec(candidateText);
+      while (match) {
+        const val = Math.round(Number(match[1].replace(/,/g, '')) * 100) / 100;
+        if (Number.isFinite(val) && val > 0 && val <= 100_000_000) {
+          return val;
+        }
+        match = pat.exec(candidateText);
+      }
+    }
+  }
+  return null;
+}
+
+export function extractUtr(fullText: string): string | null {
+  if (!fullText) return null;
+  for (const pat of UTR_PATTERNS) {
+    const m = fullText.match(pat);
+    if (m) {
+      const token = m[1].trim();
+      if (token.length >= 8 && /\d/.test(token)) {
+        return token.slice(0, 64);
+      }
+    }
+  }
+  return null;
+}
+
+export function detectTxType(fullText: string): 'income' | 'expense' | null {
+  const lowered = ` ${fullText.toLowerCase()} `;
+  const primaryLowered = lowered.split(BALANCE_CLAUSE_RE)[0];
+
+  if (STRONG_INCOME_PHRASES.some((p) => primaryLowered.includes(p))) return 'income';
+  if (STRONG_EXPENSE_PHRASES.some((p) => primaryLowered.includes(p))) return 'expense';
+
+  if (/\b(?:credited|received|deposited|refund|cr)\b/.test(primaryLowered)) return 'income';
+  if (/\b(?:debited|paid|spent|withdrawn|sent|dr)\b/.test(primaryLowered)) return 'expense';
+  return null;
+}
+
+function cleanEntity(raw: string): string {
+  let cleaned = (raw || '')
+    .replace(/\s+/g, ' ')
+    .replace(/^[\s.,:;\-|/\\()[\]{}]+|[\s.,:;\-|/\\()[\]{}]+$/g, '');
+  cleaned = cleaned
+    .replace(/\b(?:on|via|using|through|from|ref|utr|upi|avl|bal|a\/c|acct|date)\b.*$/i, '')
+    .replace(/^[\s.,:;-]+|[\s.,:;-]+$/g, '');
+  if (cleaned.includes('@')) {
+    cleaned = cleaned.split('@')[0].replace(/[._]/g, ' ').trim();
+  }
+  if (!cleaned || /^\d+$/.test(cleaned) || cleaned.length < 2) return '';
+  return cleaned.slice(0, 100);
+}
+
+export function extractCounterparty(title: string, rawText: string, txType: 'income' | 'expense'): string {
+  const combined =
+    title && !rawText.toLowerCase().includes(title.toLowerCase()) ? `${title}. ${rawText}` : rawText;
+  const primary = combined.split(BALANCE_CLAUSE_RE)[0];
+
+  const patterns =
+    txType === 'income'
+      ? [
+          /^([A-Za-z][A-Za-z0-9 .&_-]{1,50}?)\s+(?:has\s+)?(?:sent|paid)\s+you\b/i,
+          /\breceived\s+(?:₹|rs\.?|inr)?\s*[0-9,]+(?:\.[0-9]{1,2})?\s+from\s+([A-Za-z][A-Za-z0-9 .&@_-]{1,60})/i,
+          /\bfrom\s+([A-Za-z][A-Za-z0-9 .&@_-]{1,60})/i,
+          /\bby\s+([A-Za-z][A-Za-z0-9 .&@_-]{1,60})/i,
+          /\bUPI\/\d+\/([A-Za-z][A-Za-z0-9 .&_-]{2,50})/i,
+        ]
+      : [
+          /\bpaid\s+(?:₹|rs\.?|inr)?\s*[0-9,]+(?:\.[0-9]{1,2})?\s+to\s+([A-Za-z][A-Za-z0-9 .&@_-]{1,60})/i,
+          /\bsent\s+(?:₹|rs\.?|inr)?\s*[0-9,]+(?:\.[0-9]{1,2})?\s+to\s+([A-Za-z][A-Za-z0-9 .&@_-]{1,60})/i,
+          /\bto\s+([A-Za-z][A-Za-z0-9 .&@_-]{1,60})/i,
+          /\bat\s+([A-Za-z][A-Za-z0-9 .&@_-]{1,60})/i,
+          /\bUPI\/\d+\/([A-Za-z][A-Za-z0-9 .&_-]{2,50})/i,
+        ];
+
+  for (const pat of patterns) {
+    const m = primary.match(pat);
+    if (m) {
+      const candidate = cleanEntity(m[1]);
+      if (candidate && !GENERIC_COUNTERPARTIES.has(candidate.toLowerCase())) {
+        return candidate;
+      }
+    }
+  }
+
+  const slashMatch = primary.match(/\bUPI(?:\/[A-Z0-9]+){1,3}\/([A-Za-z][A-Za-z0-9 .&_-]{2,45})/i);
+  if (slashMatch) {
+    const candidate = cleanEntity(slashMatch[1]);
+    if (candidate && !GENERIC_COUNTERPARTIES.has(candidate.toLowerCase())) {
+      return candidate;
+    }
+  }
+  return '';
+}
+
+export function parseNotificationPayload(
+  packageName: string,
+  appName: string,
+  title: string,
+  rawText: string
+) {
+  const [sourceKind, resolvedApp] = classifySource(packageName, appName, title, rawText);
+  const fullText = title ? `${title} — ${rawText}`.replace(/^[\s—]+|[\s—]+$/g, '') : rawText.trim();
+  const lowered = fullText.toLowerCase();
+
+  const fingerprint = computeFingerprint(packageName, title, rawText);
+  const utrRef = extractUtr(fullText);
+
+  for (const noise of IGNORE_ONLY_NOISE_PHRASES) {
+    if (lowered.includes(noise)) {
+      return {
+        should_record: false as const,
+        ignore_reason: `Ignored non-completed/noise alert (${noise})`,
+        source_kind: sourceKind,
+        app_name: resolvedApp,
+        fingerprint,
+        utr_ref: utrRef,
+        tx_type: 'ignored' as const,
+        amount: null as number | null,
+        category: null as string | null,
+        counterparty: null as string | null,
+      };
+    }
+  }
+
+  const amount = extractAmount(fullText);
+  if (amount === null || amount <= 0) {
+    return {
+      should_record: false as const,
+      ignore_reason: 'No valid transaction amount found',
+      source_kind: sourceKind,
+      app_name: resolvedApp,
+      fingerprint,
+      utr_ref: utrRef,
+      tx_type: 'ignored' as const,
+      amount: null as number | null,
+      category: null as string | null,
+      counterparty: null as string | null,
+    };
+  }
+
+  const txType = detectTxType(fullText);
+  if (txType !== 'income' && txType !== 'expense') {
+    return {
+      should_record: false as const,
+      ignore_reason: 'Could not determine debit or credit direction',
+      source_kind: sourceKind,
+      app_name: resolvedApp,
+      fingerprint,
+      utr_ref: utrRef,
+      tx_type: 'ignored' as const,
+      amount,
+      category: null as string | null,
+      counterparty: null as string | null,
+    };
+  }
+
+  const counterparty = extractCounterparty(title, rawText, txType);
+  const catInput = `${counterparty} ${fullText}`.trim();
+  let category = categorizeNarration(catInput, txType);
+  if (txType === 'income') {
+    if (counterparty && category !== 'Salary' && category !== 'Gift' && counterparty.length > 1) {
+      category = `UPI • ${counterparty}`.slice(0, 95);
+    } else if (counterparty && category === 'Salary' && !lowered.includes('salary')) {
+      category = `UPI • ${counterparty}`.slice(0, 95);
+    } else if (category === 'Other') {
+      category = counterparty ? `UPI • ${counterparty}`.slice(0, 95) : `UPI via ${resolvedApp}`.slice(0, 95);
+    }
+  }
+
+  return {
+    should_record: true as const,
+    ignore_reason: null as string | null,
+    source_kind: sourceKind,
+    app_name: resolvedApp,
+    fingerprint,
+    utr_ref: utrRef,
+    tx_type: txType,
+    amount,
+    category,
+    counterparty: counterparty || resolvedApp,
+  };
+}
+
+function enrichExistingTransaction(
+  db: InMemoryStore,
+  existingCapture: CapturedNotificationRecord,
+  counterparty: string,
+  appName: string
+): void {
+  const newCp = counterparty.trim();
+  const oldCp = (existingCapture.counterparty || '').trim();
+  if (!newCp || GENERIC_COUNTERPARTIES.has(newCp.toLowerCase())) return;
+  if (oldCp && !GENERIC_COUNTERPARTIES.has(oldCp.toLowerCase()) && oldCp.length >= newCp.length) return;
+
+  existingCapture.counterparty = newCp.slice(0, 150);
+  if (existingCapture.linked_tx_id === null) return;
+
+  if (existingCapture.tx_type === 'income') {
+    const inc = db.incomes.find((i) => i.id === existingCapture.linked_tx_id);
+    if (inc && (!inc.source || inc.source.startsWith('UPI via') || ['Other', 'Transfer', 'Gift'].includes(inc.source))) {
+      inc.source = `UPI • ${newCp}`.slice(0, 95);
+    }
+  } else if (existingCapture.tx_type === 'expense') {
+    const exp = db.expenses.find((e) => e.id === existingCapture.linked_tx_id);
+    if (exp) {
+      exp.description = `${newCp} (via ${appName}) [Auto]`.slice(0, 250);
+    }
+  }
+}
+
+export function processAndIngestNotification(
+  db: InMemoryStore,
+  userId: string,
+  packageName: string,
+  appName: string,
+  title: string,
+  rawText: string,
+  nowMs = Date.now()
+) {
+  const parsed = parseNotificationPayload(packageName, appName, title, rawText);
+  const nowIso = new Date(nowMs).toISOString();
+
+  const recentCandidates = db.notifications
+    .filter((n) => n.user_id === userId)
+    .sort((a, b) => b.id - a.id)
+    .slice(0, 40);
+
+  // 1. Exact duplicate OS re-post guard within 10 minutes
+  const window10m = nowMs - 10 * 60 * 1000;
+  for (const prev of recentCandidates) {
+    const prevMs = new Date(prev.received_at).getTime();
+    if (prev.fingerprint === parsed.fingerprint && prevMs >= window10m) {
+      return {
+        status: 'deduplicated',
+        notification_title: 'Duplicate Notification Skipped',
+        notification_body: `Already processed alert from ${parsed.app_name}.`,
+        dedup_reason: 'Duplicate OS notification re-post within 10 min',
+        capture_id: prev.id,
+        transaction: null,
+      };
+    }
+  }
+
+  if (!parsed.should_record) {
+    const capture: CapturedNotificationRecord = {
+      id: db.nextId('notification'),
+      user_id: userId,
+      package_name: (packageName || 'unknown').slice(0, 150),
+      app_name: parsed.app_name.slice(0, 100),
+      source_kind: parsed.source_kind.slice(0, 30),
+      title: (title || '').slice(0, 255),
+      raw_text: rawText.slice(0, 2000),
+      fingerprint: parsed.fingerprint,
+      utr_ref: parsed.utr_ref,
+      tx_type: 'ignored',
+      amount: parsed.amount,
+      category: null,
+      counterparty: null,
+      status: 'ignored',
+      dedup_reason: parsed.ignore_reason,
+      linked_tx_id: null,
+      linked_capture_id: null,
+      received_at: nowIso,
+    };
+    db.notifications.push(capture);
+    return {
+      status: 'ignored',
+      notification_title: 'Notification Ignored',
+      notification_body: parsed.ignore_reason || 'Not a financial transaction.',
+      dedup_reason: parsed.ignore_reason,
+      capture_id: capture.id,
+      transaction: null,
+    };
+  }
+
+  // 2. UTR match (24h) or cross-channel dual-notification match (5m)
+  const window5m = nowMs - 5 * 60 * 1000;
+  const window24h = nowMs - 24 * 60 * 60 * 1000;
+  let matchedPrimary: CapturedNotificationRecord | null = null;
+  let dedupReason: string | null = null;
+
+  for (const prev of recentCandidates) {
+    if (prev.status !== 'created') continue;
+    const prevMs = new Date(prev.received_at).getTime();
+
+    if (parsed.utr_ref && prev.utr_ref && prev.utr_ref === parsed.utr_ref && prevMs >= window24h) {
+      matchedPrimary = prev;
+      dedupReason = `Matched existing UTR/Ref ${parsed.utr_ref} (${prev.app_name})`;
+      break;
+    }
+
+    const sameDirAndAmount =
+      prev.tx_type === parsed.tx_type &&
+      prev.amount !== null &&
+      Math.abs(prev.amount - parsed.amount) <= 0.01 &&
+      prevMs >= window5m;
+
+    if (sameDirAndAmount) {
+      if (parsed.utr_ref && prev.utr_ref && parsed.utr_ref !== prev.utr_ref) {
+        continue;
+      }
+      const crossChannel =
+        prev.source_kind !== parsed.source_kind || prev.package_name !== (packageName || 'unknown');
+      if (crossChannel) {
+        matchedPrimary = prev;
+        dedupReason = `Merged dual notification (${prev.app_name} + ${parsed.app_name}) for ₹${Math.round(parsed.amount).toLocaleString('en-IN')}`;
+        break;
+      }
+    }
+  }
+
+  if (matchedPrimary) {
+    enrichExistingTransaction(db, matchedPrimary, parsed.counterparty, parsed.app_name);
+    const dedupLog: CapturedNotificationRecord = {
+      id: db.nextId('notification'),
+      user_id: userId,
+      package_name: (packageName || 'unknown').slice(0, 150),
+      app_name: parsed.app_name.slice(0, 100),
+      source_kind: parsed.source_kind.slice(0, 30),
+      title: (title || '').slice(0, 255),
+      raw_text: rawText.slice(0, 2000),
+      fingerprint: parsed.fingerprint,
+      utr_ref: parsed.utr_ref,
+      tx_type: parsed.tx_type,
+      amount: parsed.amount,
+      category: parsed.category,
+      counterparty: parsed.counterparty,
+      status: 'deduplicated',
+      dedup_reason: dedupReason,
+      linked_tx_id: matchedPrimary.linked_tx_id,
+      linked_capture_id: matchedPrimary.id,
+      received_at: nowIso,
+    };
+    db.notifications.push(dedupLog);
+    return {
+      status: 'deduplicated',
+      notification_title: 'Dual Notification Merged',
+      notification_body: dedupReason,
+      dedup_reason: dedupReason,
+      capture_id: dedupLog.id,
+      transaction: {
+        id: matchedPrimary.linked_tx_id,
+        type: matchedPrimary.tx_type,
+        amount: matchedPrimary.amount ?? parsed.amount,
+        category: matchedPrimary.category ?? parsed.category,
+      },
+    };
+  }
+
+  // 3. Create Income or Expense record
+  const amt = parsed.amount;
+  const amtLabel =
+    Math.abs(amt - Math.round(amt)) < 0.01
+      ? `₹${Math.round(amt).toLocaleString('en-IN')}`
+      : `₹${amt.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+  const cp = parsed.counterparty || parsed.app_name;
+
+  let createdTxId: number;
+  let notifTitle: string;
+  let notifBody: string;
+  let txDescription: string;
+
+  if (parsed.tx_type === 'income') {
+    const rec = {
+      id: db.nextId('income'),
+      user_id: userId,
+      amount: amt,
+      source: parsed.category.slice(0, 100),
+      created_at: nowIso,
+    };
+    db.incomes.push(rec);
+    createdTxId = rec.id;
+    txDescription = rec.source;
+    notifTitle = `Income ${amtLabel} Auto-Added`;
+    notifBody = `${amtLabel} received (${cp} via ${parsed.app_name}) added to Kuberix.`;
+  } else {
+    const desc = `${cp} (via ${parsed.app_name}) [Auto]`.slice(0, 250);
+    const rec = {
+      id: db.nextId('expense'),
+      user_id: userId,
+      amount: amt,
+      category: parsed.category.slice(0, 100),
+      description: desc,
+      created_at: nowIso,
+    };
+    db.expenses.push(rec);
+    createdTxId = rec.id;
+    txDescription = desc;
+    notifTitle = `Expense ${amtLabel} Auto-Added`;
+    notifBody = `${amtLabel} (${parsed.category[0].toUpperCase() + parsed.category.slice(1)} — ${cp}) added to Kuberix.`;
+  }
+
+  const capture: CapturedNotificationRecord = {
+    id: db.nextId('notification'),
+    user_id: userId,
+    package_name: (packageName || 'unknown').slice(0, 150),
+    app_name: parsed.app_name.slice(0, 100),
+    source_kind: parsed.source_kind.slice(0, 30),
+    title: (title || '').slice(0, 255),
+    raw_text: rawText.slice(0, 2000),
+    fingerprint: parsed.fingerprint,
+    utr_ref: parsed.utr_ref,
+    tx_type: parsed.tx_type,
+    amount: amt,
+    category: parsed.category,
+    counterparty: cp.slice(0, 150),
+    status: 'created',
+    dedup_reason: null,
+    linked_tx_id: createdTxId,
+    linked_capture_id: null,
+    received_at: nowIso,
+  };
+  db.notifications.push(capture);
+
+  return {
+    status: 'created',
+    notification_title: notifTitle,
+    notification_body: notifBody,
+    dedup_reason: null,
+    capture_id: capture.id,
+    transaction: {
+      id: createdTxId,
+      type: parsed.tx_type,
+      amount: amt,
+      category: parsed.category,
+      description: txDescription,
+      date: nowIso,
+    },
+  };
+}

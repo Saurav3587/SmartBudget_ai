@@ -1,0 +1,70 @@
+const BREVO_API_URL = 'https://api.brevo.com/v3/smtp/email';
+
+function escapeHtml(str: string): string {
+  return str
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+export function isEmailServiceConfigured(): boolean {
+  const apiKey = (process.env.BREVO_API_KEY || '').trim();
+  const senderEmail = (process.env.BREVO_SENDER_EMAIL || '').trim();
+  return Boolean(apiKey && senderEmail);
+}
+
+export async function sendPasswordResetEmail(
+  recipientEmail: string,
+  recipientName: string,
+  otpCode: string
+): Promise<void> {
+  const apiKey = (process.env.BREVO_API_KEY || '').trim();
+  const senderEmail = (process.env.BREVO_SENDER_EMAIL || '').trim();
+  const senderName = (process.env.BREVO_SENDER_NAME || 'Kuberix').trim() || 'Kuberix';
+
+  if (!(apiKey && senderEmail)) {
+    throw new Error('Password reset email service is not configured.');
+  }
+
+  const safeName = escapeHtml(recipientName || 'there');
+  const safeOtp = escapeHtml(otpCode);
+  const subject = `${otpCode} is your Kuberix password reset code`;
+
+  const htmlBody = `
+    <div style="font-family: 'Segoe UI', Arial, sans-serif; max-width: 480px; margin: 0 auto; background: #faf8f5; padding: 24px; border-radius: 16px; border: 1px solid #e5e0d8; color: #1c1917;">
+      <div style="text-align: center; margin-bottom: 18px;">
+        <h2 style="margin: 0; font-size: 20px; color: #1c1917;">Kuberix Password Reset</h2>
+      </div>
+      <p style="font-size: 14px; line-height: 1.5; margin: 0 0 14px;">Hi ${safeName},</p>
+      <p style="font-size: 14px; line-height: 1.5; margin: 0 0 18px;">
+        Use the 6-digit verification code below to set a new password for your Kuberix account:
+      </p>
+      <div style="background: #ffffff; border: 1px dashed #d4a017; border-radius: 12px; padding: 16px; text-align: center; margin-bottom: 18px;">
+        <span style="font-size: 28px; font-weight: 800; letter-spacing: 6px; color: #b45309;">${safeOtp}</span>
+      </div>
+      <p style="font-size: 12.5px; color: #57534e; line-height: 1.5; margin: 0;">
+        This code expires in <strong>10 minutes</strong>. If you did not request a password reset, you can safely ignore this email.
+      </p>
+    </div>
+  `;
+
+  const resp = await fetch(BREVO_API_URL, {
+    method: 'POST',
+    headers: {
+      accept: 'application/json',
+      'api-key': apiKey,
+      'content-type': 'application/json',
+    },
+    body: JSON.stringify({
+      sender: { name: senderName, email: senderEmail },
+      to: [{ email: recipientEmail, name: recipientName || recipientEmail }],
+      subject,
+      htmlContent: htmlBody,
+    }),
+  });
+  if (!resp.ok) {
+    throw new Error('Failed to send password reset email via Brevo');
+  }
+}

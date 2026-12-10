@@ -1,0 +1,235 @@
+export interface AdvisorMetrics {
+  total_income: number;
+  total_expenses: number;
+  top_category: string;
+  top_category_amount: number;
+  overall_budget_limit: number;
+  categories_breakdown: Record<string, number>;
+}
+
+export interface ChatTurn {
+  role: string;
+  content: string;
+}
+
+export function formatInr(val: number): string {
+  const num = Number.isFinite(val) ? Math.round(val * 100) / 100 : 0;
+  return `₹${num.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+}
+
+function titleCase(str: string): string {
+  return (str || '')
+    .split(/\s+/)
+    .map((w) => (w ? w[0].toUpperCase() + w.slice(1).toLowerCase() : ''))
+    .join(' ');
+}
+
+export function generateFallbackFinancialAdvice(query: string, metrics: AdvisorMetrics): string {
+  const q = (query || '').toLowerCase().trim();
+  const totalIncome = Number(metrics.total_income || 0);
+  const totalExpenses = Number(metrics.total_expenses || 0);
+  const netSavings = Math.max(0, totalIncome - totalExpenses);
+  const savingsRate = totalIncome > 0 ? Math.round((netSavings / totalIncome) * 1000) / 10 : 0;
+
+  const topCat = metrics.top_category || 'discretionary spending';
+  const topCatAmount = Number(metrics.top_category_amount || 0);
+  const topCatPct = totalExpenses > 0 ? Math.round((topCatAmount / totalExpenses) * 1000) / 10 : 0;
+
+  const overallLimit = Number(metrics.overall_budget_limit || 35000);
+  const remainingBudget = Math.max(0, overallLimit - totalExpenses);
+  const utilizationPct = overallLimit > 0 ? Math.round((totalExpenses / overallLimit) * 1000) / 10 : 0;
+
+  if (['save', 'cut', 'reduce', 'less', 'more money', 'trim'].some((k) => q.includes(k))) {
+    if (topCatAmount > 0) {
+      const potential15Cut = Math.round(topCatAmount * 0.15);
+      return (
+        `Based on your current records, your biggest outflow is **${titleCase(topCat)}** at ` +
+        `**${formatInr(topCatAmount)}** (${topCatPct}% of total spending).\n\n` +
+        `**Action Plan to Save More:**\n` +
+        `• Target a 15% reduction in **${titleCase(topCat)}**, which puts **${formatInr(potential15Cut)}** back into your wallet this month.\n` +
+        `• Set a weekly cap of **${formatInr(topCatAmount / 4.5)}** for this category.\n` +
+        `• Your current net savings stand at **${formatInr(netSavings)}** (${savingsRate}% savings rate).`
+      );
+    }
+    return (
+      `To boost your monthly savings, track all recurring discretionary costs. ` +
+      `Currently your net savings stand at **${formatInr(netSavings)}** (${savingsRate}% savings rate). ` +
+      `Aim to divert at least 20% of your earnings to savings on salary day before spending!`
+    );
+  }
+
+  if (['budget', 'pace', 'limit', 'threshold', 'runway'].some((k) => q.includes(k))) {
+    const status =
+      utilizationPct <= 70
+        ? 'Pacing safely'
+        : utilizationPct <= 90
+          ? 'Approaching limit'
+          : 'Budget threshold exceeded';
+    return (
+      `**Budget Pacing Status: ${status} (${utilizationPct}% used)**\n\n` +
+      `• Monthly Budget Cap: **${formatInr(overallLimit)}**\n` +
+      `• Total Outflows Recorded: **${formatInr(totalExpenses)}**\n` +
+      `• Remaining Runway: **${formatInr(remainingBudget)}**\n\n` +
+      (utilizationPct <= 70
+        ? "You're in the green zone! Keep daily discretionary spending steady."
+        : 'Consider pausing non-essential purchases until next month.')
+    );
+  }
+
+  if (['emergency', 'safety', 'buffer', 'reserve', 'rainy day'].some((k) => q.includes(k))) {
+    const monthlyBase = totalExpenses > 0 ? totalExpenses : totalIncome > 0 ? totalIncome * 0.7 : 25000;
+    return (
+      `**Emergency Fund Blueprint:**\n\n` +
+      `Based on your monthly expense pace of **${formatInr(monthlyBase)}**:\n` +
+      `• **3-Month Baseline Buffer:** ${formatInr(monthlyBase * 3)} (covers essentials like rent, utilities, food)\n` +
+      `• **6-Month Complete Buffer:** ${formatInr(monthlyBase * 6)} (maximum peace-of-mind safety net)\n\n` +
+      `Keep this in a liquid high-yield savings account or overnight debt fund, separate from your daily checking account.`
+    );
+  }
+
+  if (['50/30/20', 'rule', 'split', 'formula', 'allocation'].some((k) => q.includes(k))) {
+    const incomeBase = totalIncome > 0 ? totalIncome : 50000;
+    return (
+      `**50/30/20 Wealth Allocation Framework** for **${formatInr(incomeBase)}** monthly income:\n\n` +
+      `• **50% Needs (${formatInr(incomeBase * 0.5)}):** Rent, groceries, utilities, loan repayments, transport\n` +
+      `• **30% Wants (${formatInr(incomeBase * 0.3)}):** Dining out, entertainment, shopping, subscriptions\n` +
+      `• **20% Savings & Wealth (${formatInr(incomeBase * 0.2)}):** Emergency fund, SIPs, retirement investments\n\n` +
+      `Your current savings rate is **${savingsRate}%**.`
+    );
+  }
+
+  if (['top', 'category', 'dining', 'food', 'highest'].some((k) => q.includes(k))) {
+    return (
+      `**Top Expense Analysis:**\n\n` +
+      `• Category: **${titleCase(topCat)}**\n` +
+      `• Total Outflow: **${formatInr(topCatAmount)}**\n` +
+      `• Share of Total Expenses: **${topCatPct}%**\n\n` +
+      (topCatPct >= 50
+        ? 'Since this represents over half your expenses, trimming 10-20% here will have the highest immediate impact on your wealth building.'
+        : 'Maintain a steady tracking habit here to prevent category creep.')
+    );
+  }
+
+  return (
+    `**Kuberix Wealth Snapshot:**\n\n` +
+    `• **Income Recorded:** ${formatInr(totalIncome)}\n` +
+    `• **Total Expenses:** ${formatInr(totalExpenses)}\n` +
+    `• **Net Savings:** ${formatInr(netSavings)} (${savingsRate}% savings rate)\n` +
+    `• **Top Spending Center:** ${titleCase(topCat)} (${formatInr(topCatAmount)})\n\n` +
+    `You can ask me how to save ₹5,000 more, calculate your 50/30/20 split, or assess your emergency fund runway!`
+  );
+}
+
+export async function queryGeminiAdvisor(
+  userMessage: string,
+  conversationHistory: ChatTurn[],
+  metrics: AdvisorMetrics
+): Promise<{
+  reply: string;
+  source: string;
+  metrics_summary: { income: number; expenses: number; savings_rate: number };
+}> {
+  const apiKey = (process.env.GEMINI_API_KEY || '').trim();
+  const totalIncome = Number(metrics.total_income || 0);
+  const totalExpenses = Number(metrics.total_expenses || 0);
+  const netSavings = Math.max(0, totalIncome - totalExpenses);
+  const savingsRate = totalIncome > 0 ? Math.round((netSavings / totalIncome) * 1000) / 10 : 0;
+
+  const summary = {
+    income: totalIncome,
+    expenses: totalExpenses,
+    savings_rate: savingsRate,
+  };
+
+  if (!apiKey) {
+    return {
+      reply: generateFallbackFinancialAdvice(userMessage, metrics),
+      source: 'rules_engine',
+      metrics_summary: summary,
+    };
+  }
+
+  const systemInstruction =
+    'You are Kuberix AI Advisor, a knowledgeable, encouraging, and highly practical personal wealth and financial intelligence mentor. ' +
+    'You are embedded inside the Kuberix financial app.\n' +
+    'Guidelines:\n' +
+    '1. Always use Indian Rupee (₹) by default with clean formatting (e.g. ₹15,000).\n' +
+    "2. Directly incorporate the user's live financial data provided below into your answers.\n" +
+    '3. Provide actionable, concise advice. Use short paragraphs and clear bullet points.\n' +
+    '4. Tone is empowering, respectful, concise, and focused on building sustainable wealth.\n\n' +
+    `--- USER'S LIVE FINANCIAL CONTEXT ---\n` +
+    `• Monthly Income: ${formatInr(totalIncome)}\n` +
+    `• Monthly Expenses: ${formatInr(totalExpenses)}\n` +
+    `• Net Liquid Savings: ${formatInr(netSavings)} (Savings Rate: ${savingsRate}%)\n` +
+    `• Highest Expense Category: ${titleCase(metrics.top_category || 'None')} (${formatInr(metrics.top_category_amount || 0)})\n` +
+    `• Overall Monthly Budget Threshold: ${formatInr(metrics.overall_budget_limit || 35000)}\n` +
+    `• Category Breakdown: ${JSON.stringify(metrics.categories_breakdown || {})}\n` +
+    '------------------------------------';
+
+  const contents = conversationHistory
+    .slice(-6)
+    .filter((m) => (m.content || '').trim())
+    .map((m) => ({
+      role: m.role === 'user' ? 'user' : 'model',
+      parts: [{ text: m.content.trim() }],
+    }));
+
+  contents.push({
+    role: 'user',
+    parts: [{ text: userMessage }],
+  });
+
+  const body = {
+    contents,
+    systemInstruction: { parts: [{ text: systemInstruction }] },
+    generationConfig: {
+      temperature: 0.4,
+      maxOutputTokens: 700,
+    },
+  };
+
+  const modelsToTry = ['gemini-2.5-flash-lite', 'gemini-2.5-flash'];
+
+  for (const modelName of modelsToTry) {
+    try {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 8000);
+      const resp = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-goog-api-key': apiKey,
+          },
+          body: JSON.stringify(body),
+          signal: controller.signal,
+        }
+      );
+      clearTimeout(timeout);
+      if (resp.ok) {
+        const json = (await resp.json()) as {
+          candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+        };
+        const text = json.candidates?.[0]?.content?.parts?.[0]?.text;
+        if (text) {
+          return {
+            reply: text,
+            source: `gemini (${modelName})`,
+            metrics_summary: summary,
+          };
+        }
+      } else if (resp.status === 400 || resp.status === 401 || resp.status === 403) {
+        break;
+      }
+    } catch {
+      // Try next model or fall back to deterministic engine
+    }
+  }
+
+  return {
+    reply: generateFallbackFinancialAdvice(userMessage, metrics),
+    source: 'rules_engine',
+    metrics_summary: summary,
+  };
+}
