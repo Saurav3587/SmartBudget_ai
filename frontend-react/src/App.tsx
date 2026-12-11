@@ -1009,6 +1009,7 @@ export const App: React.FC = () => {
   };
 
   const restartAuth = () => {
+    clearAllAuthStorage();
     setPendingUser(null);
     setAuthSuccess(null);
     setAuthView('login');

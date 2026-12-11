@@ -118,7 +118,10 @@ export function AuthScreen(props: AuthScreenProps) {
   const splashTimerRef = useRef<number | null>(null);
   const countedRef = useRef(false);
   const onEnterRef = useRef(onEnter);
-  onEnterRef.current = onEnter;
+
+  useEffect(() => {
+    onEnterRef.current = onEnter;
+  }, [onEnter]);
 
   // Splash: 1.55s, tap to skip, replayable from the footer.
   useEffect(() => {

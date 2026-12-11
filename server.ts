@@ -1,34 +1,42 @@
 import 'dotenv/config';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import express from 'express';
 import type { NextFunction, Request, Response, RequestHandler } from 'express';
-import path from 'node:path';
-import rateLimit from 'express-rate-limit';
-import routes from './server/routes.ts';
+import { rateLimit } from 'express-rate-limit';
+import { createApiRouter } from './server/routes.ts';
 import { requireAuth, normalizePhone } from './server/security.ts';
-import { store, getStoreStatus, saveStoreNow } from './server/store.ts';
+import { closeStore, getStoreStatus, initStorePersistence, store } from './server/store.ts';
 
-const app = express();
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const FRONTEND_ROOT = path.resolve(__dirname, 'frontend-react');
+const DIST_PATH = path.resolve(FRONTEND_ROOT, 'dist');
 const IS_PROD = process.env.NODE_ENV === 'production';
 const PORT = Number(process.env.PORT || 3000);
 const HOST = process.env.HOST || '0.0.0.0';
-const DIST_PATH = path.join(process.cwd(), 'frontend-react', 'dist');
 
-function startServer(): void {
-  // Fail fast on a missing JWT secret in production (audit fix #3): without
-  // one, getJwtSecret() would throw on first use anyway, but failing at boot
-  // makes the misconfiguration obvious in the deploy log instead of at the
-  // first login attempt.
+function phoneMatches(storedPhone: string | null, normalizedInput: string | null): boolean {
+  if (!storedPhone || !normalizedInput) return false;
+  if (storedPhone === normalizedInput) return true;
+  const sDigits = storedPhone.replace(/\D/g, '');
+  const iDigits = normalizedInput.replace(/\D/g, '');
+  return sDigits.length >= 10 && iDigits.length >= 10 && sDigits.slice(-10) === iDigits.slice(-10);
+}
+
+export async function createConfiguredApp(options: { skipFrontend?: boolean } = {}): Promise<express.Express> {
   if (IS_PROD && !(process.env.SECRET_KEY || '').trim()) {
     throw new Error(
       'SECRET_KEY is not set. Set SECRET_KEY in production (Render generates one via render.yaml). Refusing to start without a JWT secret.',
     );
   }
 
+  await initStorePersistence();
+
+  const app = express();
   app.set('trust proxy', 1);
 
-  // Scoped CORS: allow local dev (Vite / Capacitor) and the deployed frontend.
-  // Origins come from ALLOWED_ORIGINS when set; keep backwards-compatible
-  // fallbacks when unset, and never return an error for missing origins.
   const envAllowedOrigins = (process.env.ALLOWED_ORIGINS || '')
     .split(',')
     .map((s) => s.trim())
@@ -37,6 +45,7 @@ function startServer(): void {
     .split(',')
     .map((s) => s.trim())
     .filter(Boolean);
+
   const allowedOrigins = new Set<string>([
     ...envAllowedOrigins,
     'http://localhost:5173',
@@ -61,6 +70,7 @@ function startServer(): void {
     'https://smartbudget-ai-9fjl.onrender.com',
   ]);
   const allowedSuffixes = [...envAllowedSuffixes, '.onrender.com', '.run.app'];
+
   app.use((req: Request, res: Response, next: NextFunction) => {
     const origin = req.headers.origin;
     let allowOrigin: string | undefined;
@@ -77,10 +87,10 @@ function startServer(): void {
       res.header('Access-Control-Allow-Credentials', 'true');
     }
     res.header('Vary', 'Origin');
-    res.header('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+    res.header('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS, HEAD');
     res.header(
       'Access-Control-Allow-Headers',
-      'Content-Type, Authorization, X-Requested-With, x-kuberix-demo, x-kuberix-client-id',
+      'Content-Type, Authorization, X-Requested-With, x-kuberix-client-id',
     );
     if (req.method === 'OPTIONS') {
       res.status(204).send();
@@ -90,57 +100,44 @@ function startServer(): void {
   });
 
   app.use(express.json({ limit: '16mb' }));
+  app.use(express.urlencoded({ extended: true, limit: '16mb' }));
 
-  // ---- Rate limiting (audit fix #3) ----
-  // express-rate-limit, per IP. Render sits behind one proxy and
-  // `trust proxy` is set to 1 above, so req.ip is the real client IP.
-  // Limits:
-  //   POST /api/auth/login:           5 attempts / 15 min per IP
-  //   POST /api/auth/register:        5 / 15 min per IP
-  //   POST /api/auth/forgot-password: 3 / 15 min per IP (+ 10 codes / account / day)
-  //   POST /api/auth/reset-password:  5 / 15 min per IP (+ 10 failed OTP
-  //                                   guesses / account / hour, across codes)
-  //   All /api/auth/*:               30 / 15 min per IP
   const loginLimiter = rateLimit({
     windowMs: 15 * 60 * 1000,
-    limit: 5,
+    limit: 10,
     standardHeaders: 'draft-7',
     legacyHeaders: false,
     message: { detail: 'Too many sign-in attempts. Please try again in 15 minutes.' },
   });
   const registerLimiter = rateLimit({
     windowMs: 15 * 60 * 1000,
-    limit: 5,
+    limit: 10,
     standardHeaders: 'draft-7',
     legacyHeaders: false,
     message: { detail: 'Too many accounts created from this address. Please try again in 15 minutes.' },
   });
   const forgotPasswordLimiter = rateLimit({
     windowMs: 15 * 60 * 1000,
-    limit: 3,
+    limit: 5,
     standardHeaders: 'draft-7',
     legacyHeaders: false,
     message: { detail: 'Too many reset-code requests. Please try again in 15 minutes.' },
   });
   const resetPasswordLimiter = rateLimit({
     windowMs: 15 * 60 * 1000,
-    limit: 5,
+    limit: 10,
     standardHeaders: 'draft-7',
     legacyHeaders: false,
     message: { detail: 'Too many reset attempts. Please try again in 15 minutes.' },
   });
   const authLimiter = rateLimit({
     windowMs: 15 * 60 * 1000,
-    limit: 30,
+    limit: 60,
     standardHeaders: 'draft-7',
     legacyHeaders: false,
     message: { detail: 'Too many requests. Please try again in a few minutes.' },
   });
 
-  // Per-account OTP budgeting: the per-code 5-attempt cap in routes.ts
-  // resets when a new code is issued, so an attacker could keep requesting
-  // fresh codes and guessing forever. Cap failed guesses per account across
-  // code generations (10/hour) and code requests (10/day).
   function findUserIdByIdentifier(identifier: string): string | null {
     const ident = (identifier || '').trim();
     if (!ident) return null;
@@ -149,7 +146,7 @@ function startServer(): void {
     }
     const norm = normalizePhone(ident);
     if (norm.error || !norm.value) return null;
-    return store.users.find((u) => u.phone === norm.value)?.user_id || null;
+    return store.users.find((u) => phoneMatches(u.phone, norm.value))?.user_id || null;
   }
 
   const otpAttemptBudget: RequestHandler = (req, res, next) => {
@@ -192,72 +189,81 @@ function startServer(): void {
   app.use('/api/auth/reset-password', resetPasswordLimiter, otpAttemptBudget);
   app.use('/api/auth', authLimiter);
 
-  // Advisor routes previously used optionalAuth, which silently granted a
-  // demo identity to unauthenticated callers (audit fix #3). They now
-  // require a valid token before the router is reached.
   app.use('/api/insights/advisor', requireAuth);
+  app.use('/api', createApiRouter());
 
-  app.use('/api', routes);
-
-  // Frontend: in production serve the built Vite app from frontend-react/dist.
-  // In dev, serve Vite's dev HTML entry.
-  if (IS_PROD) {
-    app.use(express.static(DIST_PATH, { maxAge: '1h', index: false }));
-    app.use((req: Request, res: Response, next: NextFunction) => {
-      if (req.path.startsWith('/api')) {
-        next();
-        return;
-      }
-      if (req.method !== 'GET' && req.method !== 'HEAD') {
-        next();
-        return;
-      }
-      res.sendFile(path.join(DIST_PATH, 'index.html'), (err) => {
-        if (err) next(err);
+  const viteEntryPath = path.resolve(FRONTEND_ROOT, 'node_modules/vite/dist/node/index.js');
+  if (!options.skipFrontend) {
+    if (!IS_PROD && fs.existsSync(viteEntryPath)) {
+      const { createServer: createViteServer } = await import(pathToFileURL(viteEntryPath).href);
+      const vite = await createViteServer({
+        root: FRONTEND_ROOT,
+        configFile: path.resolve(FRONTEND_ROOT, 'vite.config.ts'),
+        server: {
+          middlewareMode: true,
+          hmr: false,
+          allowedHosts: true,
+        },
+        appType: 'spa',
       });
-    });
-  } else {
-    app.get('*', async (req: Request, res: Response, next: NextFunction) => {
-      try {
-        const vite = await import('vite');
-        const server = await vite.createServer({
-          root: 'frontend-react',
-          server: { middlewareMode: true, hmr: false },
+      app.use(vite.middlewares);
+    } else if (fs.existsSync(DIST_PATH)) {
+      app.use(express.static(DIST_PATH, { maxAge: '1h', index: false }));
+      app.use((req: Request, res: Response, next: NextFunction) => {
+        if (req.path.startsWith('/api')) {
+          next();
+          return;
+        }
+        if (req.method !== 'GET' && req.method !== 'HEAD') {
+          next();
+          return;
+        }
+        res.sendFile(path.join(DIST_PATH, 'index.html'), (err) => {
+          if (err) next(err);
         });
-        app.use(server.middlewares);
-        next();
-      } catch (err) {
-        res.status(500).json({ detail: 'Frontend dev server unavailable' });
-      }
-    });
+      });
+    } else {
+      app.use((_req: Request, res: Response) => {
+        res.status(503).send('Frontend build not found. Run npm run build first.');
+      });
+    }
   }
 
-  app.listen(PORT, HOST, () => {
+  return app;
+}
+
+async function main(): Promise<void> {
+  const app = await createConfiguredApp();
+
+  const server = app.listen(PORT, HOST, () => {
     console.log(`Kuberix server listening on http://${HOST}:${PORT}`);
     const status = getStoreStatus();
-    if (status.enabled) {
-      console.log(
-        `Kuberix data store: file-backed (${status.file}) — ${status.users} users, ${status.transactions} transactions loaded`,
-      );
-      console.log(
-        'WARNING: Render free-tier filesystem is ephemeral — data survives restarts but not redeploys without a persistent disk or Postgres. See README "Data persistence".',
-      );
+    if (status.backend === 'tidb') {
+      console.log(`Kuberix store: ${status.reason} — ${status.users} users, ${status.transactions} transactions loaded`);
+    } else if (status.backend === 'file') {
+      console.log(`Kuberix store: file-backed (${status.target}) — ${status.users} users, ${status.transactions} transactions loaded`);
     } else {
-      console.log(`Kuberix data store: in-memory only (${status.reason}) — all data will be lost on restart`);
+      console.log(`Kuberix store: in-memory only (${status.reason})`);
     }
+  });
+
+  const shutdown = async () => {
+    server.close();
+    await closeStore();
+    process.exit(0);
+  };
+
+  process.once('SIGTERM', () => {
+    void shutdown();
+  });
+  process.once('SIGINT', () => {
+    void shutdown();
   });
 }
 
-// Graceful shutdown: flush the file-backed store before the process exits.
-// Render sends SIGTERM on spin-down/redeploy; this is what lets data
-// survive a graceful stop (audit fix #1).
-process.once('SIGTERM', () => {
-  saveStoreNow();
-  process.exit(0);
-});
-process.once('SIGINT', () => {
-  saveStoreNow();
-  process.exit(0);
-});
-
-startServer();
+if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
+  main().catch((err) => {
+    console.error('Failed to start Kuberix server:', err);
+    process.exit(1);
+  });
+}

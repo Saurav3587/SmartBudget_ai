@@ -1,127 +1,125 @@
-# SmartBudget AI — Kuberix
+# SmartBudget AI — Kuberix 🪙
 
-Kuberix is a personal finance and expense-tracking app: track income and expenses, see a monthly dashboard and analytics, get AI-powered insights, and manage a small investment watchlist/holdings list.
+**SmartBudget AI (Kuberix)** is a full-stack personal finance, automated UPI ledger, receipt scanner, and wealth management platform built with **React 19 + TypeScript + Chart.js**, a **Node.js + Express (TypeScript)** server, **TiDB Cloud Serverless (MySQL)** persistence, **Google Gemini** AI integration, **Brevo** transactional OTP email delivery, and a native **Capacitor 8 Android APK** (`Kuberix.apk`).
 
-**Live app:** https://smartbudget-ai-9fjl.onrender.com/
+- **Live Web App:** https://smartbudget-ai-9fjl.onrender.com/
+- **Android Build:** [`Kuberix.apk`](./Kuberix.apk)
+
+---
 
 ## Tech Stack
 
-| Layer | Tech |
+| Layer | Technology |
 |---|---|
-| Frontend | React 19 + TypeScript + Vite (`frontend-react/`), Capacitor for Android |
-| Backend | Node.js + Express (TypeScript via `tsx`), entry point `server.ts`, API in `server/` |
-| Auth | Email/phone + password (bcrypt), JWT (`kuberix_token`), Brevo OTP for password reset |
-| Data | File-backed JSON store (`server/store.ts`, `data/kuberix-data.json` in production) |
-| Deploy | Render web service (`render.yaml`) — one Node service that builds the frontend and serves it |
-| AI Advisor | Google Gemini (optional, `GEMINI_API_KEY`) |
+| Frontend / PWA | React 19 + TypeScript + Vite 8 (`frontend-react/`), Chart.js, PWA Service Worker (`public/sw.js`) |
+| Mobile (Android) | Capacitor 8 + `KuberixNotificationListenerService` (real-time UPI & bank SMS capture + 5-min dedup) |
+| Backend | Node.js 22 + Express 5 + TypeScript (`tsx`), entry point `server.ts`, API in `server/` |
+| Auth & Security | Email/phone + password (`bcryptjs`), JWT (`HS256`, 30-day `remember_me` support), Brevo 6-digit OTP reset, per-IP + per-account rate limiting |
+| Database | TiDB Cloud Serverless MySQL (`mysql2` over TLS `port 4000`), with JSON file (`data/kuberix-data.json`) and in-memory fallback |
+| AI & Imports | Google Gemini (`x-goog-api-key`) for financial chat, UPI/receipt OCR, and PDF/CSV/TXT statement parsing + deterministic fallback engine |
+| Market Data | Yahoo Finance quotes & symbol search |
+| Deploy | Render Node Web Service (`render.yaml`) |
+
+---
 
 ## Repository Layout
 
 ```text
 .
-├── server.ts                 # Express entry point (API + serves the built frontend)
+├── server.ts                         # Express 5 entrypoint (API + Vite dev / built frontend + TiDB init)
 ├── server/
-│   ├── routes.ts             # All /api endpoints
-│   ├── store.ts              # Data store (in-memory API + file persistence)
-│   ├── security.ts           # JWT, password hashing, auth guards
-│   ├── advisor.ts            # Gemini advisor + rules-based fallback advice
-│   ├── email.ts              # Brevo email sending (password-reset OTP)
-│   └── logic.test.ts         # Node unit tests
-├── frontend-react/           # React + Vite app (src/App.tsx is the main app)
-├── backend/
-│   └── .env.example          # Environment variable template
-└── render.yaml               # Render deploy configuration
+│   ├── routes.ts                     # All /api endpoints
+│   ├── store.ts                      # TiDB Cloud MySQL sync + JSON file / in-memory store
+│   ├── security.ts                   # JWT, bcryptjs password hashing, auth guards
+│   ├── advisor.ts                    # Gemini advisor + deterministic fallback rules engine
+│   ├── imports.ts                    # Gemini Vision receipt OCR & CSV/TXT/PDF statement parser
+│   ├── notifications.ts              # UPI & Bank SMS parser + 5-minute dual-alert deduplication
+│   ├── email.ts                      # Brevo transactional OTP emails
+│   └── logic.test.ts                 # Node unit + HTTP integration tests
+├── frontend-react/                   # React 19 + Vite + Capacitor 8 Android app
+│   ├── src/
+│   │   ├── App.tsx                   # Warm Paper Ledger workspace & views
+│   │   ├── components/AuthScreen.tsx # Sunset Peach authentication & OTP UI
+│   │   └── services/autoTrack.ts     # Native Android bridge & API origin resolver
+│   └── android/                      # Capacitor 8 native Android project
+├── Kuberix.apk                       # Built Android APK targeting https://smartbudget-ai-9fjl.onrender.com
+├── render.yaml                       # Render deployment blueprint
+└── .env.example                      # Environment variable template
 ```
+
+---
 
 ## Quick Start
 
 ### Prerequisites
+- **Node.js 20+** (`.nvmrc` pins Node `22`)
+- **npm**
 
-- Node.js 20+ (the repo pins 22 in `.nvmrc`)
-- npm
-
-### Run locally
-
+### Run Locally
 ```bash
-# Install dependencies (root + frontend workspace)
 npm install
-
-# Start the backend + frontend dev server on http://localhost:3000
-npm run dev
+cp .env.example .env   # Copy and configure SECRET_KEY, DATABASE_URL, GEMINI_API_KEY, BREVO_*
+npm run dev            # Runs Express API + Vite dev server on http://localhost:3000
 ```
 
-### Build
-
+### Build & Run Production
 ```bash
-# Build the frontend (tsc + vite build)
-npm run build
-
-# Start the production server (serves the built frontend + API)
-npm start
+npm run build          # Runs tsc -b && vite build -> frontend-react/dist
+npm start              # Cross-platform production server (cross-env NODE_ENV=production tsx server.ts)
 ```
 
-### Tests
-
+### Run Tests & Lint
 ```bash
-# Node's built-in test runner (server logic tests)
-node --test server/logic.test.ts
+npm test               # Runs server/logic.test.ts (unit + Express HTTP E2E tests)
+npm run lint           # Runs oxlint across frontend-react/src
 ```
 
-## Data persistence
+### Rebuild Android APK (`Kuberix.apk`)
+```bash
+cd frontend-react
+VITE_API_BASE_URL=https://smartbudget-ai-9fjl.onrender.com npm run build
+npx cap sync android
+cd android && ./gradlew assembleDebug
+```
 
-The server keeps users, incomes, expenses, watchlist, holdings, notifications, and password-reset OTPs in a store (`server/store.ts`). In production the store is persisted to a JSON file (`KUBERIX_DATA_FILE`, default `data/kuberix-data.json`): it is loaded on boot, auto-saved every 2 seconds when changed (atomic write via temp file + rename), and flushed on SIGTERM/SIGINT. Local development and tests keep the old in-memory-only behaviour unless `KUBERIX_DATA_FILE` is set.
-
-**Honest limitation: on Render's free tier the filesystem is ephemeral.** The file survives process restarts and graceful spin-downs, but **not redeploys** — a new deploy wipes the data file. For durable storage, use a Render Postgres database (paid) or a Render persistent disk and point the app at it; `DATABASE_URL` is reserved in `render.yaml` / `.env.example` for that future Postgres support. Do not treat the file store as a real database.
+---
 
 ## Configuration
 
-Copy `backend/.env.example` to `.env` and fill in values. The important ones:
+Create `.env` in the repository root (see [`.env.example`](./.env.example)):
 
 | Variable | Required | Notes |
 |---|---|---|
-| `SECRET_KEY` | Yes (production) | Long random string for JWT signing. The server refuses to start in production without it. Render generates one via `render.yaml`. |
-| `GEMINI_API_KEY` | No | Enables the Gemini-powered AI Advisor. Without it the advisor uses a rules-based fallback computed from your real ledger totals. |
-| `BREVO_API_KEY`, `BREVO_SENDER_EMAIL`, `BREVO_SENDER_NAME` | No | Enables forgot-password emails (Brevo, free tier 300 emails/day). Without them, password reset cannot send codes. |
-| `KUBERIX_DATA_FILE` | No | Path of the persisted ledger file (default `data/kuberix-data.json` in production). |
-| `KUBERIX_PERSIST` | No | Set to `0` to force in-memory-only mode. |
-| `DATABASE_URL` | No | Reserved for future Postgres support; not used yet. |
-| `ALLOWED_ORIGINS` | No | Comma-separated extra CORS origins. |
+| `DATABASE_URL` | Recommended | TiDB Cloud / MySQL URL (`mysql://...`). Loads and persists all 7 tables over TLS. Falls back to `KUBERIX_DATA_FILE` (`data/kuberix-data.json`) or RAM if unset. |
+| `SECRET_KEY` | Yes (production) | Long random string for JWT signing. Server refuses to start in production without it. |
+| `ACCESS_TOKEN_EXPIRE_MINUTES` | No | Default JWT lifetime (`60`). Logins with `remember_me: true` (including native Android) receive 30-day tokens. |
+| `GEMINI_API_KEY` | No | Enables Gemini financial advisor, UPI/receipt image OCR, and PDF bank statement parsing. |
+| `BREVO_API_KEY`, `BREVO_SENDER_EMAIL`, `BREVO_SENDER_NAME` | No | Enables 6-digit password-reset OTP emails via Brevo. |
+| `ALLOWED_ORIGINS` | No | Extra comma-separated CORS origins alongside localhost, Capacitor WebView, and `.onrender.com`. |
+
+---
 
 ## API Overview
 
-Base URL: `/api` (same origin as the frontend in production).
+Base URL: `/api`
 
 | Endpoint | Method | Auth | Description |
 |---|---|---|---|
-| `/api/health` | GET | — | Health check (`{"status":"ok"}`) |
-| `/api/auth/register` | POST | — | Create an account (email or phone + password) |
-| `/api/auth/login` | POST | — | Sign in, returns JWT |
+| `/api/health` | GET / HEAD | — | Health check (`{"status":"healthy","application":"Kuberix","version":"1.0.0"}`) |
+| `/api/auth/register` | POST | — | Create account (`201`, returns JWT) |
+| `/api/auth/login` | POST | — | Sign in with email or phone (`remember_me` issues 30-day JWT) |
 | `/api/auth/me` | GET | JWT | Current user profile |
-| `/api/auth/change-password` | POST | JWT | Change password |
-| `/api/auth/forgot-password` | POST | — | Request a 6-digit reset OTP by email |
-| `/api/auth/reset-password` | POST | — | Reset password with the OTP |
-| `/api/profile` | GET/PUT | JWT | View/update profile |
-| `/api/income`, `/api/expenses` | GET/POST | JWT | Add/list income and expenses |
-| `/api/transactions` | GET | JWT | Unified income + expense list |
-| `/api/dashboard`, `/api/analytics` | GET | JWT | Monthly totals, breakdowns, trends |
-| `/api/insights/advisor` | POST | JWT | AI Advisor chat (Gemini or rules-based fallback) |
-| `/api/holdings`, `/api/watchlist` | GET/POST | JWT | Investment holdings and watchlist |
-| `/api/market/search`, `/api/market/quote` | GET | JWT | Yahoo Finance market search/quotes |
-
-Auth endpoints are rate-limited (login 5/15 min per IP, register 5/15 min, forgot-password 3/15 min, reset-password 5/15 min, all `/api/auth/*` 30/15 min), and reset-password OTP guesses are additionally capped per account (10 failed guesses/hour across code generations, 10 codes/day).
-
-## Deployment
-
-The app deploys to Render from `render.yaml` as a single Node web service:
-
-1. `npm install && npm run build` — installs dependencies and builds the React frontend.
-2. `npm start` — runs the Express server with `tsx`, which serves the API and the built frontend from `frontend-react/dist`.
-3. `SECRET_KEY` is generated by Render (`generateValue`); `GEMINI_API_KEY` and Brevo variables are set manually in the Render dashboard (`sync: false`).
-
-The `frontend-react/dist/` build output is **not** committed — deployments build it fresh, so the served bundle always matches the current source.
-
-## Security notes
-
-- Passwords are hashed with bcrypt; JWTs are signed HS256 with `SECRET_KEY`.
-- There is no demo mode and no demo token: every data route requires a valid JWT. `ENABLE_DEMO_MODE` is accepted as a no-op for backwards compatibility only.
-- The AI Advisor never invents numbers: on failure it returns an honest error instead of fabricated advice.
+| `/api/auth/profile` | PUT | JWT | Update name, email, and phone |
+| `/api/auth/password` | PUT | JWT | Change password |
+| `/api/auth/profile-photo` | PUT / DELETE | JWT | Upload or remove base64 avatar |
+| `/api/auth/forgot-password` | POST | — | Request 6-digit OTP reset code via Brevo email |
+| `/api/auth/reset-password` | POST | — | Verify OTP and set new password |
+| `/api/income/` | GET / POST / DELETE | JWT | Manage income records |
+| `/api/expenses/` | GET / POST / PUT / DELETE | JWT | Manage expense records |
+| `/api/transactions/` | GET | JWT | Unified chronological income + expense ledger |
+| `/api/dashboard/`, `/api/analytics/` | GET | JWT | Monthly totals, category breakdowns, trends |
+| `/api/insights/`, `/api/insights/advisor/chat` | GET / POST | JWT | Insights & Gemini/rules-based AI financial advisor |
+| `/api/imports/scan-receipt`, `/parse-statement`, `/commit` | POST | JWT | Gemini Vision UPI scan, CSV/TXT/PDF parse, bulk import |
+| `/api/notifications/ingest`, `/logs` | POST / GET / DELETE | JWT | Android UPI/bank auto-track ingestion & 5-min deduplication |
+| `/api/holdings/`, `/api/watchlist/` | GET / POST / PUT / DELETE | JWT | Investment portfolio & watchlist |
+| `/api/market/search`, `/api/market/quote` | GET | JWT | Live Yahoo Finance asset search & quotes |

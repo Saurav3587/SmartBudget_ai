@@ -31,6 +31,10 @@ kuberix.db-wal
 # OS / editors
 .DS_Store
 Thumbs.db
+.vscode/
+cloudflared.exe
+*.exe
+~$*
 
 # Android build outputs (Capacitor)
 frontend-react/android/.gradle

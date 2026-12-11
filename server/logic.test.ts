@@ -1,8 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import type { AddressInfo } from 'node:net';
 import {
   createAccessToken,
   hashPassword,
+  hashResetOtp,
   normalizePhone,
   validatePasswordComplexity,
   verifyBearerToken,
@@ -11,7 +13,8 @@ import {
 import { categorizeNarration, normalizeDateStr, parseCsvStatementText } from './imports.ts';
 import { parseNotificationPayload, processAndIngestNotification } from './notifications.ts';
 import { generateFallbackFinancialAdvice } from './advisor.ts';
-import { InMemoryStore } from './store.ts';
+import { InMemoryStore, store } from './store.ts';
+import { createConfiguredApp } from '../server.ts';
 
 test('password complexity validation enforces 8-12 chars with letters, digits, and symbols', () => {
   assert.equal(validatePasswordComplexity('Abc123!@'), null);
@@ -21,19 +24,23 @@ test('password complexity validation enforces 8-12 chars with letters, digits, a
   assert.ok(validatePasswordComplexity('Abcdefg1'));
 });
 
-test('bcrypt password hashing and JWT verification round-trip', () => {
-  const hash = hashPassword('Kuber1x!');
-  assert.equal(verifyPassword('Kuber1x!', hash), true);
-  assert.equal(verifyPassword('Wrong123!', hash), false);
+test('bcrypt password hashing and JWT verification round-trip', async () => {
+  const hash = await hashPassword('Kuber1x!');
+  assert.equal(await verifyPassword('Kuber1x!', hash), true);
+  assert.equal(await verifyPassword('Wrong123!', hash), false);
 
   const token = createAccessToken({ sub: 'SB12345678', email: 'test@kuberix.app', phone: '9876543210' });
   const decoded = verifyBearerToken(token);
   assert.ok(decoded);
   assert.equal(decoded.user_id, 'SB12345678');
   assert.equal(decoded.email, 'test@kuberix.app');
+
+  const otpA = hashResetOtp('SBUSER1', '123456');
+  const otpB = hashResetOtp('SBUSER2', '123456');
+  assert.notEqual(otpA, otpB);
 });
 
-test('phone normalization accepts valid Indian numbers and rejects invalid ones', () => {
+test('phone normalization accepts valid numbers and rejects invalid ones', () => {
   assert.equal(normalizePhone('+91 98765-43210').value, '+919876543210');
   assert.ok(normalizePhone('12345').error);
 });
@@ -64,11 +71,9 @@ test('notification auto-track parses UPI alerts and deduplicates dual SMS + UPI 
   const db = new InMemoryStore();
   const baseTime = Date.parse('2026-04-01T10:00:00Z');
 
-  // Noise OTP should be ignored
   const otp = parseNotificationPayload('com.google.android.apps.messaging', 'Messages', 'HDFC', 'Your OTP is 458912 for Rs 500. Do not share.');
   assert.equal(otp.should_record, false);
 
-  // First alert from PhonePe
   const first = processAndIngestNotification(
     db,
     'SBUSER001',
@@ -83,7 +88,6 @@ test('notification auto-track parses UPI alerts and deduplicates dual SMS + UPI 
   assert.equal(db.expenses[0].amount, 450);
   assert.equal(db.expenses[0].category, 'food');
 
-  // Matching bank SMS alert 30 seconds later should deduplicate instead of double-counting
   const second = processAndIngestNotification(
     db,
     'SBUSER001',
@@ -108,4 +112,66 @@ test('fallback financial advisor calculates actionable metrics from live totals'
   });
   assert.match(reply, /Food/);
   assert.match(reply, /62\.5%/);
+});
+
+test('express server handles health, Capacitor CORS, remember_me auth, and user isolation', async () => {
+  process.env.KUBERIX_PERSIST = '0';
+  store.reset();
+
+  const app = await createConfiguredApp({ skipFrontend: true });
+  const server = app.listen(0, '127.0.0.1');
+  await new Promise<void>((resolve) => server.once('listening', () => resolve()));
+  try {
+    const port = (server.address() as AddressInfo).port;
+    const base = `http://127.0.0.1:${port}`;
+
+    const healthGet = await fetch(`${base}/api/health`);
+    assert.equal(healthGet.status, 200);
+    assert.equal((await healthGet.json()).status, 'healthy');
+
+    const healthHead = await fetch(`${base}/api/health`, { method: 'HEAD' });
+    assert.equal(healthHead.status, 200);
+
+    const cors = await fetch(`${base}/api/auth/login`, {
+      method: 'OPTIONS',
+      headers: { Origin: 'https://localhost', 'Access-Control-Request-Method': 'POST' },
+    });
+    assert.equal(cors.status, 204);
+    assert.equal(cors.headers.get('access-control-allow-origin'), 'https://localhost');
+
+    const reg = await fetch(`${base}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Kuberix Test',
+        email: 'e2e@example.com',
+        phone: '+919876500111',
+        password: 'Test@1234',
+      }),
+    });
+    assert.equal(reg.status, 201);
+
+    const longLogin = await fetch(`${base}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ identifier: '9876500111', password: 'Test@1234', remember_me: true }),
+    });
+    assert.equal(longLogin.status, 200);
+    const { access_token: token } = (await longLogin.json()) as { access_token: string };
+
+    const addExp = await fetch(`${base}/api/expenses/`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ category: 'food', amount: 180, description: 'Lunch' }),
+    });
+    assert.equal(addExp.status, 200);
+
+    const dash = await fetch(`${base}/api/dashboard/`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    assert.equal(dash.status, 200);
+    assert.equal((await dash.json()).total_expenses, 180);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
 });

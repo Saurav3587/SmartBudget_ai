@@ -4,6 +4,7 @@ import type { Request, Response } from 'express';
 import {
   isInDateRange,
   parseMonthRange,
+  saveStoreNow,
   store,
   toPublicUser,
   type UserRecord,
@@ -38,6 +39,14 @@ function maskEmail(email: string): string {
   return `${prefix}***@${domain}`;
 }
 
+function phoneMatches(storedPhone: string | null, normalizedInput: string | null): boolean {
+  if (!storedPhone || !normalizedInput) return false;
+  if (storedPhone === normalizedInput) return true;
+  const sDigits = storedPhone.replace(/\D/g, '');
+  const iDigits = normalizedInput.replace(/\D/g, '');
+  return sDigits.length >= 10 && iDigits.length >= 10 && sDigits.slice(-10) === iDigits.slice(-10);
+}
+
 function findUserByIdentifier(identifier: string): { user: UserRecord | null; error?: string } {
   const ident = (identifier || '').trim();
   if (!ident) {
@@ -50,7 +59,7 @@ function findUserByIdentifier(identifier: string): { user: UserRecord | null; er
   const norm = normalizePhone(ident);
   if (norm.error) return { user: null, error: norm.error };
   if (!norm.value) return { user: null };
-  return { user: store.users.find((u) => u.phone === norm.value) || null };
+  return { user: store.users.find((u) => phoneMatches(u.phone, norm.value)) || null };
 }
 
 function safePositiveNumber(val: unknown): number | null {
@@ -77,7 +86,7 @@ export function createApiRouter(): Router {
   // =========================================================
   // AUTH ROUTES
   // =========================================================
-  router.post('/auth/register', (req: Request, res: Response) => {
+  router.post('/auth/register', async (req: Request, res: Response) => {
     const body = req.body || {};
     const name = String(body.name || '').trim();
     const emailRaw = String(body.email || '').trim().toLowerCase();
@@ -107,7 +116,7 @@ export function createApiRouter(): Router {
       res.status(400).json({ detail: 'Email is already registered' });
       return;
     }
-    if (store.users.some((u) => u.phone === phoneNorm.value)) {
+    if (store.users.some((u) => phoneMatches(u.phone, phoneNorm.value))) {
       res.status(400).json({ detail: 'Phone number is already registered' });
       return;
     }
@@ -123,11 +132,12 @@ export function createApiRouter(): Router {
       name,
       email: emailRaw,
       phone: phoneNorm.value,
-      password_hash: hashPassword(password),
+      password_hash: await hashPassword(password),
       profile_photo: null,
       created_at: new Date().toISOString(),
     };
     store.users.push(newUser);
+    await saveStoreNow();
 
     const token = createAccessToken({
       sub: newUser.user_id,
@@ -142,7 +152,7 @@ export function createApiRouter(): Router {
     });
   });
 
-  router.post('/auth/login', (req: Request, res: Response) => {
+  router.post('/auth/login', async (req: Request, res: Response) => {
     const body = req.body || {};
     const password = String(body.password || '');
     const rememberMe = Boolean(body.remember_me);
@@ -157,7 +167,7 @@ export function createApiRouter(): Router {
         res.status(400).json({ detail: norm.error });
         return;
       }
-      user = store.users.find((u) => u.phone === norm.value) || null;
+      user = store.users.find((u) => phoneMatches(u.phone, norm.value)) || null;
     } else if (body.identifier) {
       const found = findUserByIdentifier(String(body.identifier));
       if (found.error) {
@@ -170,7 +180,7 @@ export function createApiRouter(): Router {
       return;
     }
 
-    if (!user || !verifyPassword(password, user.password_hash)) {
+    if (!user || !(await verifyPassword(password, user.password_hash))) {
       res.status(401).json({ detail: 'Invalid credentials' });
       return;
     }
@@ -201,7 +211,7 @@ export function createApiRouter(): Router {
     res.json(toPublicUser(user));
   });
 
-  router.put('/auth/profile', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+  router.put('/auth/profile', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
     if (req.currentUser?.is_demo) {
       res.status(401).json({ detail: 'Authentication required' });
       return;
@@ -233,7 +243,7 @@ export function createApiRouter(): Router {
       res.status(400).json({ detail: 'Email is already registered to another account' });
       return;
     }
-    if (store.users.some((u) => u.phone === phoneNorm.value && u.user_id !== user.user_id)) {
+    if (store.users.some((u) => phoneMatches(u.phone, phoneNorm.value) && u.user_id !== user.user_id)) {
       res.status(400).json({ detail: 'Phone number is already registered to another account' });
       return;
     }
@@ -241,10 +251,11 @@ export function createApiRouter(): Router {
     user.name = name;
     user.email = email;
     user.phone = phoneNorm.value;
+    await saveStoreNow();
     res.json(toPublicUser(user));
   });
 
-  router.put('/auth/password', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+  router.put('/auth/password', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
     if (req.currentUser?.is_demo) {
       res.status(401).json({ detail: 'Authentication required' });
       return;
@@ -256,7 +267,7 @@ export function createApiRouter(): Router {
     }
     const currentPassword = String(req.body?.current_password || '');
     const newPassword = String(req.body?.new_password || '');
-    if (!verifyPassword(currentPassword, user.password_hash)) {
+    if (!(await verifyPassword(currentPassword, user.password_hash))) {
       res.status(400).json({ detail: 'Current password is incorrect' });
       return;
     }
@@ -265,11 +276,12 @@ export function createApiRouter(): Router {
       res.status(422).json({ detail: pwErr });
       return;
     }
-    user.password_hash = hashPassword(newPassword);
+    user.password_hash = await hashPassword(newPassword);
+    await saveStoreNow();
     res.json({ message: 'Password updated successfully' });
   });
 
-  router.put('/auth/profile-photo', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+  router.put('/auth/profile-photo', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
     if (req.currentUser?.is_demo) {
       res.status(401).json({ detail: 'Authentication required' });
       return;
@@ -282,6 +294,7 @@ export function createApiRouter(): Router {
     const raw = req.body?.profile_photo;
     if (raw === null || raw === undefined || String(raw).trim() === '') {
       user.profile_photo = null;
+      await saveStoreNow();
       res.json(toPublicUser(user));
       return;
     }
@@ -294,10 +307,11 @@ export function createApiRouter(): Router {
       return;
     }
     user.profile_photo = cleaned;
+    await saveStoreNow();
     res.json(toPublicUser(user));
   });
 
-  router.delete('/auth/profile-photo', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+  router.delete('/auth/profile-photo', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
     if (req.currentUser?.is_demo) {
       res.status(401).json({ detail: 'Authentication required' });
       return;
@@ -308,6 +322,7 @@ export function createApiRouter(): Router {
       return;
     }
     user.profile_photo = null;
+    await saveStoreNow();
     res.json(toPublicUser(user));
   });
 
@@ -367,6 +382,7 @@ export function createApiRouter(): Router {
       expires_at: new Date(nowMs + 10 * 60 * 1000).toISOString(),
       created_at: new Date(nowMs).toISOString(),
     });
+    await saveStoreNow();
 
     res.json({
       message: `6-digit reset code sent to ${maskEmail(user.email)}`,
@@ -375,7 +391,7 @@ export function createApiRouter(): Router {
     });
   });
 
-  router.post('/auth/reset-password', (req: Request, res: Response) => {
+  router.post('/auth/reset-password', async (req: Request, res: Response) => {
     const found = findUserByIdentifier(String(req.body?.identifier || ''));
     if (found.error) {
       res.status(400).json({ detail: found.error });
@@ -409,12 +425,14 @@ export function createApiRouter(): Router {
 
     if (Date.now() > new Date(otpRow.expires_at).getTime()) {
       otpRow.used = true;
+      await saveStoreNow();
       res.status(400).json({ detail: 'Reset code has expired. Please request a new one.' });
       return;
     }
 
     if (otpRow.attempts >= 5) {
       otpRow.used = true;
+      await saveStoreNow();
       res.status(400).json({ detail: 'Too many incorrect attempts. Please request a new reset code.' });
       return;
     }
@@ -427,6 +445,7 @@ export function createApiRouter(): Router {
     if (!match) {
       otpRow.attempts += 1;
       if (otpRow.attempts >= 5) otpRow.used = true;
+      await saveStoreNow();
       const remaining = Math.max(0, 5 - otpRow.attempts);
       res.status(400).json({
         detail:
@@ -437,12 +456,13 @@ export function createApiRouter(): Router {
       return;
     }
 
-    user.password_hash = hashPassword(newPassword);
+    user.password_hash = await hashPassword(newPassword);
     store.passwordResetOtps
       .filter((o) => o.user_id === user.user_id && !o.used)
       .forEach((o) => {
         o.used = true;
       });
+    await saveStoreNow();
 
     res.json({ message: 'Password reset successfully. You can now sign in.' });
   });
@@ -450,7 +470,7 @@ export function createApiRouter(): Router {
   // =========================================================
   // INCOME ROUTES
   // =========================================================
-  router.post(['/income', '/income/'], requireAuth, (req: AuthenticatedRequest, res: Response) => {
+  router.post(['/income', '/income/'], requireAuth, async (req: AuthenticatedRequest, res: Response) => {
     const amount = safePositiveNumber(req.body?.amount);
     if (!amount) {
       res.status(422).json({ detail: 'Amount must be greater than 0' });
@@ -465,6 +485,7 @@ export function createApiRouter(): Router {
       created_at: new Date().toISOString(),
     };
     store.incomes.push(record);
+    await saveStoreNow();
     res.json(record);
   });
 
@@ -476,7 +497,7 @@ export function createApiRouter(): Router {
     res.json(items);
   });
 
-  router.delete('/income/:id', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+  router.delete('/income/:id', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
     const id = Number(req.params.id);
     const idx = store.incomes.findIndex(
       (i) => i.id === id && i.user_id === req.currentUser!.user_id
@@ -486,13 +507,14 @@ export function createApiRouter(): Router {
       return;
     }
     store.incomes.splice(idx, 1);
+    await saveStoreNow();
     res.json({ message: 'Income deleted successfully' });
   });
 
   // =========================================================
   // EXPENSE ROUTES
   // =========================================================
-  router.post(['/expenses', '/expenses/'], requireAuth, (req: AuthenticatedRequest, res: Response) => {
+  router.post(['/expenses', '/expenses/'], requireAuth, async (req: AuthenticatedRequest, res: Response) => {
     const amount = safePositiveNumber(req.body?.amount);
     if (!amount) {
       res.status(422).json({ detail: 'Amount must be greater than 0' });
@@ -515,6 +537,7 @@ export function createApiRouter(): Router {
       created_at: new Date().toISOString(),
     };
     store.expenses.push(record);
+    await saveStoreNow();
     res.json(record);
   });
 
@@ -526,7 +549,7 @@ export function createApiRouter(): Router {
     res.json(items);
   });
 
-  router.put('/expenses/:id', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+  router.put('/expenses/:id', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
     const id = Number(req.params.id);
     const expense = store.expenses.find(
       (e) => e.id === id && e.user_id === req.currentUser!.user_id
@@ -554,10 +577,11 @@ export function createApiRouter(): Router {
     if (req.body?.description !== undefined) {
       expense.description = req.body.description ? String(req.body.description).trim().slice(0, 255) || null : null;
     }
+    await saveStoreNow();
     res.json(expense);
   });
 
-  router.delete('/expenses/:id', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+  router.delete('/expenses/:id', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
     const id = Number(req.params.id);
     const idx = store.expenses.findIndex(
       (e) => e.id === id && e.user_id === req.currentUser!.user_id
@@ -567,6 +591,7 @@ export function createApiRouter(): Router {
       return;
     }
     store.expenses.splice(idx, 1);
+    await saveStoreNow();
     res.json({ message: 'Expense deleted successfully' });
   });
 
@@ -769,7 +794,7 @@ export function createApiRouter(): Router {
   const advisorHandler = async (req: AuthenticatedRequest, res: Response) => {
     const body = req.body || {};
     const userId = req.currentUser?.user_id || '';
-    const isDemo = Boolean(req.currentUser?.is_demo) || userId.startsWith('demo_') || userId.startsWith('KB8');
+    const isDemo = Boolean(req.currentUser?.is_demo);
 
     const clientCtx = body.client_financial_context || {};
     let totalIncome = Number(clientCtx.total_income ?? body.total_income ?? 0);
@@ -873,7 +898,7 @@ export function createApiRouter(): Router {
     }
   });
 
-  router.post('/imports/commit', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+  router.post('/imports/commit', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
     if (req.currentUser?.is_demo) {
       res.status(401).json({ detail: 'Authentication required' });
       return;
@@ -920,6 +945,8 @@ export function createApiRouter(): Router {
       }
     }
 
+    await saveStoreNow();
+
     res.json({
       imported_count: incomeCount + expenseCount,
       income_count: incomeCount,
@@ -931,7 +958,7 @@ export function createApiRouter(): Router {
   // =========================================================
   // AUTO-TRACK NOTIFICATIONS
   // =========================================================
-  router.post('/notifications/ingest', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+  router.post('/notifications/ingest', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
     if (req.currentUser?.is_demo) {
       res.status(401).json({ detail: 'Please sign in to your account to use Auto-Track Notifications' });
       return;
@@ -949,6 +976,7 @@ export function createApiRouter(): Router {
       String(req.body?.title || '').slice(0, 255),
       text
     );
+    await saveStoreNow();
     res.json(result);
   });
 
@@ -992,7 +1020,7 @@ export function createApiRouter(): Router {
     });
   });
 
-  router.delete('/notifications/logs/:captureId', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+  router.delete('/notifications/logs/:captureId', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
     if (req.currentUser?.is_demo) {
       res.status(401).json({ detail: 'Please sign in to your account to use Auto-Track Notifications' });
       return;
@@ -1027,6 +1055,7 @@ export function createApiRouter(): Router {
     }
 
     store.notifications = store.notifications.filter((n) => !(n.id === captureId && n.user_id === userId));
+    await saveStoreNow();
     res.json({
       message: deletedTx
         ? 'Captured notification and linked transaction removed'
@@ -1045,7 +1074,7 @@ export function createApiRouter(): Router {
     res.json(items);
   });
 
-  router.post(['/holdings', '/holdings/'], requireAuth, (req: AuthenticatedRequest, res: Response) => {
+  router.post(['/holdings', '/holdings/'], requireAuth, async (req: AuthenticatedRequest, res: Response) => {
     const userId = req.currentUser!.user_id;
     const symbol = String(req.body?.asset_symbol || '').trim().toUpperCase();
     const name = String(req.body?.asset_name || '').trim();
@@ -1080,10 +1109,11 @@ export function createApiRouter(): Router {
       created_at: new Date().toISOString(),
     };
     store.holdings.push(record);
+    await saveStoreNow();
     res.status(201).json(record);
   });
 
-  router.put('/holdings/:id', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+  router.put('/holdings/:id', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
     const id = Number(req.params.id);
     const existing = store.holdings.find(
       (h) => h.id === id && h.user_id === req.currentUser!.user_id
@@ -1108,10 +1138,11 @@ export function createApiRouter(): Router {
       }
       existing.average_buy_price = p;
     }
+    await saveStoreNow();
     res.json(existing);
   });
 
-  router.delete('/holdings/:id', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+  router.delete('/holdings/:id', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
     const id = Number(req.params.id);
     const idx = store.holdings.findIndex(
       (h) => h.id === id && h.user_id === req.currentUser!.user_id
@@ -1121,6 +1152,7 @@ export function createApiRouter(): Router {
       return;
     }
     store.holdings.splice(idx, 1);
+    await saveStoreNow();
     res.json({ message: 'Holding removed successfully' });
   });
 
@@ -1131,7 +1163,7 @@ export function createApiRouter(): Router {
     res.json(items);
   });
 
-  router.post(['/watchlist', '/watchlist/'], requireAuth, (req: AuthenticatedRequest, res: Response) => {
+  router.post(['/watchlist', '/watchlist/'], requireAuth, async (req: AuthenticatedRequest, res: Response) => {
     const userId = req.currentUser!.user_id;
     const assetName = String(req.body?.asset_name || '').trim();
     const assetType = String(req.body?.asset_type || '').trim();
@@ -1156,10 +1188,11 @@ export function createApiRouter(): Router {
       created_at: new Date().toISOString(),
     };
     store.watchlist.push(item);
+    await saveStoreNow();
     res.json({ message: 'Asset added to watchlist', item });
   });
 
-  router.delete('/watchlist/:id', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+  router.delete('/watchlist/:id', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
     const id = Number(req.params.id);
     const idx = store.watchlist.findIndex(
       (w) => w.id === id && w.user_id === req.currentUser!.user_id
@@ -1169,6 +1202,7 @@ export function createApiRouter(): Router {
       return;
     }
     store.watchlist.splice(idx, 1);
+    await saveStoreNow();
     res.json({ message: 'Asset removed from watchlist' });
   });
 
@@ -1284,3 +1318,5 @@ export function createApiRouter(): Router {
 
   return router;
 }
+
+export default createApiRouter;
