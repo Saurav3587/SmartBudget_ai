@@ -67,7 +67,7 @@ export async function createConfiguredApp(options: { skipFrontend?: boolean } = 
     'ionic://localhost',
     'http://localhost',
     'https://localhost',
-    'https://smartbudget-ai-9fjl.onrender.com',
+    'https://smartbudget-ai-c8sf.onrender.com',
   ]);
   const allowedSuffixes = [...envAllowedSuffixes, '.onrender.com', '.run.app'];
 

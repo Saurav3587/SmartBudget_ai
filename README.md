@@ -2,7 +2,7 @@
 
 **SmartBudget AI (Kuberix)** is a full-stack personal finance, automated UPI ledger, receipt scanner, and wealth management platform built with **React 19 + TypeScript + Chart.js**, a **Node.js + Express (TypeScript)** server, **TiDB Cloud Serverless (MySQL)** persistence, **Google Gemini** AI integration, **Brevo** transactional OTP email delivery, and a native **Capacitor 8 Android APK** (`Kuberix.apk`).
 
-- **Live Web App:** https://smartbudget-ai-9fjl.onrender.com/
+- **Live Web App:** https://smartbudget-ai-c8sf.onrender.com/
 - **Android Build:** [`Kuberix.apk`](./Kuberix.apk)
 
 ---
@@ -42,7 +42,7 @@
 │   │   ├── components/AuthScreen.tsx # Sunset Peach authentication & OTP UI
 │   │   └── services/autoTrack.ts     # Native Android bridge & API origin resolver
 │   └── android/                      # Capacitor 8 native Android project
-├── Kuberix.apk                       # Built Android APK targeting https://smartbudget-ai-9fjl.onrender.com
+├── Kuberix.apk                       # Built Android APK targeting https://smartbudget-ai-c8sf.onrender.com
 ├── render.yaml                       # Render deployment blueprint
 └── .env.example                      # Environment variable template
 ```
@@ -77,7 +77,7 @@ npm run lint           # Runs oxlint across frontend-react/src
 ### Rebuild Android APK (`Kuberix.apk`)
 ```bash
 cd frontend-react
-VITE_API_BASE_URL=https://smartbudget-ai-9fjl.onrender.com npm run build
+VITE_API_BASE_URL=https://smartbudget-ai-c8sf.onrender.com npm run build
 npx cap sync android
 cd android && ./gradlew assembleDebug
 ```
