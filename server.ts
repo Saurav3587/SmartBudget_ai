@@ -99,8 +99,23 @@ export async function createConfiguredApp(options: { skipFrontend?: boolean } = 
     next();
   });
 
-  app.use(express.json({ limit: '16mb' }));
-  app.use(express.urlencoded({ extended: true, limit: '16mb' }));
+  const smallJsonParser = express.json({ limit: '100kb' });
+  const largeJsonParser = express.json({ limit: '16mb' });
+  const photoJsonParser = express.json({ limit: '2mb' });
+  const smallUrlParser = express.urlencoded({ extended: true, limit: '100kb' });
+
+  app.use((req: Request, res: Response, next: NextFunction) => {
+    if (req.path === '/api/imports/scan-receipt' || req.path === '/api/imports/parse-statement') {
+      largeJsonParser(req, res, next);
+      return;
+    }
+    if (req.path === '/api/auth/profile-photo') {
+      photoJsonParser(req, res, next);
+      return;
+    }
+    smallJsonParser(req, res, next);
+  });
+  app.use(smallUrlParser);
 
   const loginLimiter = rateLimit({
     windowMs: 15 * 60 * 1000,
@@ -136,6 +151,27 @@ export async function createConfiguredApp(options: { skipFrontend?: boolean } = 
     standardHeaders: 'draft-7',
     legacyHeaders: false,
     message: { detail: 'Too many requests. Please try again in a few minutes.' },
+  });
+  const aiLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000,
+    limit: 25,
+    standardHeaders: 'draft-7',
+    legacyHeaders: false,
+    message: { detail: 'AI & OCR quota temporarily reached. Please wait a few minutes before retrying.' },
+  });
+  const marketLimiter = rateLimit({
+    windowMs: 5 * 60 * 1000,
+    limit: 60,
+    standardHeaders: 'draft-7',
+    legacyHeaders: false,
+    message: { detail: 'Market lookup rate limit reached. Please wait a moment.' },
+  });
+  const writeLimiter = rateLimit({
+    windowMs: 5 * 60 * 1000,
+    limit: 120,
+    standardHeaders: 'draft-7',
+    legacyHeaders: false,
+    message: { detail: 'Too many write requests. Please slow down and try again shortly.' },
   });
 
   function findUserIdByIdentifier(identifier: string): string | null {
@@ -189,7 +225,17 @@ export async function createConfiguredApp(options: { skipFrontend?: boolean } = 
   app.use('/api/auth/reset-password', resetPasswordLimiter, otpAttemptBudget);
   app.use('/api/auth', authLimiter);
 
-  app.use('/api/insights/advisor', requireAuth);
+  app.use('/api/insights/advisor', requireAuth, aiLimiter);
+  app.use('/api/imports/scan-receipt', aiLimiter);
+  app.use('/api/imports/parse-statement', aiLimiter);
+  app.use('/api/market', marketLimiter);
+  app.use('/api/income', writeLimiter);
+  app.use('/api/expenses', writeLimiter);
+  app.use('/api/holdings', writeLimiter);
+  app.use('/api/watchlist', writeLimiter);
+  app.use('/api/imports/commit', writeLimiter);
+  app.use('/api/notifications/ingest', writeLimiter);
+
   app.use('/api', createApiRouter());
 
   const viteEntryPath = path.resolve(FRONTEND_ROOT, 'node_modules/vite/dist/node/index.js');
@@ -228,6 +274,19 @@ export async function createConfiguredApp(options: { skipFrontend?: boolean } = 
       });
     }
   }
+
+  app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
+    const statusErr = err as { status?: number; type?: string } | null;
+    if (statusErr?.type === 'entity.too.large' || statusErr?.status === 413) {
+      res.status(413).json({ detail: 'Request payload is too large' });
+      return;
+    }
+    if (statusErr instanceof SyntaxError || statusErr?.type === 'entity.parse.failed') {
+      res.status(400).json({ detail: 'Invalid JSON request body' });
+      return;
+    }
+    next(err);
+  });
 
   return app;
 }

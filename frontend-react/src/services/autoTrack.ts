@@ -40,36 +40,62 @@ export function isAndroidNative(): boolean {
   return Capacitor.isNativePlatform() && Capacitor.getPlatform() === 'android';
 }
 
+export function isAllowedCustomServerUrl(raw: string): boolean {
+  const trimmed = raw.trim().replace(/\/+$/, '');
+  if (!trimmed) return false;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'https:') return true;
+    if (parsed.protocol === 'http:') {
+      const host = parsed.hostname.toLowerCase();
+      return host === 'localhost' || host === '127.0.0.1' || host === '10.0.2.2' || host.startsWith('192.168.');
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 export function getSavedServerUrl(): string {
   if (typeof window === 'undefined') return ENV_API_BASE_URL;
+  if (!isAndroidNative()) {
+    try {
+      localStorage.removeItem(STORAGE_SERVER_URL);
+    } catch {
+      // Ignore storage access errors
+    }
+    return '';
+  }
+  if (ENV_API_BASE_URL) return ENV_API_BASE_URL;
   const saved = (localStorage.getItem(STORAGE_SERVER_URL) || '').trim().replace(/\/+$/, '');
-  if (saved) return saved;
-  if (Capacitor.isNativePlatform() && ENV_API_BASE_URL) return ENV_API_BASE_URL;
-  return '';
+  return isAllowedCustomServerUrl(saved) ? saved : '';
 }
 
 export function setSavedServerUrl(url: string): string {
+  if (!isAndroidNative() || ENV_API_BASE_URL) {
+    return getEffectiveApiOrigin();
+  }
   const normalized = url.trim().replace(/\/+$/, '');
   if (typeof window !== 'undefined') {
-    if (normalized && normalized !== ENV_API_BASE_URL) {
+    if (normalized && isAllowedCustomServerUrl(normalized)) {
       localStorage.setItem(STORAGE_SERVER_URL, normalized);
-    } else {
-      localStorage.removeItem(STORAGE_SERVER_URL);
+      return normalized;
     }
+    localStorage.removeItem(STORAGE_SERVER_URL);
   }
-  return normalized || (Capacitor.isNativePlatform() ? ENV_API_BASE_URL : '');
+  return '';
 }
 
 export function getEffectiveApiOrigin(override?: string): string {
+  if (!isAndroidNative()) {
+    if (typeof window !== 'undefined' && window.location.protocol.startsWith('http')) {
+      return window.location.origin.replace(/\/+$/, '');
+    }
+    return '';
+  }
+  if (ENV_API_BASE_URL) return ENV_API_BASE_URL;
   const candidate = (override ?? getSavedServerUrl()).trim().replace(/\/+$/, '');
-  if (candidate) return candidate;
-  if (typeof window !== 'undefined' && !Capacitor.isNativePlatform() && window.location.protocol.startsWith('http')) {
-    return window.location.origin.replace(/\/+$/, '');
-  }
-  if (Capacitor.isNativePlatform() && ENV_API_BASE_URL) {
-    return ENV_API_BASE_URL;
-  }
-  return '';
+  return isAllowedCustomServerUrl(candidate) ? candidate : '';
 }
 
 export function getAutoTrackEnabledPref(): boolean {
@@ -92,7 +118,7 @@ export function installApiBaseInterceptor(): void {
   if (!originalFetch) return;
 
   const wrappedFetch: typeof window.fetch = (input: RequestInfo | URL, init?: RequestInit) => {
-    const base = getSavedServerUrl();
+    const base = isAndroidNative() ? getSavedServerUrl() : '';
     if (base && typeof input === 'string' && input.startsWith('/api/')) {
       return originalFetch(`${base}${input}`, init);
     }

@@ -1,5 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 import type { AddressInfo } from 'node:net';
 import {
   createAccessToken,
@@ -276,7 +280,138 @@ test('express server handles health, Capacitor CORS, remember_me auth, and user 
       headers: { Authorization: `Bearer ${rotatedToken}` },
     });
     assert.equal(revokedAfterReset.status, 401);
+
+    // Ghost JWT (user_id absent from store) must be rejected on all protected routes
+    const ghostToken = createAccessToken({ sub: 'SBGHOST99', email: 'ghost@example.com' });
+    const ghostTx = await fetch(`${base}/api/transactions/`, {
+      headers: { Authorization: `Bearer ${ghostToken}` },
+    });
+    assert.equal(ghostTx.status, 401);
+
+    // Changing email/phone via PUT /auth/profile requires current_password and rotates JWT
+    const noPwProfile = await fetch(`${base}/api/auth/profile`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({
+        name: 'Kuberix Test',
+        email: 'hijacked@example.com',
+        phone: '+919876500111',
+      }),
+    });
+    assert.equal(noPwProfile.status, 400);
+
+    const wrongPwProfile = await fetch(`${base}/api/auth/profile`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({
+        name: 'Kuberix Test',
+        email: 'hijacked@example.com',
+        phone: '+919876500111',
+        current_password: 'WrongPassword1!',
+      }),
+    });
+    assert.equal(wrongPwProfile.status, 403);
+
+    const validProfileSwap = await fetch(`${base}/api/auth/profile`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({
+        name: 'Kuberix Updated',
+        email: 'updated-e2e@example.com',
+        phone: '+919876500111',
+        current_password: 'Test@1234',
+      }),
+    });
+    assert.equal(validProfileSwap.status, 200);
+    const profileJson = (await validProfileSwap.json()) as { email: string; access_token?: string };
+    assert.equal(profileJson.email, 'updated-e2e@example.com');
+    assert.ok(profileJson.access_token);
+    const activeToken = profileJson.access_token;
+
+    const oldTokenAfterSwap = await fetch(`${base}/api/transactions/`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    assert.equal(oldTokenAfterSwap.status, 401);
+
+    // Multi-currency holdings preserve asset_currency (USD stays USD)
+    const usdHold = await fetch(`${base}/api/holdings/`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${activeToken}` },
+      body: JSON.stringify({
+        asset_name: 'Apple Inc',
+        asset_symbol: 'AAPL',
+        asset_type: 'Stock',
+        asset_currency: 'USD',
+        quantity: 2,
+        average_buy_price: 210,
+      }),
+    });
+    assert.equal(usdHold.status, 201);
+    assert.equal((await usdHold.json()).asset_currency, 'USD');
+
+    // Pagination on /api/transactions/ and strict 100kb JSON body cap on regular endpoints
+    const addSecondExp = await fetch(`${base}/api/expenses/`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${activeToken}` },
+      body: JSON.stringify({ category: 'bills', amount: 300, description: 'Internet' }),
+    });
+    assert.equal(addSecondExp.status, 200);
+
+    const pagedTx = await fetch(`${base}/api/transactions/?limit=1&offset=0`, {
+      headers: { Authorization: `Bearer ${activeToken}` },
+    });
+    assert.equal(pagedTx.status, 200);
+    const pagedData = (await pagedTx.json()) as {
+      total: number;
+      has_more: boolean;
+      transactions: unknown[];
+    };
+    assert.equal(pagedData.transactions.length, 1);
+    assert.equal(pagedData.has_more, true);
+    assert.ok(pagedData.total >= 2);
+
+    const oversizedBody = await fetch(`${base}/api/expenses/`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${activeToken}` },
+      body: JSON.stringify({ category: 'food', amount: 10, description: 'x'.repeat(150_000) }),
+    });
+    assert.equal(oversizedBody.status, 413);
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test('commitMutation rolls back in-memory state when persistence fails', () => {
+  const tmpFile = path.join(os.tmpdir(), `kuberix-not-a-dir-${process.pid}-${Date.now()}`);
+  fs.writeFileSync(tmpFile, 'blocker', 'utf8');
+  try {
+    const badTarget = path.join(tmpFile, 'nested.json');
+    const script = `
+      const s = await import('./server/store.ts');
+      await s.initStorePersistence();
+      const res = await s.commitMutation(() => {
+        s.store.expenses.push({
+          id: s.store.nextId('expense'),
+          user_id: 'SBTEST',
+          amount: 99,
+          category: 'food',
+          description: 'Poison',
+          created_at: new Date().toISOString(),
+        });
+      });
+      if (res.ok !== false || s.store.expenses.length !== 0) {
+        console.error('Rollback failed', res, s.store.expenses.length);
+        process.exit(1);
+      }
+      console.log('ROLLBACK_OK');
+    `;
+    const out = execFileSync(process.execPath, ['--experimental-strip-types', '-e', script], {
+      cwd: process.cwd(),
+      env: { ...process.env, KUBERIX_PERSIST: '1', KUBERIX_DATA_FILE: badTarget, DATABASE_URL: '' },
+      encoding: 'utf8',
+    });
+    assert.match(out, /ROLLBACK_OK/);
+  } finally {
+    fs.rmSync(tmpFile, { force: true });
   }
 });

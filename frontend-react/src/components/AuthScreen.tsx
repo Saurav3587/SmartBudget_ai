@@ -282,8 +282,8 @@ export function AuthScreen(props: AuthScreenProps) {
           </p>
           <div className="kb-mini-ledger" aria-hidden="true">
             <div>
-              <span>UPI Ledger</span>
-              <b>Synced</b>
+              <span>Account</span>
+              <b>Verified</b>
             </div>
             <div>
               <span>Smart Budgets</span>
@@ -335,10 +335,10 @@ export function AuthScreen(props: AuthScreenProps) {
                   <span className="kb-brand">
                     <b>K</b>Kuberix
                   </span>
-                  <span className="kb-upi">UPI</span>
+                  <span className="kb-upi">PREVIEW</span>
                 </div>
                 <div className="kb-bal">
-                  <small>Total balance</small>
+                  <small>Sample balance preview</small>
                   <strong className="kb-display">
                     ₹{balance.toLocaleString('en-IN')}
                     <em>*</em>
@@ -386,7 +386,7 @@ export function AuthScreen(props: AuthScreenProps) {
             <div className="kb-trust">
               <span>
                 <ShieldCheck size={12} strokeWidth={2.2} />
-                Bank-grade encryption
+                HTTPS + bcrypt security
               </span>
               <span>
                 <Lock size={12} strokeWidth={2.2} />
@@ -457,7 +457,7 @@ export function AuthScreen(props: AuthScreenProps) {
                   <label className="kb-check-row">
                     <input type="checkbox" checked={rememberMe} onChange={(e) => setRememberMe(e.target.checked)} />
                     <span className="kb-check-box">{rememberMe && <Check size={13} strokeWidth={2.4} />}</span>
-                    <span>Keep me signed in</span>
+                    <span>Keep me signed in (30 days)</span>
                   </label>
                   <button className={`kb-cta${authLoading ? ' loading' : ''}`} type="submit" disabled={authLoading}>
                     <span className="kb-shine" aria-hidden="true" />
@@ -618,6 +618,11 @@ export function AuthScreen(props: AuthScreenProps) {
                       </button>
                     ))}
                   </div>
+                  <label className="kb-check-row">
+                    <input type="checkbox" checked={rememberMe} onChange={(e) => setRememberMe(e.target.checked)} />
+                    <span className="kb-check-box">{rememberMe && <Check size={13} strokeWidth={2.4} />}</span>
+                    <span>Keep me signed in on this device (30 days)</span>
+                  </label>
                   <label className="kb-check-row">
                     <input type="checkbox" checked={agreeTerms} onChange={(e) => setAgreeTerms(e.target.checked)} />
                     <span className="kb-check-box">{agreeTerms && <Check size={13} strokeWidth={2.4} />}</span>
@@ -819,7 +824,7 @@ export function AuthScreen(props: AuthScreenProps) {
 
           <div className="kb-security-footer">
             <ShieldCheck size={13} strokeWidth={2} />
-            <span>Bank-grade encryption &amp; privacy guaranteed</span>
+            <span>HTTPS in transit · Bcrypt password hashing</span>
           </div>
 
           <p className="kb-foot">

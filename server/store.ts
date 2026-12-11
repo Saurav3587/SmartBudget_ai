@@ -47,6 +47,7 @@ export interface HoldingRecord {
   asset_name: string;
   asset_symbol: string;
   asset_type: string;
+  asset_currency?: string;
   quantity: number;
   average_buy_price: number;
   created_at: string;
@@ -182,6 +183,7 @@ export class InMemoryStore {
     this.holdings = [];
     this.notifications = [];
     this.passwordResetOtps = [];
+    lastSyncedRows.clear();
     this.nextIds = {
       user: 1,
       income: 1,
@@ -246,7 +248,12 @@ let persistenceReason = 'in-memory store';
 let lastSavedFileJson: string | null = null;
 let initialized = false;
 let flushMutex: Promise<void> = Promise.resolve();
-const lastSyncedRows = new Map<string, Map<number, string>>();
+let mutationMutex: Promise<void> = Promise.resolve();
+let lastSyncedRows = new Map<string, Map<number, string>>();
+
+function cloneStoreSnapshot(snap: StoreSnapshot = store.snapshot()): StoreSnapshot {
+  return structuredClone(snap);
+}
 
 function toMysqlDatetime(iso: string | null | undefined): string {
   const dt = iso ? new Date(iso) : new Date();
@@ -352,6 +359,7 @@ const CREATE_TABLE_STATEMENTS = [
     asset_name VARCHAR(150) NOT NULL,
     asset_symbol VARCHAR(50) NOT NULL,
     asset_type VARCHAR(50) NOT NULL DEFAULT 'Stock',
+    asset_currency VARCHAR(10) NOT NULL DEFAULT 'INR',
     quantity DOUBLE NOT NULL,
     average_buy_price DOUBLE NOT NULL,
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
@@ -391,23 +399,29 @@ const CREATE_TABLE_STATEMENTS = [
   )`,
 ];
 
-function recordSnapshotHashes(): void {
+function buildSnapshotHashes(snap: Pick<StoreSnapshot, 'users' | 'incomes' | 'expenses' | 'watchlist' | 'holdings' | 'notifications' | 'passwordResetOtps'>): Map<string, Map<number, string>> {
   const tables: Array<[string, Array<{ id: number }>]> = [
-    ['users', store.users],
-    ['incomes', store.incomes],
-    ['expenses', store.expenses],
-    ['watchlist_items', store.watchlist],
-    ['holdings', store.holdings],
-    ['captured_notifications', store.notifications],
-    ['password_reset_otps', store.passwordResetOtps],
+    ['users', snap.users],
+    ['incomes', snap.incomes],
+    ['expenses', snap.expenses],
+    ['watchlist_items', snap.watchlist],
+    ['holdings', snap.holdings],
+    ['captured_notifications', snap.notifications],
+    ['password_reset_otps', snap.passwordResetOtps],
   ];
+  const next = new Map<string, Map<number, string>>();
   for (const [name, rows] of tables) {
     const map = new Map<number, string>();
     for (const r of rows) {
       map.set(r.id, JSON.stringify(r));
     }
-    lastSyncedRows.set(name, map);
+    next.set(name, map);
   }
+  return next;
+}
+
+function recordSnapshotHashes(snap: Pick<StoreSnapshot, 'users' | 'incomes' | 'expenses' | 'watchlist' | 'holdings' | 'notifications' | 'passwordResetOtps'> = store): void {
+  lastSyncedRows = buildSnapshotHashes(snap);
 }
 
 async function loadFromMysql(pool: Pool): Promise<void> {
@@ -460,6 +474,7 @@ async function loadFromMysql(pool: Pool): Promise<void> {
       asset_name: String(r.asset_name),
       asset_symbol: String(r.asset_symbol),
       asset_type: String(r.asset_type || 'Stock'),
+      asset_currency: r.asset_currency ? String(r.asset_currency).toUpperCase() : 'INR',
       quantity: Number(r.quantity),
       average_buy_price: Number(r.average_buy_price),
       created_at: fromMysqlDatetime(r.created_at),
@@ -530,7 +545,7 @@ async function syncTableDiff<T extends { id: number }>(
   return changed;
 }
 
-async function syncStoreToMysql(): Promise<boolean> {
+async function syncStoreToMysql(frozen: StoreSnapshot): Promise<boolean> {
   if (!dbPool) return false;
   const conn = await dbPool.getConnection();
   try {
@@ -538,7 +553,7 @@ async function syncStoreToMysql(): Promise<boolean> {
     await syncTableDiff(
       conn,
       'users',
-      store.users,
+      frozen.users,
       `INSERT INTO users (id, user_id, name, email, phone, password_hash, profile_photo, token_version, created_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON DUPLICATE KEY UPDATE
@@ -560,7 +575,7 @@ async function syncStoreToMysql(): Promise<boolean> {
     await syncTableDiff(
       conn,
       'incomes',
-      store.incomes,
+      frozen.incomes,
       `INSERT INTO incomes (id, user_id, amount, source, created_at)
        VALUES (?, ?, ?, ?, ?)
        ON DUPLICATE KEY UPDATE amount=VALUES(amount), source=VALUES(source)`,
@@ -569,7 +584,7 @@ async function syncStoreToMysql(): Promise<boolean> {
     await syncTableDiff(
       conn,
       'expenses',
-      store.expenses,
+      frozen.expenses,
       `INSERT INTO expenses (id, user_id, amount, category, description, created_at)
        VALUES (?, ?, ?, ?, ?, ?)
        ON DUPLICATE KEY UPDATE amount=VALUES(amount), category=VALUES(category), description=VALUES(description)`,
@@ -578,7 +593,7 @@ async function syncStoreToMysql(): Promise<boolean> {
     await syncTableDiff(
       conn,
       'watchlist_items',
-      store.watchlist,
+      frozen.watchlist,
       `INSERT INTO watchlist_items (id, user_id, asset_name, asset_type, asset_symbol, created_at)
        VALUES (?, ?, ?, ?, ?, ?)
        ON DUPLICATE KEY UPDATE asset_name=VALUES(asset_name), asset_type=VALUES(asset_type), asset_symbol=VALUES(asset_symbol)`,
@@ -587,18 +602,28 @@ async function syncStoreToMysql(): Promise<boolean> {
     await syncTableDiff(
       conn,
       'holdings',
-      store.holdings,
-      `INSERT INTO holdings (id, user_id, asset_name, asset_symbol, asset_type, quantity, average_buy_price, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      frozen.holdings,
+      `INSERT INTO holdings (id, user_id, asset_name, asset_symbol, asset_type, asset_currency, quantity, average_buy_price, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON DUPLICATE KEY UPDATE
-         asset_name=VALUES(asset_name), asset_type=VALUES(asset_type),
+         asset_name=VALUES(asset_name), asset_type=VALUES(asset_type), asset_currency=VALUES(asset_currency),
          quantity=VALUES(quantity), average_buy_price=VALUES(average_buy_price)`,
-      (h) => [h.id, h.user_id, h.asset_name, h.asset_symbol, h.asset_type, h.quantity, h.average_buy_price, toMysqlDatetime(h.created_at)],
+      (h) => [
+        h.id,
+        h.user_id,
+        h.asset_name,
+        h.asset_symbol,
+        h.asset_type,
+        h.asset_currency || 'INR',
+        h.quantity,
+        h.average_buy_price,
+        toMysqlDatetime(h.created_at),
+      ],
     );
     await syncTableDiff(
       conn,
       'captured_notifications',
-      store.notifications,
+      frozen.notifications,
       `INSERT INTO captured_notifications (
          id, user_id, package_name, app_name, source_kind, title, raw_text, fingerprint,
          utr_ref, tx_type, amount, category, counterparty, status, dedup_reason, linked_tx_id, linked_capture_id, received_at
@@ -613,14 +638,14 @@ async function syncStoreToMysql(): Promise<boolean> {
     await syncTableDiff(
       conn,
       'password_reset_otps',
-      store.passwordResetOtps,
+      frozen.passwordResetOtps,
       `INSERT INTO password_reset_otps (id, user_id, email, otp_hash, attempts, used, expires_at, created_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
        ON DUPLICATE KEY UPDATE attempts=VALUES(attempts), used=VALUES(used)`,
       (o) => [o.id, o.user_id, o.email, o.otp_hash, o.attempts, o.used ? 1 : 0, toMysqlDatetime(o.expires_at), toMysqlDatetime(o.created_at)],
     );
     await conn.commit();
-    recordSnapshotHashes();
+    recordSnapshotHashes(frozen);
     return true;
   } catch (err) {
     await conn.rollback().catch(() => {});
@@ -646,10 +671,10 @@ function loadFromDataFile(file: string): void {
   }
 }
 
-function saveToDataFileNow(): boolean {
+function saveToDataFileNow(frozen: StoreSnapshot = store.snapshot()): boolean {
   if (!dataFilePath) return false;
   try {
-    const json = JSON.stringify({ version: 1, ...store.snapshot() });
+    const json = JSON.stringify({ version: 1, ...frozen });
     if (json === lastSavedFileJson) return true;
     fs.mkdirSync(path.dirname(dataFilePath), { recursive: true });
     const tmpFile = `${dataFilePath}.tmp-${process.pid}`;
@@ -676,55 +701,80 @@ export async function initStorePersistence(): Promise<void> {
 
   const rawDbUrl = (process.env.DATABASE_URL || '').trim();
   if (/^mysql(?:\+pymysql)?:\/\//i.test(rawDbUrl)) {
-    try {
-      const cfg = parseMysqlUrl(rawDbUrl);
-      if (cfg.database && /^[A-Za-z0-9_-]+$/.test(cfg.database)) {
-        const bootConn = await mysql.createConnection({
+    let lastDbErr: unknown = null;
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
+      try {
+        const cfg = parseMysqlUrl(rawDbUrl);
+        if (cfg.database && /^[A-Za-z0-9_-]+$/.test(cfg.database)) {
+          const bootConn = await mysql.createConnection({
+            host: cfg.host,
+            port: cfg.port,
+            user: cfg.user,
+            password: cfg.password,
+            ssl: cfg.ssl,
+          });
+          try {
+            await bootConn.query(`CREATE DATABASE IF NOT EXISTS \`${cfg.database}\``);
+          } finally {
+            await bootConn.end();
+          }
+        }
+
+        dbPool = mysql.createPool({
           host: cfg.host,
           port: cfg.port,
           user: cfg.user,
           password: cfg.password,
+          database: cfg.database || undefined,
           ssl: cfg.ssl,
+          waitForConnections: true,
+          connectionLimit: 5,
         });
-        try {
-          await bootConn.query(`CREATE DATABASE IF NOT EXISTS \`${cfg.database}\``);
-        } finally {
-          await bootConn.end();
+
+        for (const ddl of CREATE_TABLE_STATEMENTS) {
+          await dbPool.query(ddl);
+        }
+        const [tvCols] = await dbPool.query<RowDataPacket[]>(
+          "SHOW COLUMNS FROM users LIKE 'token_version'",
+        );
+        if (!Array.isArray(tvCols) || tvCols.length === 0) {
+          await dbPool.query('ALTER TABLE users ADD COLUMN token_version INT NOT NULL DEFAULT 1');
+        }
+        const [currCols] = await dbPool.query<RowDataPacket[]>(
+          "SHOW COLUMNS FROM holdings LIKE 'asset_currency'",
+        );
+        if (!Array.isArray(currCols) || currCols.length === 0) {
+          await dbPool.query("ALTER TABLE holdings ADD COLUMN asset_currency VARCHAR(10) NOT NULL DEFAULT 'INR'");
+        }
+        await loadFromMysql(dbPool);
+        persistenceMode = 'tidb';
+        persistenceReason = `MySQL/TiDB connected (${cfg.host}:${cfg.port}/${cfg.database})`;
+        console.log(`[store] ${persistenceReason} — ${store.users.length} users, ${store.incomes.length + store.expenses.length} transactions loaded`);
+        return;
+      } catch (err) {
+        lastDbErr = err;
+        console.error(
+          `[store] TiDB/MySQL connection attempt ${attempt}/3 failed:`,
+          err instanceof Error ? err.message : err,
+        );
+        if (dbPool) {
+          await dbPool.end().catch(() => {});
+          dbPool = null;
+        }
+        if (attempt < 3) {
+          await new Promise((resolve) => setTimeout(resolve, attempt * 1000));
         }
       }
-
-      dbPool = mysql.createPool({
-        host: cfg.host,
-        port: cfg.port,
-        user: cfg.user,
-        password: cfg.password,
-        database: cfg.database || undefined,
-        ssl: cfg.ssl,
-        waitForConnections: true,
-        connectionLimit: 5,
-      });
-
-      for (const ddl of CREATE_TABLE_STATEMENTS) {
-        await dbPool.query(ddl);
-      }
-      const [tvCols] = await dbPool.query<RowDataPacket[]>(
-        "SHOW COLUMNS FROM users LIKE 'token_version'",
-      );
-      if (!Array.isArray(tvCols) || tvCols.length === 0) {
-        await dbPool.query('ALTER TABLE users ADD COLUMN token_version INT NOT NULL DEFAULT 1');
-      }
-      await loadFromMysql(dbPool);
-      persistenceMode = 'tidb';
-      persistenceReason = `MySQL/TiDB connected (${cfg.host}:${cfg.port}/${cfg.database})`;
-      console.log(`[store] ${persistenceReason} — ${store.users.length} users, ${store.incomes.length + store.expenses.length} transactions loaded`);
-      return;
-    } catch (err) {
-      console.error('[store] Failed to connect MySQL/TiDB (falling back to file/memory):', err instanceof Error ? err.message : err);
-      if (dbPool) {
-        await dbPool.end().catch(() => {});
-        dbPool = null;
-      }
     }
+
+    if (process.env.NODE_ENV === 'production' && process.env.ALLOW_DB_FALLBACK !== '1') {
+      throw new Error(
+        `Refusing silent JSON fallback in production because configured DATABASE_URL failed: ${
+          lastDbErr instanceof Error ? lastDbErr.message : String(lastDbErr)
+        }`,
+      );
+    }
+    console.warn('[store] Non-production DB connection failure; falling back to local file/memory.');
   }
 
   const explicitFile = (process.env.KUBERIX_DATA_FILE || process.env.DATA_FILE || '').trim();
@@ -742,20 +792,59 @@ export async function initStorePersistence(): Promise<void> {
   }
 }
 
-/** Flush store mutations to TiDB/MySQL or JSON file safely via a promise mutex. */
-export async function saveStoreNow(): Promise<boolean> {
+async function flushFrozenSnapshot(frozen: StoreSnapshot): Promise<boolean> {
   if (persistenceMode === 'memory') return false;
   let result = false;
   const run = flushMutex.then(async () => {
     if (persistenceMode === 'tidb' && dbPool) {
-      result = await syncStoreToMysql();
+      result = await syncStoreToMysql(frozen);
     } else if (persistenceMode === 'file') {
-      result = saveToDataFileNow();
+      result = saveToDataFileNow(frozen);
     }
   });
   flushMutex = run.catch(() => {});
   await run;
   return result;
+}
+
+/** Flush store mutations to TiDB/MySQL or JSON file safely via a promise mutex. */
+export async function saveStoreNow(): Promise<boolean> {
+  return flushFrozenSnapshot(cloneStoreSnapshot(store.snapshot()));
+}
+
+/**
+ * Execute an in-memory mutation and atomically persist it.
+ * If persistence fails in tidb/file mode, rolls back the in-memory store so no
+ * poison row can block subsequent syncs and routes can fail explicitly with 503.
+ */
+export async function commitMutation<T>(
+  mutator: () => T,
+): Promise<{ ok: true; value: T } | { ok: false; error?: unknown }> {
+  let outcome: { ok: true; value: T } | { ok: false; error?: unknown } = { ok: false };
+  const run = mutationMutex.then(async () => {
+    const rollbackPoint = cloneStoreSnapshot(store.snapshot());
+    try {
+      const value = mutator();
+      if (persistenceMode === 'memory') {
+        outcome = { ok: true, value };
+        return;
+      }
+      const syncPoint = cloneStoreSnapshot(store.snapshot());
+      const persisted = await flushFrozenSnapshot(syncPoint);
+      if (!persisted) {
+        store.restore(rollbackPoint);
+        outcome = { ok: false };
+        return;
+      }
+      outcome = { ok: true, value };
+    } catch (err) {
+      store.restore(rollbackPoint);
+      throw err;
+    }
+  });
+  mutationMutex = run.catch(() => {});
+  await run;
+  return outcome;
 }
 
 export async function closeStore(): Promise<void> {

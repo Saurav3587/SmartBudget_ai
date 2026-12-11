@@ -2,12 +2,15 @@ import crypto from 'node:crypto';
 import { Router } from 'express';
 import type { Request, Response } from 'express';
 import {
+  commitMutation,
+  getStoreStatus,
   isInDateRange,
   parseMonthRange,
-  saveStoreNow,
   store,
   toPublicUser,
+  type HoldingRecord,
   type UserRecord,
+  type WatchlistRecord,
 } from './store.ts';
 import {
   createAccessToken,
@@ -67,6 +70,45 @@ function safePositiveNumber(val: unknown): number | null {
   return Number.isFinite(n) && n > 0 ? n : null;
 }
 
+function normalizeCurrencyCode(raw: unknown): string {
+  const cleaned = String(raw || '').trim().toUpperCase();
+  return /^[A-Z]{3}$/.test(cleaned) ? cleaned : 'INR';
+}
+
+function paginateItems<T>(
+  items: T[],
+  req: Request,
+  defaultLimit = 200,
+  maxLimit = 500,
+): { slice: T[]; total: number; limit: number; offset: number; hasMore: boolean } {
+  const rawLimit = Number(req.query.limit ?? defaultLimit);
+  const rawOffset = Number(req.query.offset ?? 0);
+  const limit = Math.max(1, Math.min(Number.isFinite(rawLimit) ? Math.floor(rawLimit) : defaultLimit, maxLimit));
+  const offset = Math.max(0, Number.isFinite(rawOffset) ? Math.floor(rawOffset) : 0);
+  const slice = items.slice(offset, offset + limit);
+  return {
+    slice,
+    total: items.length,
+    limit,
+    offset,
+    hasMore: offset + slice.length < items.length,
+  };
+}
+
+async function persistOrFail<T>(
+  res: Response,
+  mutator: () => T,
+): Promise<{ ok: true; value: T } | { ok: false }> {
+  const result = await commitMutation(mutator);
+  if (!result.ok) {
+    res.status(503).json({
+      detail: 'Database persistence unavailable. Changes were rolled back; please retry.',
+    });
+    return { ok: false };
+  }
+  return result;
+}
+
 export function createApiRouter(): Router {
   const router = Router();
 
@@ -74,10 +116,12 @@ export function createApiRouter(): Router {
   // HEALTH
   // =========================================================
   const healthHandler = (_req: Request, res: Response) => {
+    const status = getStoreStatus();
     res.json({
       status: 'healthy',
       application: 'Kuberix',
       version: '1.0.0',
+      persistence: status.backend,
     });
   };
   router.get('/health', healthHandler);
@@ -121,24 +165,40 @@ export function createApiRouter(): Router {
       return;
     }
 
-    let userId = generateUserId();
-    while (store.users.some((u) => u.user_id === userId)) {
-      userId = generateUserId();
-    }
+    const passwordHash = await hashPassword(password);
+    const createdAt = new Date().toISOString();
 
-    const newUser: UserRecord = {
-      id: store.nextId('user'),
-      user_id: userId,
-      name,
-      email: emailRaw,
-      phone: phoneNorm.value,
-      password_hash: await hashPassword(password),
-      profile_photo: null,
-      token_version: 1,
-      created_at: new Date().toISOString(),
-    };
-    store.users.push(newUser);
-    await saveStoreNow();
+    const saved = await persistOrFail(res, () => {
+      if (store.users.some((u) => u.email === emailRaw)) {
+        return { conflict: 'Email is already registered' as const };
+      }
+      if (store.users.some((u) => phoneMatches(u.phone, phoneNorm.value))) {
+        return { conflict: 'Phone number is already registered' as const };
+      }
+      let userId = generateUserId();
+      while (store.users.some((u) => u.user_id === userId)) {
+        userId = generateUserId();
+      }
+      const created: UserRecord = {
+        id: store.nextId('user'),
+        user_id: userId,
+        name,
+        email: emailRaw,
+        phone: phoneNorm.value,
+        password_hash: passwordHash,
+        profile_photo: null,
+        token_version: 1,
+        created_at: createdAt,
+      };
+      store.users.push(created);
+      return { user: created };
+    });
+    if (!saved.ok) return;
+    if ('conflict' in saved.value) {
+      res.status(400).json({ detail: saved.value.conflict });
+      return;
+    }
+    const newUser = saved.value.user;
 
     const rememberMe = Boolean(body.remember_me);
     const expiresMinutes = rememberMe ? 60 * 24 * 30 : undefined;
@@ -255,11 +315,64 @@ export function createApiRouter(): Router {
       return;
     }
 
-    user.name = name;
-    user.email = email;
-    user.phone = phoneNorm.value;
-    await saveStoreNow();
-    res.json(toPublicUser(user));
+    const contactChanging = user.email !== email || !phoneMatches(user.phone, phoneNorm.value);
+    if (contactChanging) {
+      const currentPassword = String(body.current_password || '');
+      if (!currentPassword) {
+        res.status(400).json({
+          detail: 'Enter your current password to update email or phone number',
+        });
+        return;
+      }
+      if (!(await verifyPassword(currentPassword, user.password_hash))) {
+        res.status(403).json({ detail: 'Current password is incorrect' });
+        return;
+      }
+    }
+
+    const saved = await persistOrFail(res, () => {
+      const target = store.users.find((u) => u.user_id === req.currentUser?.user_id);
+      if (!target) return { notFound: true as const };
+      if (store.users.some((u) => u.email === email && u.user_id !== target.user_id)) {
+        return { conflict: 'Email is already registered to another account' as const };
+      }
+      if (store.users.some((u) => phoneMatches(u.phone, phoneNorm.value) && u.user_id !== target.user_id)) {
+        return { conflict: 'Phone number is already registered to another account' as const };
+      }
+      target.name = name;
+      target.email = email;
+      target.phone = phoneNorm.value;
+      if (contactChanging) {
+        target.token_version = (target.token_version ?? 1) + 1;
+      }
+      return { user: target };
+    });
+    if (!saved.ok) return;
+    if ('notFound' in saved.value) {
+      res.status(404).json({ detail: 'Account not found' });
+      return;
+    }
+    if ('conflict' in saved.value) {
+      res.status(400).json({ detail: saved.value.conflict });
+      return;
+    }
+
+    const updatedUser = saved.value.user;
+    if (contactChanging) {
+      const expiresMinutes = body.remember_me === false ? undefined : 60 * 24 * 30;
+      const freshToken = createAccessToken(
+        {
+          sub: updatedUser.user_id,
+          email: updatedUser.email,
+          phone: updatedUser.phone,
+          tv: updatedUser.token_version ?? 1,
+        },
+        expiresMinutes,
+      );
+      res.json({ ...toPublicUser(updatedUser), access_token: freshToken });
+      return;
+    }
+    res.json(toPublicUser(updatedUser));
   });
 
   router.put('/auth/password', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
@@ -283,12 +396,27 @@ export function createApiRouter(): Router {
       res.status(422).json({ detail: pwErr });
       return;
     }
-    user.password_hash = await hashPassword(newPassword);
-    user.token_version = (user.token_version ?? 1) + 1;
-    await saveStoreNow();
+    const nextHash = await hashPassword(newPassword);
+    const saved = await persistOrFail(res, () => {
+      const target = store.users.find((u) => u.user_id === req.currentUser?.user_id);
+      if (!target) return null;
+      target.password_hash = nextHash;
+      target.token_version = (target.token_version ?? 1) + 1;
+      return target;
+    });
+    if (!saved.ok) return;
+    if (!saved.value) {
+      res.status(404).json({ detail: 'Account not found' });
+      return;
+    }
     const expiresMinutes = req.body?.remember_me === false ? undefined : 60 * 24 * 30;
     const freshToken = createAccessToken(
-      { sub: user.user_id, email: user.email, phone: user.phone, tv: user.token_version },
+      {
+        sub: saved.value.user_id,
+        email: saved.value.email,
+        phone: saved.value.phone,
+        tv: saved.value.token_version,
+      },
       expiresMinutes,
     );
     res.json({ message: 'Password updated successfully', access_token: freshToken });
@@ -305,23 +433,30 @@ export function createApiRouter(): Router {
       return;
     }
     const raw = req.body?.profile_photo;
-    if (raw === null || raw === undefined || String(raw).trim() === '') {
-      user.profile_photo = null;
-      await saveStoreNow();
-      res.json(toPublicUser(user));
+    let nextPhoto: string | null = null;
+    if (raw !== null && raw !== undefined && String(raw).trim() !== '') {
+      const cleaned = String(raw).trim();
+      if (
+        cleaned.length > 1_500_000 ||
+        !/^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/.test(cleaned)
+      ) {
+        res.status(422).json({ detail: 'Profile photo must be a valid base64 image' });
+        return;
+      }
+      nextPhoto = cleaned;
+    }
+    const saved = await persistOrFail(res, () => {
+      const target = store.users.find((u) => u.user_id === req.currentUser?.user_id);
+      if (!target) return null;
+      target.profile_photo = nextPhoto;
+      return target;
+    });
+    if (!saved.ok) return;
+    if (!saved.value) {
+      res.status(404).json({ detail: 'Account not found' });
       return;
     }
-    const cleaned = String(raw).trim();
-    if (
-      cleaned.length > 1_500_000 ||
-      !/^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/.test(cleaned)
-    ) {
-      res.status(422).json({ detail: 'Profile photo must be a valid base64 image' });
-      return;
-    }
-    user.profile_photo = cleaned;
-    await saveStoreNow();
-    res.json(toPublicUser(user));
+    res.json(toPublicUser(saved.value));
   });
 
   router.delete('/auth/profile-photo', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
@@ -329,14 +464,18 @@ export function createApiRouter(): Router {
       res.status(401).json({ detail: 'Authentication required' });
       return;
     }
-    const user = store.users.find((u) => u.user_id === req.currentUser?.user_id);
-    if (!user) {
+    const saved = await persistOrFail(res, () => {
+      const target = store.users.find((u) => u.user_id === req.currentUser?.user_id);
+      if (!target) return null;
+      target.profile_photo = null;
+      return target;
+    });
+    if (!saved.ok) return;
+    if (!saved.value) {
       res.status(404).json({ detail: 'Account not found' });
       return;
     }
-    user.profile_photo = null;
-    await saveStoreNow();
-    res.json(toPublicUser(user));
+    res.json(toPublicUser(saved.value));
   });
 
   router.post('/auth/forgot-password', async (req: Request, res: Response) => {
@@ -371,12 +510,6 @@ export function createApiRouter(): Router {
       }
     }
 
-    store.passwordResetOtps
-      .filter((o) => o.user_id === user.user_id && !o.used)
-      .forEach((o) => {
-        o.used = true;
-      });
-
     const otpCode = String(crypto.randomInt(100000, 1000000));
     try {
       await sendPasswordResetEmail(user.email, user.name, otpCode);
@@ -385,17 +518,24 @@ export function createApiRouter(): Router {
       return;
     }
 
-    store.passwordResetOtps.push({
-      id: store.nextId('otp'),
-      user_id: user.user_id,
-      email: user.email,
-      otp_hash: hashResetOtp(user.user_id, otpCode),
-      attempts: 0,
-      used: false,
-      expires_at: new Date(nowMs + 10 * 60 * 1000).toISOString(),
-      created_at: new Date(nowMs).toISOString(),
+    const saved = await persistOrFail(res, () => {
+      store.passwordResetOtps
+        .filter((o) => o.user_id === user.user_id && !o.used)
+        .forEach((o) => {
+          o.used = true;
+        });
+      store.passwordResetOtps.push({
+        id: store.nextId('otp'),
+        user_id: user.user_id,
+        email: user.email!,
+        otp_hash: hashResetOtp(user.user_id, otpCode),
+        attempts: 0,
+        used: false,
+        expires_at: new Date(nowMs + 10 * 60 * 1000).toISOString(),
+        created_at: new Date(nowMs).toISOString(),
+      });
     });
-    await saveStoreNow();
+    if (!saved.ok) return;
 
     res.json({
       message: `6-digit reset code sent to ${maskEmail(user.email)}`,
@@ -437,15 +577,21 @@ export function createApiRouter(): Router {
     }
 
     if (Date.now() > new Date(otpRow.expires_at).getTime()) {
-      otpRow.used = true;
-      await saveStoreNow();
+      const saved = await persistOrFail(res, () => {
+        const row = store.passwordResetOtps.find((o) => o.id === otpRow.id);
+        if (row) row.used = true;
+      });
+      if (!saved.ok) return;
       res.status(400).json({ detail: 'Reset code has expired. Please request a new one.' });
       return;
     }
 
     if (otpRow.attempts >= 5) {
-      otpRow.used = true;
-      await saveStoreNow();
+      const saved = await persistOrFail(res, () => {
+        const row = store.passwordResetOtps.find((o) => o.id === otpRow.id);
+        if (row) row.used = true;
+      });
+      if (!saved.ok) return;
       res.status(400).json({ detail: 'Too many incorrect attempts. Please request a new reset code.' });
       return;
     }
@@ -456,10 +602,15 @@ export function createApiRouter(): Router {
       crypto.timingSafeEqual(Buffer.from(expectedHash), Buffer.from(otpRow.otp_hash));
 
     if (!match) {
-      otpRow.attempts += 1;
-      if (otpRow.attempts >= 5) otpRow.used = true;
-      await saveStoreNow();
-      const remaining = Math.max(0, 5 - otpRow.attempts);
+      let remaining = 0;
+      const saved = await persistOrFail(res, () => {
+        const row = store.passwordResetOtps.find((o) => o.id === otpRow.id);
+        if (!row) return;
+        row.attempts += 1;
+        if (row.attempts >= 5) row.used = true;
+        remaining = Math.max(0, 5 - row.attempts);
+      });
+      if (!saved.ok) return;
       res.status(400).json({
         detail:
           remaining === 0
@@ -469,14 +620,24 @@ export function createApiRouter(): Router {
       return;
     }
 
-    user.password_hash = await hashPassword(newPassword);
-    user.token_version = (user.token_version ?? 1) + 1;
-    store.passwordResetOtps
-      .filter((o) => o.user_id === user.user_id && !o.used)
-      .forEach((o) => {
-        o.used = true;
-      });
-    await saveStoreNow();
+    const nextHash = await hashPassword(newPassword);
+    const saved = await persistOrFail(res, () => {
+      const target = store.users.find((u) => u.user_id === user.user_id);
+      if (!target) return false;
+      target.password_hash = nextHash;
+      target.token_version = (target.token_version ?? 1) + 1;
+      store.passwordResetOtps
+        .filter((o) => o.user_id === target.user_id && !o.used)
+        .forEach((o) => {
+          o.used = true;
+        });
+      return true;
+    });
+    if (!saved.ok) return;
+    if (!saved.value) {
+      res.status(404).json({ detail: 'Account not found' });
+      return;
+    }
 
     res.json({ message: 'Password reset successfully. You can now sign in.' });
   });
@@ -491,16 +652,20 @@ export function createApiRouter(): Router {
       return;
     }
     const source = String(req.body?.source || 'Salary').trim().slice(0, 100) || 'Salary';
-    const record = {
-      id: store.nextId('income'),
-      user_id: req.currentUser!.user_id,
-      amount: Math.round(amount * 100) / 100,
-      source,
-      created_at: new Date().toISOString(),
-    };
-    store.incomes.push(record);
-    await saveStoreNow();
-    res.json(record);
+    const userId = req.currentUser!.user_id;
+    const saved = await persistOrFail(res, () => {
+      const record = {
+        id: store.nextId('income'),
+        user_id: userId,
+        amount: Math.round(amount * 100) / 100,
+        source,
+        created_at: new Date().toISOString(),
+      };
+      store.incomes.push(record);
+      return record;
+    });
+    if (!saved.ok) return;
+    res.json(saved.value);
   });
 
   router.get(['/income', '/income/'], requireAuth, (req: AuthenticatedRequest, res: Response) => {
@@ -508,20 +673,24 @@ export function createApiRouter(): Router {
     const items = store.incomes
       .filter((i) => i.user_id === req.currentUser!.user_id && isInDateRange(i.created_at, range))
       .sort((a, b) => b.created_at.localeCompare(a.created_at));
-    res.json(items);
+    res.json(paginateItems(items, req).slice);
   });
 
   router.delete('/income/:id', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
     const id = Number(req.params.id);
-    const idx = store.incomes.findIndex(
-      (i) => i.id === id && i.user_id === req.currentUser!.user_id
-    );
-    if (idx < 0) {
+    const saved = await persistOrFail(res, () => {
+      const idx = store.incomes.findIndex(
+        (i) => i.id === id && i.user_id === req.currentUser!.user_id
+      );
+      if (idx < 0) return false;
+      store.incomes.splice(idx, 1);
+      return true;
+    });
+    if (!saved.ok) return;
+    if (!saved.value) {
       res.status(404).json({ detail: 'Income not found' });
       return;
     }
-    store.incomes.splice(idx, 1);
-    await saveStoreNow();
     res.json({ message: 'Income deleted successfully' });
   });
 
@@ -541,18 +710,22 @@ export function createApiRouter(): Router {
     }
     const rawDesc = req.body?.description;
     const description = rawDesc ? String(rawDesc).trim().slice(0, 255) || null : null;
+    const userId = req.currentUser!.user_id;
 
-    const record = {
-      id: store.nextId('expense'),
-      user_id: req.currentUser!.user_id,
-      amount: Math.round(amount * 100) / 100,
-      category,
-      description,
-      created_at: new Date().toISOString(),
-    };
-    store.expenses.push(record);
-    await saveStoreNow();
-    res.json(record);
+    const saved = await persistOrFail(res, () => {
+      const record = {
+        id: store.nextId('expense'),
+        user_id: userId,
+        amount: Math.round(amount * 100) / 100,
+        category,
+        description,
+        created_at: new Date().toISOString(),
+      };
+      store.expenses.push(record);
+      return record;
+    });
+    if (!saved.ok) return;
+    res.json(saved.value);
   });
 
   router.get(['/expenses', '/expenses/'], requireAuth, (req: AuthenticatedRequest, res: Response) => {
@@ -560,52 +733,67 @@ export function createApiRouter(): Router {
     const items = store.expenses
       .filter((e) => e.user_id === req.currentUser!.user_id && isInDateRange(e.created_at, range))
       .sort((a, b) => b.created_at.localeCompare(a.created_at));
-    res.json(items);
+    res.json(paginateItems(items, req).slice);
   });
 
   router.put('/expenses/:id', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
     const id = Number(req.params.id);
-    const expense = store.expenses.find(
-      (e) => e.id === id && e.user_id === req.currentUser!.user_id
-    );
-    if (!expense) {
-      res.status(404).json({ detail: 'Expense not found' });
-      return;
-    }
+    let nextCategory: string | undefined;
     if (req.body?.category !== undefined && req.body?.category !== null) {
       const cleanedCat = String(req.body.category).trim().slice(0, 100);
       if (!cleanedCat) {
         res.status(400).json({ detail: 'Category cannot be empty' });
         return;
       }
-      expense.category = cleanedCat;
+      nextCategory = cleanedCat;
     }
+    let nextAmount: number | undefined;
     if (req.body?.amount !== undefined && req.body?.amount !== null) {
       const amount = safePositiveNumber(req.body.amount);
       if (!amount) {
         res.status(422).json({ detail: 'Amount must be greater than 0' });
         return;
       }
-      expense.amount = Math.round(amount * 100) / 100;
+      nextAmount = Math.round(amount * 100) / 100;
     }
-    if (req.body?.description !== undefined) {
-      expense.description = req.body.description ? String(req.body.description).trim().slice(0, 255) || null : null;
+    const hasDesc = req.body?.description !== undefined;
+    const nextDesc = hasDesc
+      ? (req.body.description ? String(req.body.description).trim().slice(0, 255) || null : null)
+      : undefined;
+
+    const saved = await persistOrFail(res, () => {
+      const expense = store.expenses.find(
+        (e) => e.id === id && e.user_id === req.currentUser!.user_id
+      );
+      if (!expense) return null;
+      if (nextCategory !== undefined) expense.category = nextCategory;
+      if (nextAmount !== undefined) expense.amount = nextAmount;
+      if (hasDesc) expense.description = nextDesc ?? null;
+      return expense;
+    });
+    if (!saved.ok) return;
+    if (!saved.value) {
+      res.status(404).json({ detail: 'Expense not found' });
+      return;
     }
-    await saveStoreNow();
-    res.json(expense);
+    res.json(saved.value);
   });
 
   router.delete('/expenses/:id', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
     const id = Number(req.params.id);
-    const idx = store.expenses.findIndex(
-      (e) => e.id === id && e.user_id === req.currentUser!.user_id
-    );
-    if (idx < 0) {
+    const saved = await persistOrFail(res, () => {
+      const idx = store.expenses.findIndex(
+        (e) => e.id === id && e.user_id === req.currentUser!.user_id
+      );
+      if (idx < 0) return false;
+      store.expenses.splice(idx, 1);
+      return true;
+    });
+    if (!saved.ok) return;
+    if (!saved.value) {
       res.status(404).json({ detail: 'Expense not found' });
       return;
     }
-    store.expenses.splice(idx, 1);
-    await saveStoreNow();
     res.json({ message: 'Expense deleted successfully' });
   });
 
@@ -614,8 +802,9 @@ export function createApiRouter(): Router {
   // =========================================================
   router.get(['/transactions', '/transactions/'], requireAuth, (req: AuthenticatedRequest, res: Response) => {
     const userId = req.currentUser!.user_id;
-    const incomes = store.incomes.filter((i) => i.user_id === userId);
-    const expenses = store.expenses.filter((e) => e.user_id === userId);
+    const range = parseMonthRange(typeof req.query.month === 'string' ? req.query.month : null);
+    const incomes = store.incomes.filter((i) => i.user_id === userId && isInDateRange(i.created_at, range));
+    const expenses = store.expenses.filter((e) => e.user_id === userId && isInDateRange(e.created_at, range));
 
     const transactions = [
       ...incomes.map((inc) => ({
@@ -636,7 +825,14 @@ export function createApiRouter(): Router {
       })),
     ].sort((a, b) => (b.created_at || '').localeCompare(a.created_at || ''));
 
-    res.json({ total: transactions.length, transactions });
+    const page = paginateItems(transactions, req, 250, 500);
+    res.json({
+      total: page.total,
+      limit: page.limit,
+      offset: page.offset,
+      has_more: page.hasMore,
+      transactions: page.slice,
+    });
   });
 
   // =========================================================
@@ -819,23 +1015,27 @@ export function createApiRouter(): Router {
     let categoriesBreakdown: Record<string, number> = clientCtx.categories_breakdown || {};
 
     if (!isDemo && userId) {
-      const dbExpenses = store.expenses.filter((e) => e.user_id === userId);
-      const dbIncomes = store.incomes.filter((i) => i.user_id === userId);
-      if (dbExpenses.length > 0 || dbIncomes.length > 0) {
-        totalIncome = dbIncomes.reduce((s, i) => s + i.amount, 0);
-        totalExpenses = dbExpenses.reduce((s, e) => s + e.amount, 0);
-        const catMap: Record<string, number> = {};
-        dbExpenses.forEach((e) => {
-          const cat = e.category || 'other';
-          catMap[cat] = (catMap[cat] || 0) + e.amount;
-        });
-        categoriesBreakdown = catMap;
-        const entries = Object.entries(catMap);
-        if (entries.length > 0) {
-          entries.sort((a, b) => b[1] - a[1]);
-          topCat = entries[0][0];
-          topCatAmount = entries[0][1];
-        }
+      const now = new Date();
+      const currentMonth = `${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, '0')}`;
+      const monthRange = parseMonthRange(currentMonth);
+      const dbExpenses = store.expenses.filter((e) => e.user_id === userId && isInDateRange(e.created_at, monthRange));
+      const dbIncomes = store.incomes.filter((i) => i.user_id === userId && isInDateRange(i.created_at, monthRange));
+      totalIncome = dbIncomes.reduce((s, i) => s + i.amount, 0);
+      totalExpenses = dbExpenses.reduce((s, e) => s + e.amount, 0);
+      const catMap: Record<string, number> = {};
+      dbExpenses.forEach((e) => {
+        const cat = e.category || 'other';
+        catMap[cat] = (catMap[cat] || 0) + e.amount;
+      });
+      categoriesBreakdown = catMap;
+      const entries = Object.entries(catMap);
+      if (entries.length > 0) {
+        entries.sort((a, b) => b[1] - a[1]);
+        topCat = entries[0][0];
+        topCatAmount = entries[0][1];
+      } else {
+        topCat = 'discretionary';
+        topCatAmount = 0;
       }
     }
 
@@ -924,48 +1124,49 @@ export function createApiRouter(): Router {
     }
 
     const userId = req.currentUser!.user_id;
-    let incomeCount = 0;
-    let expenseCount = 0;
+    const saved = await persistOrFail(res, () => {
+      let incomeCount = 0;
+      let expenseCount = 0;
+      for (const item of items) {
+        const amount = safePositiveNumber(item?.amount);
+        const txType = item?.type === 'income' ? 'income' : item?.type === 'expense' ? 'expense' : null;
+        if (!amount || !txType) continue;
 
-    for (const item of items) {
-      const amount = safePositiveNumber(item?.amount);
-      const txType = item?.type === 'income' ? 'income' : item?.type === 'expense' ? 'expense' : null;
-      if (!amount || !txType) continue;
+        const normDate = normalizeDateStr(typeof item.date === 'string' ? item.date : null);
+        const createdAt = normDate ? new Date(`${normDate}T00:00:00.000Z`).toISOString() : new Date().toISOString();
+        const cleanCat = normalizeCategory(String(item.category || ''), txType);
+        const cleanDesc = item.description ? String(item.description).trim().slice(0, 255) || null : null;
 
-      const normDate = normalizeDateStr(typeof item.date === 'string' ? item.date : null);
-      const createdAt = normDate ? new Date(`${normDate}T00:00:00.000Z`).toISOString() : new Date().toISOString();
-      const cleanCat = normalizeCategory(String(item.category || ''), txType);
-      const cleanDesc = item.description ? String(item.description).trim().slice(0, 255) || null : null;
-
-      if (txType === 'income') {
-        store.incomes.push({
-          id: store.nextId('income'),
-          user_id: userId,
-          amount: Math.round(amount * 100) / 100,
-          source: cleanCat,
-          created_at: createdAt,
-        });
-        incomeCount += 1;
-      } else {
-        store.expenses.push({
-          id: store.nextId('expense'),
-          user_id: userId,
-          amount: Math.round(amount * 100) / 100,
-          category: cleanCat,
-          description: cleanDesc,
-          created_at: createdAt,
-        });
-        expenseCount += 1;
+        if (txType === 'income') {
+          store.incomes.push({
+            id: store.nextId('income'),
+            user_id: userId,
+            amount: Math.round(amount * 100) / 100,
+            source: cleanCat,
+            created_at: createdAt,
+          });
+          incomeCount += 1;
+        } else {
+          store.expenses.push({
+            id: store.nextId('expense'),
+            user_id: userId,
+            amount: Math.round(amount * 100) / 100,
+            category: cleanCat,
+            description: cleanDesc,
+            created_at: createdAt,
+          });
+          expenseCount += 1;
+        }
       }
-    }
-
-    await saveStoreNow();
+      return { incomeCount, expenseCount };
+    });
+    if (!saved.ok) return;
 
     res.json({
-      imported_count: incomeCount + expenseCount,
-      income_count: incomeCount,
-      expense_count: expenseCount,
-      message: `Imported ${incomeCount + expenseCount} transactions successfully`,
+      imported_count: saved.value.incomeCount + saved.value.expenseCount,
+      income_count: saved.value.incomeCount,
+      expense_count: saved.value.expenseCount,
+      message: `Imported ${saved.value.incomeCount + saved.value.expenseCount} transactions successfully`,
     });
   });
 
@@ -982,16 +1183,18 @@ export function createApiRouter(): Router {
       res.status(422).json({ detail: 'Notification text must be between 3 and 2500 characters' });
       return;
     }
-    const result = processAndIngestNotification(
-      store,
-      req.currentUser!.user_id,
-      String(req.body?.package_name || 'unknown').slice(0, 150),
-      String(req.body?.app_name || '').slice(0, 100),
-      String(req.body?.title || '').slice(0, 255),
-      text
+    const saved = await persistOrFail(res, () =>
+      processAndIngestNotification(
+        store,
+        req.currentUser!.user_id,
+        String(req.body?.package_name || 'unknown').slice(0, 150),
+        String(req.body?.app_name || '').slice(0, 100),
+        String(req.body?.title || '').slice(0, 255),
+        text
+      ),
     );
-    await saveStoreNow();
-    res.json(result);
+    if (!saved.ok) return;
+    res.json(saved.value);
   });
 
   router.get('/notifications/logs', requireAuth, (req: AuthenticatedRequest, res: Response) => {
@@ -1041,40 +1244,44 @@ export function createApiRouter(): Router {
     }
     const userId = req.currentUser!.user_id;
     const captureId = Number(req.params.captureId);
-    const idx = store.notifications.findIndex((n) => n.id === captureId && n.user_id === userId);
-    if (idx < 0) {
+    const saved = await persistOrFail(res, () => {
+      const idx = store.notifications.findIndex((n) => n.id === captureId && n.user_id === userId);
+      if (idx < 0) return { notFound: true as const };
+
+      const row = store.notifications[idx];
+      let deletedTx = false;
+      if (row.status === 'created' && row.linked_tx_id !== null) {
+        if (row.tx_type === 'income') {
+          const incIdx = store.incomes.findIndex((i) => i.id === row.linked_tx_id && i.user_id === userId);
+          if (incIdx >= 0) {
+            store.incomes.splice(incIdx, 1);
+            deletedTx = true;
+          }
+        } else if (row.tx_type === 'expense') {
+          const expIdx = store.expenses.findIndex((e) => e.id === row.linked_tx_id && e.user_id === userId);
+          if (expIdx >= 0) {
+            store.expenses.splice(expIdx, 1);
+            deletedTx = true;
+          }
+        }
+        store.notifications = store.notifications.filter(
+          (n) => !(n.user_id === userId && n.linked_capture_id === row.id)
+        );
+      }
+
+      store.notifications = store.notifications.filter((n) => !(n.id === captureId && n.user_id === userId));
+      return { deletedTx };
+    });
+    if (!saved.ok) return;
+    if ('notFound' in saved.value) {
       res.status(404).json({ detail: 'Notification capture log not found' });
       return;
     }
-
-    const row = store.notifications[idx];
-    let deletedTx = false;
-    if (row.status === 'created' && row.linked_tx_id !== null) {
-      if (row.tx_type === 'income') {
-        const incIdx = store.incomes.findIndex((i) => i.id === row.linked_tx_id && i.user_id === userId);
-        if (incIdx >= 0) {
-          store.incomes.splice(incIdx, 1);
-          deletedTx = true;
-        }
-      } else if (row.tx_type === 'expense') {
-        const expIdx = store.expenses.findIndex((e) => e.id === row.linked_tx_id && e.user_id === userId);
-        if (expIdx >= 0) {
-          store.expenses.splice(expIdx, 1);
-          deletedTx = true;
-        }
-      }
-      store.notifications = store.notifications.filter(
-        (n) => !(n.user_id === userId && n.linked_capture_id === row.id)
-      );
-    }
-
-    store.notifications = store.notifications.filter((n) => !(n.id === captureId && n.user_id === userId));
-    await saveStoreNow();
     res.json({
-      message: deletedTx
+      message: saved.value.deletedTx
         ? 'Captured notification and linked transaction removed'
         : 'Capture log removed',
-      deleted_transaction: deletedTx,
+      deleted_transaction: saved.value.deletedTx,
     });
   });
 
@@ -1085,13 +1292,15 @@ export function createApiRouter(): Router {
     const items = store.holdings
       .filter((h) => h.user_id === req.currentUser!.user_id)
       .sort((a, b) => b.created_at.localeCompare(a.created_at));
-    res.json(items);
+    res.json(paginateItems(items, req).slice);
   });
 
   router.post(['/holdings', '/holdings/'], requireAuth, async (req: AuthenticatedRequest, res: Response) => {
     const userId = req.currentUser!.user_id;
-    const symbol = String(req.body?.asset_symbol || '').trim().toUpperCase();
-    const name = String(req.body?.asset_name || '').trim();
+    const symbol = String(req.body?.asset_symbol || '').trim().toUpperCase().slice(0, 50);
+    const name = String(req.body?.asset_name || '').trim().slice(0, 150);
+    const assetType = String(req.body?.asset_type || 'Stock').trim().slice(0, 50) || 'Stock';
+    const assetCurrency = normalizeCurrencyCode(req.body?.asset_currency);
     const quantity = safePositiveNumber(req.body?.quantity);
     const avgPrice = safePositiveNumber(req.body?.average_buy_price);
     if (!symbol) {
@@ -1106,67 +1315,91 @@ export function createApiRouter(): Router {
       res.status(422).json({ detail: 'Quantity and average buy price must be greater than 0' });
       return;
     }
-    if (store.holdings.some((h) => h.user_id === userId && h.asset_symbol === symbol)) {
-      res.status(409).json({
-        detail: 'This asset already exists in your holdings. Update the existing holding instead.',
-      });
+
+    const saved = await persistOrFail(res, (): { conflict: string } | { record: HoldingRecord } => {
+      if (store.holdings.some((h) => h.user_id === userId && h.asset_symbol === symbol)) {
+        return {
+          conflict: 'This asset already exists in your holdings. Update the existing holding instead.',
+        };
+      }
+      const record: HoldingRecord = {
+        id: store.nextId('holding'),
+        user_id: userId,
+        asset_name: name,
+        asset_symbol: symbol,
+        asset_type: assetType,
+        asset_currency: assetCurrency,
+        quantity,
+        average_buy_price: avgPrice,
+        created_at: new Date().toISOString(),
+      };
+      store.holdings.push(record);
+      return { record };
+    });
+    if (!saved.ok) return;
+    if ('conflict' in saved.value) {
+      res.status(409).json({ detail: saved.value.conflict });
       return;
     }
-    const record = {
-      id: store.nextId('holding'),
-      user_id: userId,
-      asset_name: name,
-      asset_symbol: symbol,
-      asset_type: String(req.body?.asset_type || 'Stock').trim() || 'Stock',
-      quantity,
-      average_buy_price: avgPrice,
-      created_at: new Date().toISOString(),
-    };
-    store.holdings.push(record);
-    await saveStoreNow();
-    res.status(201).json(record);
+    res.status(201).json(saved.value.record);
   });
 
   router.put('/holdings/:id', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
     const id = Number(req.params.id);
-    const existing = store.holdings.find(
-      (h) => h.id === id && h.user_id === req.currentUser!.user_id
-    );
-    if (!existing) {
-      res.status(404).json({ detail: 'Holding not found' });
-      return;
-    }
+    let nextQ: number | undefined;
     if (req.body?.quantity !== undefined && req.body?.quantity !== null) {
       const q = safePositiveNumber(req.body.quantity);
       if (!q) {
         res.status(422).json({ detail: 'Quantity must be greater than 0' });
         return;
       }
-      existing.quantity = q;
+      nextQ = q;
     }
+    let nextP: number | undefined;
     if (req.body?.average_buy_price !== undefined && req.body?.average_buy_price !== null) {
       const p = safePositiveNumber(req.body.average_buy_price);
       if (!p) {
         res.status(422).json({ detail: 'Average buy price must be greater than 0' });
         return;
       }
-      existing.average_buy_price = p;
+      nextP = p;
     }
-    await saveStoreNow();
-    res.json(existing);
+    const nextCurrency =
+      req.body?.asset_currency !== undefined ? normalizeCurrencyCode(req.body.asset_currency) : undefined;
+
+    const saved = await persistOrFail(res, () => {
+      const existing = store.holdings.find(
+        (h) => h.id === id && h.user_id === req.currentUser!.user_id
+      );
+      if (!existing) return null;
+      if (nextQ !== undefined) existing.quantity = nextQ;
+      if (nextP !== undefined) existing.average_buy_price = nextP;
+      if (nextCurrency !== undefined) existing.asset_currency = nextCurrency;
+      return existing;
+    });
+    if (!saved.ok) return;
+    if (!saved.value) {
+      res.status(404).json({ detail: 'Holding not found' });
+      return;
+    }
+    res.json(saved.value);
   });
 
   router.delete('/holdings/:id', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
     const id = Number(req.params.id);
-    const idx = store.holdings.findIndex(
-      (h) => h.id === id && h.user_id === req.currentUser!.user_id
-    );
-    if (idx < 0) {
+    const saved = await persistOrFail(res, () => {
+      const idx = store.holdings.findIndex(
+        (h) => h.id === id && h.user_id === req.currentUser!.user_id
+      );
+      if (idx < 0) return false;
+      store.holdings.splice(idx, 1);
+      return true;
+    });
+    if (!saved.ok) return;
+    if (!saved.value) {
       res.status(404).json({ detail: 'Holding not found' });
       return;
     }
-    store.holdings.splice(idx, 1);
-    await saveStoreNow();
     res.json({ message: 'Holding removed successfully' });
   });
 
@@ -1174,13 +1407,14 @@ export function createApiRouter(): Router {
     const items = store.watchlist
       .filter((w) => w.user_id === req.currentUser!.user_id)
       .sort((a, b) => b.created_at.localeCompare(a.created_at));
-    res.json(items);
+    res.json(paginateItems(items, req).slice);
   });
 
   router.post(['/watchlist', '/watchlist/'], requireAuth, async (req: AuthenticatedRequest, res: Response) => {
     const userId = req.currentUser!.user_id;
-    const assetName = String(req.body?.asset_name || '').trim();
-    const assetType = String(req.body?.asset_type || '').trim();
+    const assetName = String(req.body?.asset_name || '').trim().slice(0, 100);
+    const assetType = String(req.body?.asset_type || '').trim().slice(0, 50);
+    const assetSymbol = req.body?.asset_symbol ? String(req.body.asset_symbol).trim().slice(0, 50) || null : null;
     if (!assetName) {
       res.status(400).json({ detail: 'Asset name is required' });
       return;
@@ -1189,34 +1423,44 @@ export function createApiRouter(): Router {
       res.status(400).json({ detail: 'Asset type is required' });
       return;
     }
-    if (store.watchlist.some((w) => w.user_id === userId && w.asset_name === assetName)) {
-      res.status(400).json({ detail: 'Asset already exists in your watchlist' });
+    const saved = await persistOrFail(res, (): { conflict: string } | { item: WatchlistRecord } => {
+      if (store.watchlist.some((w) => w.user_id === userId && w.asset_name === assetName)) {
+        return { conflict: 'Asset already exists in your watchlist' };
+      }
+      const item: WatchlistRecord = {
+        id: store.nextId('watchlist'),
+        user_id: userId,
+        asset_name: assetName,
+        asset_type: assetType,
+        asset_symbol: assetSymbol,
+        created_at: new Date().toISOString(),
+      };
+      store.watchlist.push(item);
+      return { item };
+    });
+    if (!saved.ok) return;
+    if ('conflict' in saved.value) {
+      res.status(400).json({ detail: saved.value.conflict });
       return;
     }
-    const item = {
-      id: store.nextId('watchlist'),
-      user_id: userId,
-      asset_name: assetName,
-      asset_type: assetType,
-      asset_symbol: req.body?.asset_symbol ? String(req.body.asset_symbol).trim() || null : null,
-      created_at: new Date().toISOString(),
-    };
-    store.watchlist.push(item);
-    await saveStoreNow();
-    res.json({ message: 'Asset added to watchlist', item });
+    res.json({ message: 'Asset added to watchlist', item: saved.value.item });
   });
 
   router.delete('/watchlist/:id', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
     const id = Number(req.params.id);
-    const idx = store.watchlist.findIndex(
-      (w) => w.id === id && w.user_id === req.currentUser!.user_id
-    );
-    if (idx < 0) {
+    const saved = await persistOrFail(res, () => {
+      const idx = store.watchlist.findIndex(
+        (w) => w.id === id && w.user_id === req.currentUser!.user_id
+      );
+      if (idx < 0) return false;
+      store.watchlist.splice(idx, 1);
+      return true;
+    });
+    if (!saved.ok) return;
+    if (!saved.value) {
       res.status(404).json({ detail: 'Watchlist item not found' });
       return;
     }
-    store.watchlist.splice(idx, 1);
-    await saveStoreNow();
     res.json({ message: 'Asset removed from watchlist' });
   });
 

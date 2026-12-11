@@ -19,6 +19,7 @@ export interface HoldingItem {
   asset_name: string;
   asset_symbol: string;
   asset_type: string;
+  asset_currency?: string;
   quantity: number;
   average_buy_price: number;
   created_at: string;
@@ -119,9 +120,11 @@ export const PortfolioSection: React.FC<PortfolioSectionProps> = ({
   const [holdingSymbol, setHoldingSymbol] = useState('');
   const [holdingName, setHoldingName] = useState('');
   const [holdingType, setHoldingType] = useState('Stock');
+  const [holdingCurrency, setHoldingCurrency] = useState('INR');
   const [holdingQty, setHoldingQty] = useState('');
   const [holdingAvgPrice, setHoldingAvgPrice] = useState('');
   const [savingHolding, setSavingHolding] = useState(false);
+  const [confirmDeleteKey, setConfirmDeleteKey] = useState<string | null>(null);
 
   // Edit Holding inline state
   const [editingHoldingId, setEditingHoldingId] = useState<number | null>(null);
@@ -293,6 +296,7 @@ export const PortfolioSection: React.FC<PortfolioSectionProps> = ({
           asset_symbol: symbol,
           asset_name: name,
           asset_type: holdingType,
+          asset_currency: holdingCurrency,
           quantity,
           average_buy_price: averageBuyPrice,
         }),
@@ -307,6 +311,7 @@ export const PortfolioSection: React.FC<PortfolioSectionProps> = ({
       setHoldings((prev) => [created, ...prev]);
       setHoldingSymbol('');
       setHoldingName('');
+      setHoldingCurrency('INR');
       setHoldingQty('');
       setHoldingAvgPrice('');
       setShowAddHolding(false);
@@ -354,6 +359,7 @@ export const PortfolioSection: React.FC<PortfolioSectionProps> = ({
         return;
       }
       setHoldings((prev) => prev.filter((h) => h.id !== item.id));
+      setConfirmDeleteKey(null);
       onShowToast(`Removed ${item.asset_symbol}`);
     } catch {
       onShowToast('Unable to remove holding');
@@ -412,6 +418,7 @@ export const PortfolioSection: React.FC<PortfolioSectionProps> = ({
         return;
       }
       setWatchlist((prev) => prev.filter((w) => w.id !== item.id));
+      setConfirmDeleteKey(null);
       onShowToast(`Removed ${item.asset_name}`);
     } catch {
       onShowToast('Unable to remove watchlist item');
@@ -419,27 +426,38 @@ export const PortfolioSection: React.FC<PortfolioSectionProps> = ({
   };
 
   const summary = useMemo(() => {
-    let invested = 0;
-    let liveValue = 0;
-    let pricedHoldings = 0;
+    const byCurrency: Record<string, { invested: number; liveValue: number; pricedHoldings: number; currencyMismatch: boolean }> = {};
     holdings.forEach((h) => {
-      const cost = h.quantity * h.average_buy_price;
-      invested += cost;
       const q = quotesBySymbol[h.asset_symbol];
+      const baseCurrency = (h.asset_currency || q?.currency || 'INR').toUpperCase();
+      if (!byCurrency[baseCurrency]) {
+        byCurrency[baseCurrency] = { invested: 0, liveValue: 0, pricedHoldings: 0, currencyMismatch: false };
+      }
+      const cost = h.quantity * h.average_buy_price;
+      byCurrency[baseCurrency].invested += cost;
       if (q && Number.isFinite(q.price)) {
-        liveValue += h.quantity * q.price;
-        pricedHoldings += 1;
+        if ((q.currency || baseCurrency).toUpperCase() === baseCurrency) {
+          byCurrency[baseCurrency].liveValue += h.quantity * q.price;
+          byCurrency[baseCurrency].pricedHoldings += 1;
+        } else {
+          byCurrency[baseCurrency].liveValue += cost;
+          byCurrency[baseCurrency].currencyMismatch = true;
+        }
       } else {
-        liveValue += cost;
+        byCurrency[baseCurrency].liveValue += cost;
       }
     });
-    const pnl = liveValue - invested;
-    const pnlPct = invested > 0 ? (pnl / invested) * 100 : 0;
+
+    const currencyEntries = Object.entries(byCurrency).map(([currency, stats]) => {
+      const pnl = stats.liveValue - stats.invested;
+      const pnlPct = stats.invested > 0 ? (pnl / stats.invested) * 100 : 0;
+      return { currency, ...stats, pnl, pnlPct };
+    });
 
     const sixMonthTarget = monthlyExpenses > 0 ? monthlyExpenses * 6 : 0;
     const reserveCoveragePct = sixMonthTarget > 0 ? Math.min(100, Math.max(0, Math.round((totalSavings / sixMonthTarget) * 100))) : null;
 
-    return { invested, liveValue, pnl, pnlPct, pricedHoldings, sixMonthTarget, reserveCoveragePct };
+    return { currencyEntries, sixMonthTarget, reserveCoveragePct };
   }, [holdings, quotesBySymbol, monthlyExpenses, totalSavings]);
 
   return (
@@ -466,31 +484,54 @@ export const PortfolioSection: React.FC<PortfolioSectionProps> = ({
         <div className="portfolio-metrics-grid">
           <div className="portfolio-metric-box">
             <span className="portfolio-metric-label">Invested Cost</span>
-            <strong className="portfolio-metric-value">{formatMoney(summary.invested, 'INR', isBalanceHidden)}</strong>
+            {summary.currencyEntries.length === 0 ? (
+              <strong className="portfolio-metric-value">{formatMoney(0, 'INR', isBalanceHidden)}</strong>
+            ) : (
+              summary.currencyEntries.map((entry) => (
+                <strong key={`inv-${entry.currency}`} className="portfolio-metric-value">
+                  {formatMoney(entry.invested, entry.currency, isBalanceHidden)}
+                </strong>
+              ))
+            )}
           </div>
           <div className="portfolio-metric-box">
             <span className="portfolio-metric-label">
-              {summary.pricedHoldings > 0 ? 'Current Value' : 'Tracked Total'}
+              {summary.currencyEntries.some((e) => e.pricedHoldings > 0) ? 'Current Value' : 'Tracked Total'}
             </span>
-            <strong className="portfolio-metric-value">{formatMoney(summary.liveValue, 'INR', isBalanceHidden)}</strong>
+            {summary.currencyEntries.length === 0 ? (
+              <strong className="portfolio-metric-value">{formatMoney(0, 'INR', isBalanceHidden)}</strong>
+            ) : (
+              summary.currencyEntries.map((entry) => (
+                <strong key={`val-${entry.currency}`} className="portfolio-metric-value">
+                  {formatMoney(entry.liveValue, entry.currency, isBalanceHidden)}
+                </strong>
+              ))
+            )}
           </div>
           <div className="portfolio-metric-box">
             <span className="portfolio-metric-label">Unrealized P&amp;L</span>
-            <strong
-              className={`portfolio-metric-value ${
-                summary.pricedHoldings === 0
-                  ? ''
-                  : summary.pnl >= 0
-                    ? 'is-positive'
-                    : 'is-negative'
-              }`}
-            >
-              {isBalanceHidden
-                ? '••••'
-                : summary.pricedHoldings === 0
-                  ? 'Tap Refresh'
-                  : `${summary.pnl >= 0 ? '+' : ''}${formatMoney(summary.pnl)} (${summary.pnlPct >= 0 ? '+' : ''}${summary.pnlPct.toFixed(1)}%)`}
-            </strong>
+            {summary.currencyEntries.length === 0 || summary.currencyEntries.every((e) => e.pricedHoldings === 0) ? (
+              <strong className="portfolio-metric-value">
+                {isBalanceHidden ? '••••' : 'Tap Refresh'}
+              </strong>
+            ) : (
+              summary.currencyEntries.map((entry) => (
+                <strong
+                  key={`pnl-${entry.currency}`}
+                  className={`portfolio-metric-value ${
+                    entry.pricedHoldings === 0 ? '' : entry.pnl >= 0 ? 'is-positive' : 'is-negative'
+                  }`}
+                >
+                  {isBalanceHidden
+                    ? '••••'
+                    : entry.pricedHoldings === 0
+                      ? entry.currencyMismatch
+                        ? `${entry.currency} mismatch`
+                        : '—'
+                      : `${entry.pnl >= 0 ? '+' : ''}${formatMoney(entry.pnl, entry.currency)} (${entry.pnlPct >= 0 ? '+' : ''}${entry.pnlPct.toFixed(1)}%)`}
+                </strong>
+              ))
+            )}
           </div>
         </div>
 
@@ -617,6 +658,7 @@ export const PortfolioSection: React.FC<PortfolioSectionProps> = ({
                   setHoldingSymbol(activeQuote.symbol);
                   setHoldingName(activeQuote.name);
                   setHoldingType(inferAssetType(match?.type));
+                  setHoldingCurrency((activeQuote.currency || 'INR').toUpperCase());
                   setHoldingAvgPrice(String(activeQuote.price));
                   setHoldingQty('1');
                   setShowAddHolding(true);
@@ -662,13 +704,21 @@ export const PortfolioSection: React.FC<PortfolioSectionProps> = ({
                 <option value="Fixed Deposit">Fixed Deposit</option>
               </select>
             </div>
-            <input
-              type="text"
-              placeholder="Asset name (e.g. Reliance Industries)"
-              value={holdingName}
-              onChange={(e) => setHoldingName(e.target.value)}
-              required
-            />
+            <div className="portfolio-form-grid">
+              <input
+                type="text"
+                placeholder="Asset name (e.g. Reliance Industries)"
+                value={holdingName}
+                onChange={(e) => setHoldingName(e.target.value)}
+                required
+              />
+              <select value={holdingCurrency} onChange={(e) => setHoldingCurrency(e.target.value)}>
+                <option value="INR">INR (₹)</option>
+                <option value="USD">USD ($)</option>
+                <option value="EUR">EUR</option>
+                <option value="GBP">GBP</option>
+              </select>
+            </div>
             <div className="portfolio-form-grid">
               <input
                 type="number"
@@ -683,7 +733,7 @@ export const PortfolioSection: React.FC<PortfolioSectionProps> = ({
                 type="number"
                 step="any"
                 min="0.01"
-                placeholder="Avg buy price (₹)"
+                placeholder={`Avg buy price (${holdingCurrency})`}
                 value={holdingAvgPrice}
                 onChange={(e) => setHoldingAvgPrice(e.target.value)}
                 required
@@ -706,10 +756,15 @@ export const PortfolioSection: React.FC<PortfolioSectionProps> = ({
           <div className="portfolio-list">
             {holdings.map((item) => {
               const quote = quotesBySymbol[item.asset_symbol];
+              const holdingCurr = (item.asset_currency || 'INR').toUpperCase();
               const invested = item.quantity * item.average_buy_price;
-              const liveVal = quote ? item.quantity * quote.price : null;
+              const quoteSameCurr =
+                quote && Number.isFinite(quote.price) && (quote.currency || holdingCurr).toUpperCase() === holdingCurr;
+              const liveVal = quoteSameCurr && quote ? item.quantity * quote.price : null;
               const pnl = liveVal !== null ? liveVal - invested : null;
               const isEditing = editingHoldingId === item.id;
+              const deleteKey = `holding:${item.id}`;
+              const isConfirmingDelete = confirmDeleteKey === deleteKey;
 
               return (
                 <div key={item.id} className="portfolio-item-row">
@@ -717,6 +772,7 @@ export const PortfolioSection: React.FC<PortfolioSectionProps> = ({
                     <div className="portfolio-item-title-row">
                       <strong>{item.asset_symbol}</strong>
                       <span className="portfolio-tag">{item.asset_type}</span>
+                      <span className="portfolio-tag">{holdingCurr}</span>
                     </div>
                     <p className="portfolio-item-name">{item.asset_name}</p>
 
@@ -757,18 +813,22 @@ export const PortfolioSection: React.FC<PortfolioSectionProps> = ({
                       </div>
                     ) : (
                       <span className="portfolio-item-meta">
-                        {item.quantity} units @ {formatMoney(item.average_buy_price, 'INR', isBalanceHidden)} avg
+                        {item.quantity} units @ {formatMoney(item.average_buy_price, holdingCurr, isBalanceHidden)} avg
                       </span>
                     )}
                   </div>
 
                   <div className="portfolio-item-right">
                     <strong className="portfolio-item-val">
-                      {formatMoney(liveVal ?? invested, quote?.currency || 'INR', isBalanceHidden)}
+                      {formatMoney(liveVal ?? invested, holdingCurr, isBalanceHidden)}
                     </strong>
                     {pnl !== null ? (
                       <span className={`portfolio-item-pnl ${pnl >= 0 ? 'up' : 'down'}`}>
-                        {isBalanceHidden ? '••••' : `${pnl >= 0 ? '+' : ''}${formatMoney(pnl, quote?.currency || 'INR')}`}
+                        {isBalanceHidden ? '••••' : `${pnl >= 0 ? '+' : ''}${formatMoney(pnl, holdingCurr)}`}
+                      </span>
+                    ) : quote && !quoteSameCurr ? (
+                      <span className="portfolio-status-note">
+                        Quote: {formatMoney(quote.price, quote.currency, false)}
                       </span>
                     ) : (
                       <button
@@ -782,26 +842,51 @@ export const PortfolioSection: React.FC<PortfolioSectionProps> = ({
 
                     {!isEditing && (
                       <div className="portfolio-item-actions">
-                        <button
-                          type="button"
-                          className="portfolio-icon-btn"
-                          onClick={() => {
-                            setEditingHoldingId(item.id);
-                            setEditQty(String(item.quantity));
-                            setEditPrice(String(item.average_buy_price));
-                          }}
-                          aria-label={`Edit ${item.asset_symbol}`}
-                        >
-                          <Pencil size={13} />
-                        </button>
-                        <button
-                          type="button"
-                          className="portfolio-icon-btn danger"
-                          onClick={() => void handleDeleteHolding(item)}
-                          aria-label={`Remove ${item.asset_symbol}`}
-                        >
-                          <Trash2 size={13} />
-                        </button>
+                        {isConfirmingDelete ? (
+                          <>
+                            <button
+                              type="button"
+                              className="portfolio-icon-btn danger"
+                              onClick={() => void handleDeleteHolding(item)}
+                              aria-label={`Confirm remove ${item.asset_symbol}`}
+                              title="Confirm delete"
+                            >
+                              <Check size={13} />
+                            </button>
+                            <button
+                              type="button"
+                              className="portfolio-icon-btn"
+                              onClick={() => setConfirmDeleteKey(null)}
+                              aria-label="Cancel delete"
+                              title="Cancel"
+                            >
+                              <X size={13} />
+                            </button>
+                          </>
+                        ) : (
+                          <>
+                            <button
+                              type="button"
+                              className="portfolio-icon-btn"
+                              onClick={() => {
+                                setEditingHoldingId(item.id);
+                                setEditQty(String(item.quantity));
+                                setEditPrice(String(item.average_buy_price));
+                              }}
+                              aria-label={`Edit ${item.asset_symbol}`}
+                            >
+                              <Pencil size={13} />
+                            </button>
+                            <button
+                              type="button"
+                              className="portfolio-icon-btn danger"
+                              onClick={() => setConfirmDeleteKey(deleteKey)}
+                              aria-label={`Remove ${item.asset_symbol}`}
+                            >
+                              <Trash2 size={13} />
+                            </button>
+                          </>
+                        )}
                       </div>
                     )}
                   </div>
@@ -904,14 +989,39 @@ export const PortfolioSection: React.FC<PortfolioSectionProps> = ({
                         Quote
                       </button>
                     ) : null}
-                    <button
-                      type="button"
-                      className="portfolio-icon-btn danger"
-                      onClick={() => void handleDeleteWatchlist(item)}
-                      aria-label={`Remove ${item.asset_name}`}
-                    >
-                      <Trash2 size={13} />
-                    </button>
+                    <div className="portfolio-item-actions">
+                      {confirmDeleteKey === `watchlist:${item.id}` ? (
+                        <>
+                          <button
+                            type="button"
+                            className="portfolio-icon-btn danger"
+                            onClick={() => void handleDeleteWatchlist(item)}
+                            aria-label={`Confirm remove ${item.asset_name}`}
+                            title="Confirm delete"
+                          >
+                            <Check size={13} />
+                          </button>
+                          <button
+                            type="button"
+                            className="portfolio-icon-btn"
+                            onClick={() => setConfirmDeleteKey(null)}
+                            aria-label="Cancel delete"
+                            title="Cancel"
+                          >
+                            <X size={13} />
+                          </button>
+                        </>
+                      ) : (
+                        <button
+                          type="button"
+                          className="portfolio-icon-btn danger"
+                          onClick={() => setConfirmDeleteKey(`watchlist:${item.id}`)}
+                          aria-label={`Remove ${item.asset_name}`}
+                        >
+                          <Trash2 size={13} />
+                        </button>
+                      )}
+                    </div>
                   </div>
                 </div>
               );

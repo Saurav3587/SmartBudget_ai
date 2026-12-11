@@ -386,7 +386,16 @@ export const App: React.FC = () => {
   const [profileNameInput, setProfileNameInput] = useState('');
   const [profileEmailInput, setProfileEmailInput] = useState('');
   const [profilePhoneInput, setProfilePhoneInput] = useState('');
+  const [profileCurrentPassword, setProfileCurrentPassword] = useState('');
   const [profileSaving, setProfileSaving] = useState(false);
+
+  // Reusable Delete Confirmation state
+  const [pendingDelete, setPendingDelete] = useState<
+    | { kind: 'tx'; id: number; type: 'income' | 'expense'; label: string }
+    | { kind: 'capture'; id: number; label: string }
+    | null
+  >(null);
+  const [deleteConfirming, setDeleteConfirming] = useState(false);
 
   const [photoUploading, setPhotoUploading] = useState(false);
   const photoInputRef = useRef<HTMLInputElement | null>(null);
@@ -484,7 +493,7 @@ export const App: React.FC = () => {
     const token = getStoredToken();
     if (!token) return;
     try {
-      const res = await fetch('/api/transactions/', {
+      const res = await fetch('/api/transactions/?limit=500', {
         headers: { Authorization: `Bearer ${token}` },
       });
       if (res.status === 401) {
@@ -585,13 +594,36 @@ export const App: React.FC = () => {
     };
   }, [currentUser, autoTrackEnabled, autoTrackServerUrl, syncTransactionsFromServer, showToast]);
 
+  const [liveTime, setLiveTime] = useState(() => new Date());
+
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      setLiveTime(new Date());
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  const curYear = liveTime.getFullYear();
+  const curMonth = liveTime.getMonth();
+
   // -------------------------------------------------------------
-  // CALCULATIONS (TOTALS, SAVINGS, CATEGORY SUMS)
+  // CALCULATIONS (TOTALS, SAVINGS, MONTHLY BUDGETS & CATEGORY SUMS)
   // -------------------------------------------------------------
-  const { totalIncome, totalExpenses, netBalance, totalSavings, categoryTotals, topCategoryInfo } = useMemo(() => {
+  const {
+    totalIncome,
+    totalExpenses,
+    netBalance,
+    totalSavings,
+    categoryTotals,
+    monthlyExpenses,
+    monthlyCategoryTotals,
+    topCategoryInfo,
+  } = useMemo(() => {
     let inc = 0;
     let exp = 0;
+    let monthExp = 0;
     const catMap: Record<string, number> = {};
+    const monthCatMap: Record<string, number> = {};
 
     transactions.forEach((tx) => {
       const amt = Number(tx.amount || 0);
@@ -601,6 +633,12 @@ export const App: React.FC = () => {
         exp += amt;
         const cat = (tx.category || tx.title || 'other').toLowerCase();
         catMap[cat] = (catMap[cat] || 0) + amt;
+
+        const dt = new Date(tx.date);
+        if (!Number.isNaN(dt.getTime()) && dt.getFullYear() === curYear && dt.getMonth() === curMonth) {
+          monthExp += amt;
+          monthCatMap[cat] = (monthCatMap[cat] || 0) + amt;
+        }
       }
     });
 
@@ -622,18 +660,11 @@ export const App: React.FC = () => {
       netBalance: net,
       totalSavings: sav,
       categoryTotals: catMap,
+      monthlyExpenses: monthExp,
+      monthlyCategoryTotals: monthCatMap,
       topCategoryInfo: { topCat, topAmt },
     };
-  }, [transactions]);
-
-  const [liveTime, setLiveTime] = useState(() => new Date());
-
-  useEffect(() => {
-    const id = window.setInterval(() => {
-      setLiveTime(new Date());
-    }, 1000);
-    return () => window.clearInterval(id);
-  }, []);
+  }, [transactions, curYear, curMonth]);
 
   // -------------------------------------------------------------
   // CHART.JS REFS & RENDERING
@@ -798,7 +829,7 @@ export const App: React.FC = () => {
         body: JSON.stringify({
           identifier: ident,
           password: loginPassword,
-          remember_me: rememberMe || isAndroidNative(),
+          remember_me: rememberMe,
         }),
       });
 
@@ -865,7 +896,7 @@ export const App: React.FC = () => {
           phone: regPhone.trim(),
           email: regEmail.trim(),
           password: regPassword,
-          remember_me: true,
+          remember_me: rememberMe,
         }),
       });
 
@@ -881,7 +912,7 @@ export const App: React.FC = () => {
         setAuthError('Unexpected response from server');
         return;
       }
-      saveAuthSession(data.access_token, user, true);
+      saveAuthSession(data.access_token, user, rememberMe);
       setRegPassword('');
       setRegConfirmPassword('');
       setPendingUser(user);
@@ -1020,6 +1051,7 @@ export const App: React.FC = () => {
       setProfileEmailInput(currentUser.email || '');
       setProfilePhoneInput(currentUser.phone || '');
     }
+    setProfileCurrentPassword('');
     setCurrentPage('profile');
   };
 
@@ -1036,8 +1068,22 @@ export const App: React.FC = () => {
       showToast('Please enter a valid email ID');
       return;
     }
-    if (!/^\+?\d{10,15}$/.test(cleanedPhone.replace(/[\s\-()]+/g, ''))) {
+    const normalizedPhoneInput = cleanedPhone.replace(/[\s\-()]+/g, '');
+    if (!/^\+?\d{10,15}$/.test(normalizedPhoneInput)) {
       showToast('Enter a valid phone number (10 to 15 digits)');
+      return;
+    }
+
+    const emailChanged =
+      cleanedEmail.toLowerCase() !== (currentUser?.email || '').trim().toLowerCase();
+    const storedPhoneDigits = (currentUser?.phone || '').replace(/\D/g, '');
+    const inputPhoneDigits = normalizedPhoneInput.replace(/\D/g, '');
+    const phoneChanged =
+      normalizedPhoneInput !== (currentUser?.phone || '').replace(/[\s\-()]+/g, '') &&
+      !(storedPhoneDigits.length >= 10 && inputPhoneDigits.length >= 10 && storedPhoneDigits.slice(-10) === inputPhoneDigits.slice(-10));
+    const contactChanged = emailChanged || phoneChanged;
+    if (contactChanged && !profileCurrentPassword) {
+      showToast('Enter your current password to verify email or phone change');
       return;
     }
 
@@ -1059,6 +1105,7 @@ export const App: React.FC = () => {
           name: cleanedName,
           email: cleanedEmail,
           phone: cleanedPhone,
+          ...(contactChanged ? { current_password: profileCurrentPassword } : {}),
         }),
       });
       if (res.status === 401) {
@@ -1070,13 +1117,22 @@ export const App: React.FC = () => {
         showToast(formatApiError(errBody, 'Failed to update profile'));
         return;
       }
-      const updatedUser = (await res.json()) as User;
+      const data = (await res.json()) as User & { access_token?: string };
+      const updatedUser: User = {
+        user_id: data.user_id,
+        name: data.name,
+        email: data.email,
+        phone: data.phone,
+        profile_photo: data.profile_photo,
+        created_at: data.created_at,
+      };
       const persistInLocal = Boolean(localStorage.getItem('kuberix_token'));
-      saveAuthSession(token, updatedUser, persistInLocal);
+      saveAuthSession(data.access_token || token, updatedUser, persistInLocal);
       setCurrentUser(updatedUser);
       setProfileNameInput(updatedUser.name || '');
       setProfileEmailInput(updatedUser.email || '');
       setProfilePhoneInput(updatedUser.phone || '');
+      setProfileCurrentPassword('');
       showToast('Profile information updated');
     } catch {
       showToast('Network error updating profile');
@@ -1596,7 +1652,12 @@ export const App: React.FC = () => {
 
   const handleSaveServerUrl = async (e: React.FormEvent) => {
     e.preventDefault();
-    const cleaned = setSavedServerUrl(autoTrackServerUrl);
+    const rawInput = autoTrackServerUrl.trim();
+    const cleaned = setSavedServerUrl(rawInput);
+    if (rawInput && !cleaned) {
+      showToast('Enter a valid HTTPS server URL');
+      return;
+    }
     setAutoTrackServerUrl(cleaned || getEffectiveApiOrigin());
     const token = getStoredToken();
     if (token) {
@@ -1930,8 +1991,20 @@ export const App: React.FC = () => {
     showToast('Transaction removed');
   };
 
-  // -------------------------------------------------------------
-  // BUDGET SETTINGS HANDLER
+  const confirmAndRunDelete = async () => {
+    if (!pendingDelete) return;
+    setDeleteConfirming(true);
+    try {
+      if (pendingDelete.kind === 'capture') {
+        await handleUndoCapture(pendingDelete.id);
+      } else {
+        await handleDeleteTransaction(pendingDelete.id, pendingDelete.type);
+      }
+    } finally {
+      setDeleteConfirming(false);
+      setPendingDelete(null);
+    }
+  };
   // -------------------------------------------------------------
   const openBudgetModal = () => {
     setBudgetOverallInput(String(budgetLimits.overall ?? DEFAULT_LIMITS.overall));
@@ -2122,13 +2195,22 @@ export const App: React.FC = () => {
     const token = getStoredToken();
 
     if (action === 'remove') {
-      const match = transactions.find(
-        (t) => t.type === 'expense' && (t.category === category || Math.abs(t.amount - amount) < 1)
-      );
+      const match = transactions.find((t) => {
+        if (t.type !== 'expense') return false;
+        const txCat = (t.category || t.title || '').toLowerCase();
+        const sameAmt = Math.abs(t.amount - amount) < 1;
+        return category !== 'other' ? txCat === category && sameAmt : sameAmt;
+      });
       if (match) {
-        await handleDeleteTransaction(match.id, match.type);
+        setModalVoice(false);
+        setPendingDelete({
+          kind: 'tx',
+          id: match.id,
+          type: match.type,
+          label: `${capitalize(match.category || match.title || 'Expense')} (${formatCurrency(match.amount)})`,
+        });
       } else {
-        showToast(`No matching expense found for ${capitalize(category)} of ${formatCurrency(amount)}`);
+        showToast(`No exact expense match found for ${capitalize(category)} of ${formatCurrency(amount)}`);
       }
     } else if (action === 'income') {
       if (!token) {
@@ -2320,13 +2402,13 @@ export const App: React.FC = () => {
     });
   }, [transactions, txFilterType, txSearchQuery]);
 
-  // Budget calculations
-  const budgetSpent = totalExpenses;
+  // Budget calculations (strictly current calendar month)
+  const budgetSpent = monthlyExpenses;
   const budgetOverall = budgetLimits.overall || DEFAULT_LIMITS.overall;
   const budgetRatio = budgetOverall > 0 ? Math.round((budgetSpent / budgetOverall) * 100) : 0;
   const budgetRemaining = budgetOverall - budgetSpent;
 
-  // Active category budget rows (no emojis, uniform dot + label)
+  // Active category budget rows (current calendar month)
   const activeCategoryBudgets = useMemo(() => {
     const list: Array<{ key: string; label: string; spent: number; limit: number }> = [];
     const meta: Record<string, { label: string; defaultLimit: number }> = {
@@ -2339,7 +2421,7 @@ export const App: React.FC = () => {
       education: { label: 'Education', defaultLimit: 5000 },
     };
 
-    Object.entries(categoryTotals).forEach(([key, amount]) => {
+    Object.entries(monthlyCategoryTotals).forEach(([key, amount]) => {
       if (amount > 0) {
         const k = key.toLowerCase();
         const m = meta[k] || { label: capitalize(k), defaultLimit: Math.max(5000, Math.round(amount * 1.25)) };
@@ -2350,7 +2432,7 @@ export const App: React.FC = () => {
 
     list.sort((a, b) => b.spent - a.spent);
     return list;
-  }, [categoryTotals, budgetLimits]);
+  }, [monthlyCategoryTotals, budgetLimits]);
 
   // =============================================================
   // SCREEN 1: DEDICATED AUTHENTICATION (LOGIN & SIGN UP PAGES)
@@ -2805,7 +2887,14 @@ export const App: React.FC = () => {
                             <button
                               type="button"
                               className="tx-action-btn delete"
-                              onClick={() => handleDeleteTransaction(tx.id, tx.type)}
+                              onClick={() =>
+                                setPendingDelete({
+                                  kind: 'tx',
+                                  id: tx.id,
+                                  type: tx.type,
+                                  label: `${tx.description || tx.title} (${formatCurrency(tx.amount)})`,
+                                })
+                              }
                             >
                               Delete
                             </button>
@@ -3052,7 +3141,14 @@ export const App: React.FC = () => {
                             <button
                               type="button"
                               className="tx-action-btn delete"
-                              onClick={() => handleDeleteTransaction(tx.id, tx.type)}
+                              onClick={() =>
+                                setPendingDelete({
+                                  kind: 'tx',
+                                  id: tx.id,
+                                  type: tx.type,
+                                  label: `${tx.description || tx.title} (${formatCurrency(tx.amount)})`,
+                                })
+                              }
                             >
                               Delete
                             </button>
@@ -3074,7 +3170,7 @@ export const App: React.FC = () => {
           <div className="app-page" key="page-invest">
             <PortfolioSection
               key={currentUser.user_id}
-              monthlyExpenses={totalExpenses}
+              monthlyExpenses={monthlyExpenses}
               totalSavings={totalSavings}
               isBalanceHidden={isBalanceHidden}
               getToken={getStoredToken}
@@ -3251,6 +3347,24 @@ export const App: React.FC = () => {
                     />
                   </div>
                 </div>
+
+                {(profileEmailInput.trim().toLowerCase() !== (currentUser.email || '').trim().toLowerCase() ||
+                  profilePhoneInput.replace(/[\s\-()]+/g, '') !== (currentUser.phone || '').replace(/[\s\-()]+/g, '')) && (
+                  <div className="form-group">
+                    <label htmlFor="profileCurrentPassword">Current Password (required to change email/phone)</label>
+                    <div className="input-wrap">
+                      <input
+                        type="password"
+                        id="profileCurrentPassword"
+                        value={profileCurrentPassword}
+                        onChange={(e) => setProfileCurrentPassword(e.target.value)}
+                        placeholder="Enter current password to verify"
+                        required
+                        autoComplete="current-password"
+                      />
+                    </div>
+                  </div>
+                )}
 
                 <button type="submit" className="submit-btn primary-btn" disabled={profileSaving}>
                   <span>{profileSaving ? 'Saving...' : 'Save Profile Changes'}</span>
@@ -3702,7 +3816,14 @@ export const App: React.FC = () => {
                 <button
                   type="button"
                   className="delete-outline-btn"
-                  onClick={() => handleDeleteTransaction(modalEditExpense.id, modalEditExpense.type)}
+                  onClick={() =>
+                    setPendingDelete({
+                      kind: 'tx',
+                      id: modalEditExpense.id,
+                      type: modalEditExpense.type,
+                      label: `${modalEditExpense.description || modalEditExpense.title} (${formatCurrency(modalEditExpense.amount)})`,
+                    })
+                  }
                 >
                   <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
                     <polyline points="3 6 5 6 21 6" />
@@ -4473,7 +4594,13 @@ export const App: React.FC = () => {
                             <button
                               type="button"
                               className="undo-capture-btn"
-                              onClick={() => void handleUndoCapture(log.id)}
+                              onClick={() =>
+                                setPendingDelete({
+                                  kind: 'capture',
+                                  id: log.id,
+                                  label: log.raw_text.slice(0, 80),
+                                })
+                              }
                             >
                               Undo
                             </button>
@@ -4606,23 +4733,79 @@ export const App: React.FC = () => {
                     </div>
                   )}
 
-                  <form className="autotrack-server-form" onSubmit={handleSaveServerUrl} style={{ marginTop: '6px' }}>
-                    <label htmlFor="autoTrackServerInput">Custom App Server URL (Optional override before APK build)</label>
-                    <div className="auth-server-row">
-                      <input
-                        id="autoTrackServerInput"
-                        type="url"
-                        value={autoTrackServerUrl}
-                        onChange={(e) => setAutoTrackServerUrl(e.target.value)}
-                        placeholder="https://your-deployed-app.onrender.com"
-                      />
-                      <button type="submit" className="mini-save-btn">
-                        Save
-                      </button>
-                    </div>
-                  </form>
+                  {isAndroidNative() && !getEffectiveApiOrigin() ? (
+                    <form className="autotrack-server-form" onSubmit={handleSaveServerUrl} style={{ marginTop: '6px' }}>
+                      <label htmlFor="autoTrackServerInput">App Server Link</label>
+                      <div className="auth-server-row">
+                        <input
+                          id="autoTrackServerInput"
+                          type="url"
+                          value={autoTrackServerUrl}
+                          onChange={(e) => setAutoTrackServerUrl(e.target.value)}
+                          placeholder="https://your-deployed-app.onrender.com"
+                        />
+                        <button type="submit" className="mini-save-btn">
+                          Save
+                        </button>
+                      </div>
+                    </form>
+                  ) : isAndroidNative() ? (
+                    <p style={{ fontSize: '12px', color: 'var(--text-muted)', marginTop: '8px' }}>
+                      Connected server: <code>{getEffectiveApiOrigin()}</code>
+                    </p>
+                  ) : null}
                 </div>
               )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* DELETE CONFIRMATION MODAL */}
+      {pendingDelete && (
+        <div
+          className="modal-overlay"
+          onClick={(e) => e.target === e.currentTarget && !deleteConfirming && setPendingDelete(null)}
+        >
+          <div className="modal-card modal-compact">
+            <div className="modal-header">
+              <h2>Confirm Removal</h2>
+              <button
+                type="button"
+                className="modal-close-btn"
+                onClick={() => !deleteConfirming && setPendingDelete(null)}
+                aria-label="Close confirmation"
+              >
+                <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" strokeWidth="2.5">
+                  <line x1="18" y1="6" x2="6" y2="18" />
+                  <line x1="6" y1="6" x2="18" y2="18" />
+                </svg>
+              </button>
+            </div>
+            <div className="modal-body-stack">
+              <p style={{ fontSize: '14px', color: 'var(--text-secondary)', lineHeight: 1.45 }}>
+                Remove <strong>{pendingDelete.label}</strong>? This action cannot be undone.
+              </p>
+              <div className="modal-actions-dual">
+                <button
+                  type="button"
+                  className="submit-btn"
+                  style={{ background: 'var(--canvas-bg)', color: 'var(--text-primary)', border: '1px solid var(--border-card)' }}
+                  disabled={deleteConfirming}
+                  onClick={() => setPendingDelete(null)}
+                >
+                  <span>Cancel</span>
+                </button>
+                <button
+                  type="button"
+                  className="delete-outline-btn"
+                  style={{ background: 'var(--expense-red)', color: '#fff', borderColor: 'var(--expense-red)' }}
+                  disabled={deleteConfirming}
+                  onClick={() => void confirmAndRunDelete()}
+                >
+                  <span>{deleteConfirming ? 'Removing...' : 'Remove'}</span>
+                </button>
+              </div>
             </div>
           </div>
         </div>

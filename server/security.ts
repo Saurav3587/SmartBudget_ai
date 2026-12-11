@@ -175,7 +175,11 @@ export function requireAuth(req: Request, res: Response, next: NextFunction): vo
     return;
   }
   const storedUser = store.users.find((u) => u.user_id === user.user_id);
-  if (storedUser && (storedUser.token_version ?? 1) !== (user.token_version ?? 1)) {
+  if (!storedUser) {
+    res.status(401).json({ detail: 'Account not found or session no longer valid.' });
+    return;
+  }
+  if ((storedUser.token_version ?? 1) !== (user.token_version ?? 1)) {
     res.status(401).json({ detail: 'Session expired after password update. Please sign in again.' });
     return;
   }
