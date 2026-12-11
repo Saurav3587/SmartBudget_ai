@@ -11,6 +11,7 @@ export interface UserRecord {
   phone: string | null;
   password_hash: string;
   profile_photo: string | null;
+  token_version?: number;
   created_at: string;
 }
 
@@ -316,6 +317,7 @@ const CREATE_TABLE_STATEMENTS = [
     phone VARCHAR(20) UNIQUE NULL,
     password_hash VARCHAR(255) NOT NULL,
     profile_photo MEDIUMTEXT NULL,
+    token_version INT NOT NULL DEFAULT 1,
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP
   )`,
   `CREATE TABLE IF NOT EXISTS incomes (
@@ -426,6 +428,7 @@ async function loadFromMysql(pool: Pool): Promise<void> {
       phone: r.phone ? String(r.phone) : null,
       password_hash: String(r.password_hash),
       profile_photo: r.profile_photo ? String(r.profile_photo) : null,
+      token_version: r.token_version !== undefined && r.token_version !== null ? Number(r.token_version) : 1,
       created_at: fromMysqlDatetime(r.created_at),
     })),
     incomes: incRows.map((r) => ({
@@ -536,12 +539,23 @@ async function syncStoreToMysql(): Promise<boolean> {
       conn,
       'users',
       store.users,
-      `INSERT INTO users (id, user_id, name, email, phone, password_hash, profile_photo, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      `INSERT INTO users (id, user_id, name, email, phone, password_hash, profile_photo, token_version, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON DUPLICATE KEY UPDATE
          name=VALUES(name), email=VALUES(email), phone=VALUES(phone),
-         password_hash=VALUES(password_hash), profile_photo=VALUES(profile_photo)`,
-      (u) => [u.id, u.user_id, u.name, u.email, u.phone, u.password_hash, u.profile_photo, toMysqlDatetime(u.created_at)],
+         password_hash=VALUES(password_hash), profile_photo=VALUES(profile_photo),
+         token_version=VALUES(token_version)`,
+      (u) => [
+        u.id,
+        u.user_id,
+        u.name,
+        u.email,
+        u.phone,
+        u.password_hash,
+        u.profile_photo,
+        u.token_version ?? 1,
+        toMysqlDatetime(u.created_at),
+      ],
     );
     await syncTableDiff(
       conn,
@@ -692,6 +706,12 @@ export async function initStorePersistence(): Promise<void> {
 
       for (const ddl of CREATE_TABLE_STATEMENTS) {
         await dbPool.query(ddl);
+      }
+      const [tvCols] = await dbPool.query<RowDataPacket[]>(
+        "SHOW COLUMNS FROM users LIKE 'token_version'",
+      );
+      if (!Array.isArray(tvCols) || tvCols.length === 0) {
+        await dbPool.query('ALTER TABLE users ADD COLUMN token_version INT NOT NULL DEFAULT 1');
       }
       await loadFromMysql(dbPool);
       persistenceMode = 'tidb';

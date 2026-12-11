@@ -171,6 +171,111 @@ test('express server handles health, Capacitor CORS, remember_me auth, and user 
     });
     assert.equal(dash.status, 200);
     assert.equal((await dash.json()).total_expenses, 180);
+
+    // Holdings & Watchlist CRUD + user isolation
+    const addHold = await fetch(`${base}/api/holdings/`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({
+        asset_name: 'Reliance Industries',
+        asset_symbol: 'RELIANCE.NS',
+        asset_type: 'Stock',
+        quantity: 2,
+        average_buy_price: 2500,
+      }),
+    });
+    assert.equal(addHold.status, 201);
+    const createdHold = (await addHold.json()) as { id: number; asset_symbol: string };
+    assert.equal(createdHold.asset_symbol, 'RELIANCE.NS');
+
+    const updHold = await fetch(`${base}/api/holdings/${createdHold.id}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ quantity: 5, average_buy_price: 2450 }),
+    });
+    assert.equal(updHold.status, 200);
+    assert.equal((await updHold.json()).quantity, 5);
+
+    const addWl = await fetch(`${base}/api/watchlist/`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({
+        asset_name: 'Tata Consultancy',
+        asset_type: 'Stock',
+        asset_symbol: 'TCS.NS',
+      }),
+    });
+    assert.equal(addWl.status, 200);
+
+    // Signup remember_me issues a 30-day JWT
+    const regLong = await fetch(`${base}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Long Session User',
+        email: 'longsession@example.com',
+        phone: '+919876500222',
+        password: 'Test@1234',
+        remember_me: true,
+      }),
+    });
+    assert.equal(regLong.status, 201);
+    const { access_token: regLongToken } = (await regLong.json()) as { access_token: string };
+    const regPayload = JSON.parse(Buffer.from(regLongToken.split('.')[1], 'base64url').toString('utf8')) as {
+      iat: number;
+      exp: number;
+      tv: number;
+    };
+    assert.equal(regPayload.exp - regPayload.iat, 60 * 60 * 24 * 30);
+    assert.equal(regPayload.tv, 1);
+
+    // Password change revokes old JWTs and rotates token_version
+    const pwChange = await fetch(`${base}/api/auth/password`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${regLongToken}` },
+      body: JSON.stringify({ current_password: 'Test@1234', new_password: 'New@1234' }),
+    });
+    assert.equal(pwChange.status, 200);
+    const { access_token: rotatedToken } = (await pwChange.json()) as { access_token: string };
+    assert.ok(rotatedToken);
+
+    const staleCall = await fetch(`${base}/api/auth/me`, {
+      headers: { Authorization: `Bearer ${regLongToken}` },
+    });
+    assert.equal(staleCall.status, 401);
+
+    const freshCall = await fetch(`${base}/api/auth/me`, {
+      headers: { Authorization: `Bearer ${rotatedToken}` },
+    });
+    assert.equal(freshCall.status, 200);
+    const freshUser = (await freshCall.json()) as { user_id: string };
+
+    // OTP password reset also revokes all existing JWTs
+    store.passwordResetOtps.push({
+      id: store.nextId('otp'),
+      user_id: freshUser.user_id,
+      email: 'longsession@example.com',
+      otp_hash: hashResetOtp(freshUser.user_id, '654321'),
+      attempts: 0,
+      used: false,
+      expires_at: new Date(Date.now() + 5 * 60 * 1000).toISOString(),
+      created_at: new Date().toISOString(),
+    });
+    const otpReset = await fetch(`${base}/api/auth/reset-password`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        identifier: 'longsession@example.com',
+        otp: '654321',
+        new_password: 'Reset@12',
+      }),
+    });
+    assert.equal(otpReset.status, 200);
+
+    const revokedAfterReset = await fetch(`${base}/api/auth/me`, {
+      headers: { Authorization: `Bearer ${rotatedToken}` },
+    });
+    assert.equal(revokedAfterReset.status, 401);
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }

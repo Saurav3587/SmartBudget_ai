@@ -134,16 +134,23 @@ export function createApiRouter(): Router {
       phone: phoneNorm.value,
       password_hash: await hashPassword(password),
       profile_photo: null,
+      token_version: 1,
       created_at: new Date().toISOString(),
     };
     store.users.push(newUser);
     await saveStoreNow();
 
-    const token = createAccessToken({
-      sub: newUser.user_id,
-      email: newUser.email,
-      phone: newUser.phone,
-    });
+    const rememberMe = Boolean(body.remember_me);
+    const expiresMinutes = rememberMe ? 60 * 24 * 30 : undefined;
+    const token = createAccessToken(
+      {
+        sub: newUser.user_id,
+        email: newUser.email,
+        phone: newUser.phone,
+        tv: newUser.token_version ?? 1,
+      },
+      expiresMinutes,
+    );
 
     res.status(201).json({
       access_token: token,
@@ -187,7 +194,7 @@ export function createApiRouter(): Router {
 
     const expiresMinutes = rememberMe ? 60 * 24 * 30 : undefined;
     const token = createAccessToken(
-      { sub: user.user_id, email: user.email, phone: user.phone },
+      { sub: user.user_id, email: user.email, phone: user.phone, tv: user.token_version ?? 1 },
       expiresMinutes
     );
 
@@ -277,8 +284,14 @@ export function createApiRouter(): Router {
       return;
     }
     user.password_hash = await hashPassword(newPassword);
+    user.token_version = (user.token_version ?? 1) + 1;
     await saveStoreNow();
-    res.json({ message: 'Password updated successfully' });
+    const expiresMinutes = req.body?.remember_me === false ? undefined : 60 * 24 * 30;
+    const freshToken = createAccessToken(
+      { sub: user.user_id, email: user.email, phone: user.phone, tv: user.token_version },
+      expiresMinutes,
+    );
+    res.json({ message: 'Password updated successfully', access_token: freshToken });
   });
 
   router.put('/auth/profile-photo', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
@@ -457,6 +470,7 @@ export function createApiRouter(): Router {
     }
 
     user.password_hash = await hashPassword(newPassword);
+    user.token_version = (user.token_version ?? 1) + 1;
     store.passwordResetOtps
       .filter((o) => o.user_id === user.user_id && !o.used)
       .forEach((o) => {

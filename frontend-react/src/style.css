@@ -3061,6 +3061,475 @@ button {
 }
 
 /* =========================================================
+   PORTFOLIO, HOLDINGS & WATCHLIST
+========================================================= */
+.portfolio-card {
+    background: var(--card-surface);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-card);
+    padding: 18px 16px;
+    margin-bottom: 14px;
+}
+
+.portfolio-card-header,
+.portfolio-section-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 14px;
+}
+
+.portfolio-kicker {
+    display: block;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--text-muted);
+    margin-bottom: 2px;
+}
+
+.portfolio-title {
+    font-size: 20px;
+    font-weight: 600;
+    color: var(--text-primary);
+    letter-spacing: -0.01em;
+}
+
+.portfolio-section-head h2 {
+    font-size: 15px;
+    font-weight: 600;
+    color: var(--text-primary);
+}
+
+.portfolio-muted-note,
+.portfolio-status-note {
+    font-size: 12px;
+    color: var(--text-muted);
+}
+
+.portfolio-metrics-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 8px;
+    margin-bottom: 14px;
+}
+
+.portfolio-metric-box {
+    background: var(--canvas-bg);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-inner);
+    padding: 10px;
+    min-width: 0;
+}
+
+.portfolio-metric-label {
+    display: block;
+    font-size: 11px;
+    color: var(--text-muted);
+    margin-bottom: 4px;
+}
+
+.portfolio-metric-value {
+    display: block;
+    font-family: var(--font-mono);
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text-primary);
+    word-break: break-word;
+}
+
+.portfolio-metric-value.is-positive {
+    color: var(--income-green);
+}
+
+.portfolio-metric-value.is-negative {
+    color: var(--expense-red);
+}
+
+.portfolio-reserve-bar {
+    background: var(--canvas-bg);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-inner);
+    padding: 12px;
+}
+
+.portfolio-reserve-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+    font-size: 12px;
+    color: var(--text-secondary);
+    margin-bottom: 8px;
+}
+
+.portfolio-reserve-row strong {
+    color: var(--text-primary);
+    font-family: var(--font-mono);
+}
+
+.portfolio-progress-track {
+    width: 100%;
+    height: 6px;
+    background: var(--card-surface-subtle);
+    border-radius: 999px;
+    overflow: hidden;
+    margin-bottom: 6px;
+}
+
+.portfolio-progress-fill {
+    height: 100%;
+    background: var(--primary);
+    border-radius: 999px;
+    transition: width var(--dur-base) var(--ease-smooth);
+}
+
+.portfolio-reserve-caption {
+    display: block;
+    font-size: 11px;
+    color: var(--text-muted);
+}
+
+.portfolio-search-row {
+    display: flex;
+    gap: 8px;
+}
+
+.portfolio-input-wrap {
+    flex: 1;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    background: var(--canvas-bg);
+    border: 1px solid var(--border-card);
+    border-radius: var(--radius-control);
+    padding: 0 10px;
+    color: var(--text-muted);
+}
+
+.portfolio-input-wrap input {
+    width: 100%;
+    height: 38px;
+    border: none;
+    background: transparent;
+    font-size: 13px;
+    color: var(--text-primary);
+    outline: none;
+}
+
+.portfolio-primary-btn,
+.portfolio-ghost-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    height: 38px;
+    padding: 0 12px;
+    border-radius: var(--radius-control);
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    white-space: nowrap;
+}
+
+.portfolio-primary-btn {
+    background: var(--text-primary);
+    color: var(--card-surface);
+    border: 1px solid var(--text-primary);
+}
+
+.portfolio-primary-btn:disabled,
+.portfolio-ghost-btn:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+}
+
+.portfolio-ghost-btn {
+    background: var(--canvas-bg);
+    color: var(--text-primary);
+    border: 1px solid var(--border-card);
+}
+
+.portfolio-full-btn {
+    width: 100%;
+}
+
+.portfolio-search-results {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 10px;
+}
+
+.portfolio-result-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 10px;
+    border-radius: var(--radius-control);
+    background: var(--canvas-bg);
+    border: 1px solid var(--border-subtle);
+    font-size: 12px;
+    color: var(--text-primary);
+    max-width: 100%;
+    cursor: pointer;
+}
+
+.portfolio-chip-sym {
+    font-family: var(--font-mono);
+    font-weight: 600;
+}
+
+.portfolio-chip-name {
+    color: var(--text-secondary);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    max-width: 180px;
+}
+
+.portfolio-quote-box {
+    margin-top: 12px;
+    padding: 12px;
+    border-radius: var(--radius-inner);
+    background: var(--canvas-bg);
+    border: 1px solid var(--border-card);
+}
+
+.portfolio-quote-top {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 8px;
+}
+
+.portfolio-quote-title-row,
+.portfolio-item-title-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+}
+
+.portfolio-quote-name,
+.portfolio-item-name {
+    font-size: 12px;
+    color: var(--text-secondary);
+    margin-top: 2px;
+}
+
+.portfolio-quote-price-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin-top: 8px;
+}
+
+.portfolio-quote-price {
+    font-family: var(--font-mono);
+    font-size: 20px;
+    font-weight: 600;
+    color: var(--text-primary);
+}
+
+.portfolio-change-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    padding: 3px 8px;
+    border-radius: var(--radius-tag);
+}
+
+.portfolio-change-pill.up,
+.portfolio-item-pnl.up {
+    color: var(--income-green);
+    background: var(--income-surface);
+}
+
+.portfolio-change-pill.down,
+.portfolio-item-pnl.down {
+    color: var(--expense-red);
+    background: var(--expense-surface);
+}
+
+.portfolio-quote-range {
+    display: flex;
+    gap: 14px;
+    font-size: 11px;
+    color: var(--text-muted);
+    margin-top: 6px;
+}
+
+.portfolio-quote-actions {
+    display: flex;
+    gap: 8px;
+    margin-top: 10px;
+}
+
+.portfolio-tag {
+    font-size: 10px;
+    font-family: var(--font-mono);
+    color: var(--text-secondary);
+    background: var(--card-surface-subtle);
+    padding: 2px 6px;
+    border-radius: var(--radius-tag);
+}
+
+.portfolio-inline-form {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    margin-bottom: 12px;
+    padding: 12px;
+    border-radius: var(--radius-inner);
+    background: var(--canvas-bg);
+    border: 1px solid var(--border-subtle);
+}
+
+.portfolio-inline-form input,
+.portfolio-inline-form select {
+    width: 100%;
+    height: 38px;
+    border-radius: var(--radius-control);
+    border: 1px solid var(--border-card);
+    background: var(--card-surface);
+    padding: 0 10px;
+    font-size: 13px;
+    color: var(--text-primary);
+    outline: none;
+}
+
+.portfolio-form-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+}
+
+.portfolio-empty {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    text-align: center;
+    gap: 8px;
+    padding: 18px 12px;
+    color: var(--text-muted);
+    font-size: 13px;
+}
+
+.portfolio-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.portfolio-item-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 10px;
+    padding: 12px;
+    background: var(--canvas-bg);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-inner);
+}
+
+.portfolio-item-main {
+    min-width: 0;
+    flex: 1;
+}
+
+.portfolio-item-meta {
+    display: block;
+    font-size: 11px;
+    color: var(--text-muted);
+    margin-top: 4px;
+    font-family: var(--font-mono);
+}
+
+.portfolio-item-right {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 4px;
+    flex-shrink: 0;
+}
+
+.portfolio-item-val {
+    font-family: var(--font-mono);
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text-primary);
+}
+
+.portfolio-item-pnl {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    padding: 2px 6px;
+    border-radius: var(--radius-tag);
+}
+
+.portfolio-quote-link {
+    background: none;
+    border: none;
+    color: var(--primary);
+    font-size: 11px;
+    font-weight: 500;
+    padding: 0;
+    cursor: pointer;
+}
+
+.portfolio-item-actions,
+.portfolio-edit-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin-top: 4px;
+}
+
+.portfolio-edit-row input {
+    width: 72px;
+    height: 30px;
+    border-radius: var(--radius-tag);
+    border: 1px solid var(--border-card);
+    background: var(--card-surface);
+    padding: 0 6px;
+    font-size: 12px;
+}
+
+.portfolio-icon-btn {
+    width: 28px;
+    height: 28px;
+    border-radius: var(--radius-tag);
+    background: var(--card-surface);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-secondary);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+}
+
+.portfolio-icon-btn.confirm {
+    color: var(--income-green);
+}
+
+.portfolio-icon-btn.danger:hover {
+    color: var(--expense-red);
+}
+
+.portfolio-spin {
+    animation: portfolioSpin 1s linear infinite;
+}
+
+@keyframes portfolioSpin {
+    to {
+        transform: rotate(360deg);
+    }
+}
+
+/* =========================================================
    TOAST NOTIFICATION DOCK
 ========================================================= */
 .toast-dock {

@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import type { Request, Response, NextFunction } from 'express';
+import { store } from './store.ts';
 
 const FALLBACK_SECRET = crypto.randomBytes(32).toString('hex');
 
@@ -28,6 +29,7 @@ export interface AuthUser {
   email: string | null;
   phone: string | null;
   is_demo: boolean;
+  token_version?: number;
 }
 
 declare global {
@@ -107,17 +109,24 @@ export function hashResetOtp(userId: string, otp: string): string {
 
 export function createAccessToken(
   payload:
-    | { sub: string; email?: string | null; phone?: string | null }
-    | { user_id: string; email?: string | null; phone?: string | null },
+    | { sub: string; email?: string | null; phone?: string | null; tv?: number }
+    | { user_id: string; email?: string | null; phone?: string | null; tv?: number; token_version?: number },
   expiresMinutes?: number,
 ): string {
   const sub = 'sub' in payload ? payload.sub : payload.user_id;
+  const tv =
+    'tv' in payload && typeof payload.tv === 'number'
+      ? payload.tv
+      : 'token_version' in payload && typeof payload.token_version === 'number'
+        ? payload.token_version
+        : 1;
   const mins = expiresMinutes && expiresMinutes > 0 ? expiresMinutes : ACCESS_TOKEN_EXPIRE_MINUTES;
   return jwt.sign(
     {
       sub,
       email: payload.email ?? null,
       phone: payload.phone ?? null,
+      tv,
     },
     getJwtSecret(),
     {
@@ -134,11 +143,13 @@ export function verifyBearerToken(token: string): AuthUser | null {
     if (typeof sub !== 'string' || !sub.trim()) {
       return null;
     }
+    const tv = typeof decoded.tv === 'number' && Number.isFinite(decoded.tv) ? decoded.tv : 1;
     return {
       user_id: sub,
       email: typeof decoded.email === 'string' ? decoded.email : null,
       phone: typeof decoded.phone === 'string' ? decoded.phone : null,
       is_demo: false,
+      token_version: tv,
     };
   } catch {
     return null;
@@ -161,6 +172,11 @@ export function requireAuth(req: Request, res: Response, next: NextFunction): vo
   const user = verifyBearerToken(token);
   if (!user) {
     res.status(401).json({ detail: 'Invalid or expired authentication token' });
+    return;
+  }
+  const storedUser = store.users.find((u) => u.user_id === user.user_id);
+  if (storedUser && (storedUser.token_version ?? 1) !== (user.token_version ?? 1)) {
+    res.status(401).json({ detail: 'Session expired after password update. Please sign in again.' });
     return;
   }
   req.authUser = user;

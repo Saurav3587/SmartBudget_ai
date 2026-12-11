@@ -39,6 +39,7 @@ import {
 } from './services/autoTrack';
 
 import { AuthScreen } from './components/AuthScreen';
+import { PortfolioSection } from './components/PortfolioSection';
 import {
   Chart,
   ArcElement,
@@ -434,10 +435,6 @@ export const App: React.FC = () => {
   // Activity Filter & Search
   const [txFilterType, setTxFilterType] = useState<'all' | 'income' | 'expense'>('all');
   const [txSearchQuery, setTxSearchQuery] = useState('');
-
-  // Waitlist form on Invest page
-  const [waitlistEmail, setWaitlistEmail] = useState('');
-  const [waitlistSuccess, setWaitlistSuccess] = useState(false);
 
   // Toast Notification
   const [toastMessage, setToastMessage] = useState<string | null>(null);
@@ -868,6 +865,7 @@ export const App: React.FC = () => {
           phone: regPhone.trim(),
           email: regEmail.trim(),
           password: regPassword,
+          remember_me: true,
         }),
       });
 
@@ -3070,101 +3068,20 @@ export const App: React.FC = () => {
         )}
 
         {/* =====================================================
-            PAGE 4: PORTFOLIO & GOALS
+            PAGE 4: PORTFOLIO & WATCHLIST
         ====================================================== */}
         {currentPage === 'invest' && (
           <div className="app-page" key="page-invest">
-            <div className="invest-coming-soon-card">
-              <div className="coming-soon-badge">Planned release</div>
-
-              <div className="invest-hero-icon">
-                <TrendingUp size={20} strokeWidth={1.5} />
-              </div>
-
-              <h1 className="invest-title">Portfolio & Goals</h1>
-              <p className="invest-subtitle">
-                Track mutual funds, equity holdings, fixed deposits, and long-term savings goals alongside your daily ledger.
-              </p>
-
-              {/* 4 FEATURE OVERVIEW TILES */}
-              <div className="invest-features-grid">
-                <div className="invest-feature-tile">
-                  <div className="feature-tile-icon">
-                    <BarChart3 size={16} strokeWidth={1.5} />
-                  </div>
-                  <div className="feature-tile-text">
-                    <strong>Asset allocation</strong>
-                    <span>View distribution across index funds, gold, and fixed deposits.</span>
-                  </div>
-                </div>
-
-                <div className="invest-feature-tile">
-                  <div className="feature-tile-icon">
-                    <TrendingUp size={16} strokeWidth={1.5} />
-                  </div>
-                  <div className="feature-tile-text">
-                    <strong>Holdings & prices</strong>
-                    <span>Monitor NSE/BSE stock holdings and average purchase cost.</span>
-                  </div>
-                </div>
-
-                <div className="invest-feature-tile">
-                  <div className="feature-tile-icon">
-                    <AlertTriangle size={16} strokeWidth={1.5} />
-                  </div>
-                  <div className="feature-tile-text">
-                    <strong>Emergency reserve check</strong>
-                    <span>Measure liquid savings against six months of core living expenses.</span>
-                  </div>
-                </div>
-
-                <div className="invest-feature-tile">
-                  <div className="feature-tile-icon">
-                    <BookOpen size={16} strokeWidth={1.5} />
-                  </div>
-                  <div className="feature-tile-text">
-                    <strong>Goal milestones</strong>
-                    <span>Set target amounts and timelines for major planned purchases.</span>
-                  </div>
-                </div>
-              </div>
-
-              {/* EARLY ACCESS SIGNUP */}
-              <div className="waitlist-card">
-                <h3>Release notification</h3>
-                <p>Leave your email if you want a note when investment tracking opens</p>
-                {waitlistSuccess ? (
-                  <div className="auth-success-box" style={{ marginBottom: 0 }}>
-                    Saved. We will send an email when investment tracking opens.
-                  </div>
-                ) : (
-                  <form
-                    onSubmit={(e) => {
-                      e.preventDefault();
-                      setWaitlistSuccess(true);
-                      showToast('Email saved for release notification');
-                    }}
-                    className="waitlist-form-row"
-                  >
-                    <input
-                      type="email"
-                      value={waitlistEmail}
-                      onChange={(e) => setWaitlistEmail(e.target.value)}
-                      placeholder="Enter your email address"
-                      required
-                      autoComplete="email"
-                    />
-                    <button type="submit" className="waitlist-btn">
-                      Notify Me
-                    </button>
-                  </form>
-                )}
-              </div>
-
-              <button type="button" className="back-dashboard-btn" onClick={() => setCurrentPage('dashboard')}>
-                <span>Back to Home</span>
-              </button>
-            </div>
+            <PortfolioSection
+              key={currentUser.user_id}
+              monthlyExpenses={totalExpenses}
+              totalSavings={totalSavings}
+              isBalanceHidden={isBalanceHidden}
+              getToken={getStoredToken}
+              onUnauthorized={handleLogout}
+              onShowToast={showToast}
+              onBackHome={() => setCurrentPage('dashboard')}
+            />
           </div>
         )}
         {/* =====================================================
