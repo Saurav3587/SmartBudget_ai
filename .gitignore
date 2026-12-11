@@ -1,6 +1,14 @@
-# Secrets and env
+# Secrets, keys, and env
 .env
 .env.*
+*.keystore
+*.jks
+*.pem
+*.p12
+android/**/app-debug.apk
+android/**/app-release*.apk
+frontend-react/android/**/app-debug.apk
+frontend-react/android/**/app-release*.apk
 
 # Dependencies
 node_modules/

@@ -323,6 +323,13 @@ export function parseNotificationPayload(
   };
 }
 
+export function redactSensitiveNotificationText(raw: string): string {
+  return (raw || '')
+    .replace(/\b(a\/c|acct|account)\s*(?:no\.?|#|:)?\s*[Xx*]*(\d{4,16})/gi, (_, lbl, digits: string) => `${lbl} ****${digits.slice(-4)}`)
+    .replace(/\b(?:avl\.?\s*bal(?:ance)?|available\s+bal(?:ance)?|clear\s+bal(?:ance)?|closing\s+bal(?:ance)?)\s*(?:is|:)?\s*(?:₹|rs\.?|inr)?\s*[0-9,]+(?:\.[0-9]{1,2})?/gi, 'Avl Bal [redacted]')
+    .slice(0, 2000);
+}
+
 function enrichExistingTransaction(
   db: InMemoryStore,
   existingCapture: CapturedNotificationRecord,
@@ -338,12 +345,16 @@ function enrichExistingTransaction(
   if (existingCapture.linked_tx_id === null) return;
 
   if (existingCapture.tx_type === 'income') {
-    const inc = db.incomes.find((i) => i.id === existingCapture.linked_tx_id);
+    const inc = db.incomes.find(
+      (i) => i.id === existingCapture.linked_tx_id && i.user_id === existingCapture.user_id,
+    );
     if (inc && (!inc.source || inc.source.startsWith('UPI via') || ['Other', 'Transfer', 'Gift'].includes(inc.source))) {
       inc.source = `UPI • ${newCp}`.slice(0, 95);
     }
   } else if (existingCapture.tx_type === 'expense') {
-    const exp = db.expenses.find((e) => e.id === existingCapture.linked_tx_id);
+    const exp = db.expenses.find(
+      (e) => e.id === existingCapture.linked_tx_id && e.user_id === existingCapture.user_id,
+    );
     if (exp) {
       exp.description = `${newCp} (via ${appName}) [Auto]`.slice(0, 250);
     }
@@ -359,8 +370,13 @@ export function processAndIngestNotification(
   rawText: string,
   nowMs = Date.now()
 ) {
+  const safeEventMs =
+    Number.isFinite(nowMs) && Math.abs(Date.now() - nowMs) <= 24 * 60 * 60 * 1000
+      ? nowMs
+      : Date.now();
   const parsed = parseNotificationPayload(packageName, appName, title, rawText);
-  const nowIso = new Date(nowMs).toISOString();
+  const redactedRaw = redactSensitiveNotificationText(rawText);
+  const nowIso = new Date(safeEventMs).toISOString();
 
   const recentCandidates = db.notifications
     .filter((n) => n.user_id === userId)
@@ -368,7 +384,7 @@ export function processAndIngestNotification(
     .slice(0, 40);
 
   // 1. Exact duplicate OS re-post guard within 10 minutes
-  const window10m = nowMs - 10 * 60 * 1000;
+  const window10m = safeEventMs - 10 * 60 * 1000;
   for (const prev of recentCandidates) {
     const prevMs = new Date(prev.received_at).getTime();
     if (prev.fingerprint === parsed.fingerprint && prevMs >= window10m) {
@@ -391,7 +407,7 @@ export function processAndIngestNotification(
       app_name: parsed.app_name.slice(0, 100),
       source_kind: parsed.source_kind.slice(0, 30),
       title: (title || '').slice(0, 255),
-      raw_text: rawText.slice(0, 2000),
+      raw_text: redactedRaw,
       fingerprint: parsed.fingerprint,
       utr_ref: parsed.utr_ref,
       tx_type: 'ignored',
@@ -416,8 +432,8 @@ export function processAndIngestNotification(
   }
 
   // 2. UTR match (24h) or cross-channel dual-notification match (5m)
-  const window5m = nowMs - 5 * 60 * 1000;
-  const window24h = nowMs - 24 * 60 * 60 * 1000;
+  const window5m = safeEventMs - 5 * 60 * 1000;
+  const window24h = safeEventMs - 24 * 60 * 60 * 1000;
   let matchedPrimary: CapturedNotificationRecord | null = null;
   let dedupReason: string | null = null;
 
@@ -460,7 +476,7 @@ export function processAndIngestNotification(
       app_name: parsed.app_name.slice(0, 100),
       source_kind: parsed.source_kind.slice(0, 30),
       title: (title || '').slice(0, 255),
-      raw_text: rawText.slice(0, 2000),
+      raw_text: redactedRaw,
       fingerprint: parsed.fingerprint,
       utr_ref: parsed.utr_ref,
       tx_type: parsed.tx_type,
@@ -539,7 +555,7 @@ export function processAndIngestNotification(
     app_name: parsed.app_name.slice(0, 100),
     source_kind: parsed.source_kind.slice(0, 30),
     title: (title || '').slice(0, 255),
-    raw_text: rawText.slice(0, 2000),
+    raw_text: redactedRaw,
     fingerprint: parsed.fingerprint,
     utr_ref: parsed.utr_ref,
     tx_type: parsed.tx_type,

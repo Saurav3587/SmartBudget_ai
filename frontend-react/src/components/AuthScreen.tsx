@@ -72,7 +72,7 @@ export interface AuthScreenProps {
   onSaveServerUrl: (e: FormEvent) => void;
 }
 
-const GOALS = ['Track UPI spends', 'Save more', 'Split bills easily'];
+const GOALS = ['Track UPI spends', 'Monthly budgets', 'AI spending advisor'];
 
 const CONFETTI: Array<{ tx: string; ty: string; r: string; c: string; d: string; round?: boolean }> = [
   { tx: '-78px', ty: '-70px', r: '150deg', c: '#22C55E', d: '.58s' },
@@ -113,8 +113,17 @@ export function AuthScreen(props: AuthScreenProps) {
     () => typeof window !== 'undefined' && window.matchMedia('(prefers-reduced-motion: reduce)').matches,
   );
   const [splashDone, setSplashDone] = useState(false);
-  const [balance, setBalance] = useState(0);
-  const [goal, setGoal] = useState(GOALS[0]);
+  const [balance, setBalance] = useState(48250);
+  const [goal, setGoal] = useState(() => {
+    try {
+      const saved = window.localStorage.getItem('kuberix_focus_goal');
+      return saved && GOALS.includes(saved) ? saved : GOALS[0];
+    } catch {
+      return GOALS[0];
+    }
+  });
+  const [showTermsNote, setShowTermsNote] = useState(false);
+  const [resendCooldown, setResendCooldown] = useState(0);
   const splashTimerRef = useRef<number | null>(null);
   const countedRef = useRef(false);
   const onEnterRef = useRef(onEnter);
@@ -123,10 +132,10 @@ export function AuthScreen(props: AuthScreenProps) {
     onEnterRef.current = onEnter;
   }, [onEnter]);
 
-  // Splash: 1.55s, tap to skip, replayable from the footer.
+  // Brief launch splash; reduced motion stays fast and tap skips immediately.
   useEffect(() => {
     const dismiss = () => setSplashDone(true);
-    splashTimerRef.current = window.setTimeout(dismiss, reducedMotion ? 800 : 1550);
+    splashTimerRef.current = window.setTimeout(dismiss, reducedMotion ? 200 : 450);
     return () => {
       if (splashTimerRef.current !== null) window.clearTimeout(splashTimerRef.current);
     };
@@ -135,15 +144,30 @@ export function AuthScreen(props: AuthScreenProps) {
   const replaySplash = () => {
     if (splashTimerRef.current !== null) window.clearTimeout(splashTimerRef.current);
     setSplashDone(false);
-    splashTimerRef.current = window.setTimeout(() => setSplashDone(true), reducedMotion ? 800 : 1550);
+    splashTimerRef.current = window.setTimeout(() => setSplashDone(true), reducedMotion ? 200 : 450);
   };
 
-  // Animated balance counter on the hero card, once the splash lifts.
+  // Resend OTP cooldown timer while in Forgot Password -> Verify step.
+  useEffect(() => {
+    const nextVal = authView === 'forgot' && forgotStep === 'verify' ? 45 : 0;
+    const t = window.setTimeout(() => {
+      setResendCooldown((prev) => (nextVal === 0 ? 0 : prev > 0 ? prev : nextVal));
+    }, 0);
+    return () => window.clearTimeout(t);
+  }, [authView, forgotStep]);
+
+  useEffect(() => {
+    if (resendCooldown <= 0) return;
+    const t = window.setTimeout(() => setResendCooldown((c) => Math.max(0, c - 1)), 1000);
+    return () => window.clearTimeout(t);
+  }, [resendCooldown]);
+
+  // Animated sample counter settles quickly once the splash lifts.
   useEffect(() => {
     if (!splashDone || countedRef.current) return;
     countedRef.current = true;
     const target = 48250;
-    const duration = reducedMotion ? 1 : 1600;
+    const duration = reducedMotion ? 1 : 450;
     let start: number | null = null;
     let raf = 0;
     const tick = (ts: number) => {
@@ -157,17 +181,27 @@ export function AuthScreen(props: AuthScreenProps) {
     return () => cancelAnimationFrame(raf);
   }, [splashDone, reducedMotion]);
 
-  // Success overlay auto-enters the app after the tick animation plays out.
+  // Success overlay auto-enters the app promptly after confirmation.
   useEffect(() => {
     if (!authSuccess) return;
-    const t = window.setTimeout(() => onEnterRef.current(), 3400);
+    const t = window.setTimeout(() => onEnterRef.current(), reducedMotion ? 400 : 1200);
     return () => window.clearTimeout(t);
-  }, [authSuccess]);
+  }, [authSuccess, reducedMotion]);
 
-  const stepIndex = authView === 'login' ? 0 : 1;
-  const activeStep = authSuccess ? 3 : stepIndex + 1;
+  const activeSegments =
+    authView === 'forgot' ? (forgotStep === 'verify' ? 2 : 1) : authView === 'register' ? 2 : 1;
+  const totalSegments = authView === 'forgot' ? 2 : 2;
+  const headerLabel = authSuccess
+    ? 'Ready'
+    : authView === 'login'
+      ? 'Sign in'
+      : authView === 'register'
+        ? 'Create account'
+        : forgotStep === 'request'
+          ? 'Step 1 of 2'
+          : 'Step 2 of 2';
 
-  const hasLength = regPassword.length >= 8 && regPassword.length <= 12;
+  const hasLength = regPassword.length >= 8 && regPassword.length <= 64;
   const hasAlpha = /[A-Za-z]/.test(regPassword);
   const hasNumber = /\d/.test(regPassword);
   const hasSpecial = /[^A-Za-z0-9\s]/.test(regPassword);
@@ -178,9 +212,9 @@ export function AuthScreen(props: AuthScreenProps) {
       ? {
           title: (
             <>
-              Har rupaiya.
+              Every rupee.
               <br />
-              <span className="kb-hl">Poora hisaab.</span>
+              <span className="kb-hl">Tracked clearly.</span>
             </>
           ),
           text: 'Sign in with your email or phone and password — your UPI ledger, budgets and insights are waiting.',
@@ -294,12 +328,22 @@ export function AuthScreen(props: AuthScreenProps) {
               <b>{goal}</b>
             </div>
           </div>
-          <button className="kb-cta" type="button" onClick={onEnter}>
+          <button
+            className="kb-cta"
+            type="button"
+            onClick={onEnter}
+            tabIndex={authSuccess ? undefined : -1}
+          >
             <span className="kb-label">
               Open my Kuberix <ArrowRight size={14} strokeWidth={2.6} />
             </span>
           </button>
-          <button className="kb-ghost" type="button" onClick={onRestart}>
+          <button
+            className="kb-ghost"
+            type="button"
+            onClick={onRestart}
+            tabIndex={authSuccess ? undefined : -1}
+          >
             Start over
           </button>
         </div>
@@ -321,11 +365,11 @@ export function AuthScreen(props: AuthScreenProps) {
               </button>
             )}
             <div className="kb-segs" aria-hidden="true">
-              {[0, 1, 2].map((i) => (
-                <i key={i} className={i < activeStep ? 'on' : ''} />
+              {Array.from({ length: totalSegments }, (_, i) => (
+                <i key={i} className={i < activeSegments ? 'on' : ''} />
               ))}
             </div>
-            <span className="kb-step-label">Step {activeStep} of 3</span>
+            <span className="kb-step-label">{headerLabel}</span>
           </div>
 
           <section className="kb-hero">
@@ -400,7 +444,11 @@ export function AuthScreen(props: AuthScreenProps) {
           </section>
 
           <section className="kb-sheet">
-            {authError && <div className="kb-error-box">{authError}</div>}
+            {authError && (
+              <div className="kb-error-box" role="alert">
+                {authError}
+              </div>
+            )}
 
             <div key={`${authView}-${forgotStep}`} className="kb-panel">
               {authView === 'login' && (
@@ -551,9 +599,9 @@ export function AuthScreen(props: AuthScreenProps) {
                           setRegPassword(e.target.value);
                           clearError();
                         }}
-                        placeholder="8–12 chars (e.g. Kuber@26)"
+                        placeholder="8–64 chars (e.g. Kuber@26)"
                         minLength={8}
-                        maxLength={12}
+                        maxLength={64}
                         required
                         autoComplete="new-password"
                       />
@@ -567,7 +615,7 @@ export function AuthScreen(props: AuthScreenProps) {
                       </button>
                     </div>
                     <div className="kb-rules">
-                      <span className={hasLength ? 'met' : ''}>{hasLength ? <Check size={13} /> : <span>·</span>} 8–12 characters</span>
+                      <span className={hasLength ? 'met' : ''}>{hasLength ? <Check size={13} /> : <span>·</span>} 8–64 characters</span>
                       <span className={hasAlpha ? 'met' : ''}>{hasAlpha ? <Check size={13} /> : <span>·</span>} Alphabet (A–Z)</span>
                       <span className={hasNumber ? 'met' : ''}>{hasNumber ? <Check size={13} /> : <span>·</span>} Number (0–9)</span>
                       <span className={hasSpecial ? 'met' : ''}>{hasSpecial ? <Check size={13} /> : <span>·</span>} Special symbol</span>
@@ -590,7 +638,7 @@ export function AuthScreen(props: AuthScreenProps) {
                         }}
                         placeholder="Re-enter your password"
                         minLength={8}
-                        maxLength={12}
+                        maxLength={64}
                         required
                         autoComplete="new-password"
                       />
@@ -605,14 +653,21 @@ export function AuthScreen(props: AuthScreenProps) {
                     </div>
                   </div>
                   <div className="kb-goals">
-                    <span>Your first goal</span>
+                    <span>Your focus</span>
                     {GOALS.map((g) => (
                       <button
                         key={g}
                         type="button"
                         className="kb-goal"
                         aria-pressed={goal === g}
-                        onClick={() => setGoal(g)}
+                        onClick={() => {
+                          setGoal(g);
+                          try {
+                            window.localStorage.setItem('kuberix_focus_goal', g);
+                          } catch {
+                            // ignore storage failure
+                          }
+                        }}
                       >
                         {g}
                       </button>
@@ -626,8 +681,25 @@ export function AuthScreen(props: AuthScreenProps) {
                   <label className="kb-check-row">
                     <input type="checkbox" checked={agreeTerms} onChange={(e) => setAgreeTerms(e.target.checked)} />
                     <span className="kb-check-box">{agreeTerms && <Check size={13} strokeWidth={2.4} />}</span>
-                    <span>I agree to Terms &amp; Privacy Policy</span>
+                    <span>
+                      I agree to{' '}
+                      <button
+                        type="button"
+                        className="kb-inline-link"
+                        onClick={(e) => {
+                          e.preventDefault();
+                          setShowTermsNote((v) => !v);
+                        }}
+                      >
+                        Terms &amp; Privacy Notice
+                      </button>
+                    </span>
                   </label>
+                  {showTermsNote && (
+                    <div className="kb-info-box">
+                      Kuberix stores your ledger in our database so your account syncs across devices. When you ask the AI Advisor or scan receipts/statements, relevant text is sent to Gemini if configured. You can export or delete your account anytime in Profile.
+                    </div>
+                  )}
                   <button className={`kb-cta${authLoading ? ' loading' : ''}`} type="submit" disabled={authLoading}>
                     <span className="kb-shine" aria-hidden="true" />
                     <span className="kb-label">
@@ -716,6 +788,7 @@ export function AuthScreen(props: AuthScreenProps) {
                         }}
                         placeholder="Enter 6-digit code"
                         maxLength={6}
+                        autoComplete="one-time-code"
                         required
                       />
                     </div>
@@ -732,9 +805,9 @@ export function AuthScreen(props: AuthScreenProps) {
                           setForgotNewPassword(e.target.value);
                           clearError();
                         }}
-                        placeholder="8–12 chars, letters, numbers & symbol"
+                        placeholder="8–64 chars, letters, numbers & symbol"
                         minLength={8}
-                        maxLength={12}
+                        maxLength={64}
                         required
                         autoComplete="new-password"
                       />
@@ -762,7 +835,7 @@ export function AuthScreen(props: AuthScreenProps) {
                         }}
                         placeholder="Re-enter your new password"
                         minLength={8}
-                        maxLength={12}
+                        maxLength={64}
                         required
                         autoComplete="new-password"
                       />
@@ -785,8 +858,16 @@ export function AuthScreen(props: AuthScreenProps) {
                     <span className="kb-spinner" aria-hidden="true" />
                   </button>
                   <div className="kb-meta-row">
-                    <button type="button" className="kb-inline-link" onClick={() => onForgotSendOtp()} disabled={authLoading}>
-                      Resend Code
+                    <button
+                      type="button"
+                      className="kb-inline-link"
+                      onClick={() => {
+                        setResendCooldown(45);
+                        onForgotSendOtp();
+                      }}
+                      disabled={authLoading || resendCooldown > 0}
+                    >
+                      {resendCooldown > 0 ? `Resend Code (${resendCooldown}s)` : 'Resend Code'}
                     </button>
                     <button
                       type="button"

@@ -9,21 +9,24 @@ import {
   createAccessToken,
   hashPassword,
   hashResetOtp,
+  isValidEmail,
   normalizePhone,
+  phoneEquals,
   validatePasswordComplexity,
   verifyBearerToken,
   verifyPassword,
 } from './security.ts';
-import { categorizeNarration, normalizeDateStr, parseCsvStatementText } from './imports.ts';
-import { parseNotificationPayload, processAndIngestNotification } from './notifications.ts';
+import { categorizeNarration, MAX_MONEY_AMOUNT, normalizeDateStr, parseCsvStatementText } from './imports.ts';
+import { parseNotificationPayload, processAndIngestNotification, redactSensitiveNotificationText } from './notifications.ts';
 import { generateFallbackFinancialAdvice } from './advisor.ts';
 import { InMemoryStore, store } from './store.ts';
 import { createConfiguredApp } from '../server.ts';
 
-test('password complexity validation enforces 8-12 chars with letters, digits, and symbols', () => {
+test('password complexity validation enforces 8-64 chars with letters, digits, and symbols', () => {
   assert.equal(validatePasswordComplexity('Abc123!@'), null);
+  assert.equal(validatePasswordComplexity('ValidLongPassword@2026'), null);
   assert.ok(validatePasswordComplexity('short1!'));
-  assert.ok(validatePasswordComplexity('Toolongpassword1!'));
+  assert.ok(validatePasswordComplexity('A1!a'.repeat(17)));
   assert.ok(validatePasswordComplexity('abcdefgh'));
   assert.ok(validatePasswordComplexity('Abcdefg1'));
 });
@@ -44,9 +47,19 @@ test('bcrypt password hashing and JWT verification round-trip', async () => {
   assert.notEqual(otpA, otpB);
 });
 
-test('phone normalization accepts valid numbers and rejects invalid ones', () => {
+test('phone canonicalization, email length cap, and date calendar validation', () => {
   assert.equal(normalizePhone('+91 98765-43210').value, '+919876543210');
+  assert.equal(normalizePhone('9876543210').value, '+919876543210');
+  assert.equal(phoneEquals('9876543210', '+919876543210'), true);
+  assert.equal(phoneEquals('+19876543210', '+919876543210'), false);
   assert.ok(normalizePhone('12345').error);
+
+  assert.equal(isValidEmail('user@example.com'), true);
+  assert.equal(isValidEmail(`${'a'.repeat(145)}@example.com`), false);
+
+  assert.equal(normalizeDateStr('2026-02-31'), null);
+  assert.equal(normalizeDateStr('2099-01-01'), null);
+  assert.equal(MAX_MONEY_AMOUNT, 1_000_000_000);
 });
 
 test('CSV bank statement parser extracts debits, credits, categories, and dates', () => {
@@ -103,9 +116,27 @@ test('notification auto-track parses UPI alerts and deduplicates dual SMS + UPI 
   );
   assert.equal(second.status, 'deduplicated');
   assert.equal(db.expenses.length, 1);
+
+  const redacted = redactSensitiveNotificationText(
+    'Acct XX1234 debited Rs.450 via Ref 412345678901 Avl Bal INR 18,450.00'
+  );
+  assert.ok(!redacted.includes('18,450'));
+  assert.ok(!redacted.includes('XX1234'));
+  assert.match(redacted, /412345678901/);
 });
 
-test('fallback financial advisor calculates actionable metrics from live totals', () => {
+test('fallback financial advisor avoids fabricated defaults when totals are zero', () => {
+  const zeroReply = generateFallbackFinancialAdvice('How much should I save?', {
+    total_income: 0,
+    total_expenses: 0,
+    top_category: 'none',
+    top_category_amount: 0,
+    overall_budget_limit: 35000,
+    categories_breakdown: {},
+  });
+  assert.ok(!zeroReply.includes('50,000'));
+  assert.match(zeroReply, /Educational estimates only/i);
+
   const reply = generateFallbackFinancialAdvice('How can I save more money?', {
     total_income: 80000,
     total_expenses: 30000,
@@ -142,6 +173,13 @@ test('express server handles health, Capacitor CORS, remember_me auth, and user 
     });
     assert.equal(cors.status, 204);
     assert.equal(cors.headers.get('access-control-allow-origin'), 'https://localhost');
+
+    const untrustedCors = await fetch(`${base}/api/auth/login`, {
+      method: 'OPTIONS',
+      headers: { Origin: 'https://evil.onrender.com', 'Access-Control-Request-Method': 'POST' },
+    });
+    assert.equal(untrustedCors.status, 204);
+    assert.equal(untrustedCors.headers.get('access-control-allow-origin'), null);
 
     const reg = await fetch(`${base}/api/auth/register`, {
       method: 'POST',
@@ -376,6 +414,120 @@ test('express server handles health, Capacitor CORS, remember_me auth, and user 
       body: JSON.stringify({ category: 'food', amount: 10, description: 'x'.repeat(150_000) }),
     });
     assert.equal(oversizedBody.status, 413);
+
+    // Security headers and disabled x-powered-by
+    assert.equal(healthGet.headers.get('x-powered-by'), null);
+    assert.equal(healthGet.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(healthGet.headers.get('x-frame-options'), 'DENY');
+
+    // Reject extreme money amounts and oversized emails
+    const hugeExp = await fetch(`${base}/api/expenses/`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${activeToken}` },
+      body: JSON.stringify({ category: 'food', amount: 1e308, description: 'Overflow' }),
+    });
+    assert.equal(hugeExp.status, 422);
+
+    const longEmailReg = await fetch(`${base}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Long Email',
+        email: `${'a'.repeat(145)}@example.com`,
+        phone: '+919876500333',
+        password: 'Test@1234',
+      }),
+    });
+    assert.equal(longEmailReg.status, 400);
+
+    // Income note persistence + PUT /income/:id
+    const addInc = await fetch(`${base}/api/income/`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${activeToken}` },
+      body: JSON.stringify({ amount: 5000, source: 'Freelance', note: 'Client retainer' }),
+    });
+    assert.equal(addInc.status, 200);
+    const createdInc = (await addInc.json()) as { id: number; note?: string };
+    assert.equal(createdInc.note, 'Client retainer');
+
+    const updInc = await fetch(`${base}/api/income/${createdInc.id}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${activeToken}` },
+      body: JSON.stringify({ amount: 5500, source: 'Salary', note: 'Updated bonus' }),
+    });
+    assert.equal(updInc.status, 200);
+    const updatedIncJson = (await updInc.json()) as { amount: number; source: string; note?: string };
+    assert.equal(updatedIncJson.amount, 5500);
+    assert.equal(updatedIncJson.note, 'Updated bonus');
+
+    // Statement commit deduplication and date check
+    const firstCommit = await fetch(`${base}/api/imports/commit`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${activeToken}` },
+      body: JSON.stringify({
+        transactions: [
+          { type: 'expense', amount: 275, category: 'food', description: 'Cafe Order', date: '2026-04-02' },
+        ],
+      }),
+    });
+    assert.equal(firstCommit.status, 200);
+    assert.equal((await firstCommit.json()).expense_count, 1);
+
+    const secondCommit = await fetch(`${base}/api/imports/commit`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${activeToken}` },
+      body: JSON.stringify({
+        transactions: [
+          { type: 'expense', amount: 275, category: 'food', description: 'Cafe Order', date: '2026-04-02' },
+        ],
+      }),
+    });
+    assert.equal(secondCommit.status, 200);
+    const dupBody = (await secondCommit.json()) as { expense_count: number; skipped_duplicates: number };
+    assert.equal(dupBody.expense_count, 0);
+    assert.equal(dupBody.skipped_duplicates, 1);
+
+    // Export JSON, logout token revocation, and account deletion
+    const exportRes = await fetch(`${base}/api/auth/export`, {
+      headers: { Authorization: `Bearer ${activeToken}` },
+    });
+    assert.equal(exportRes.status, 200);
+    const exported = (await exportRes.json()) as { user: { email: string }; expenses: unknown[]; incomes: unknown[] };
+    assert.equal(exported.user.email, 'updated-e2e@example.com');
+    assert.ok(exported.expenses.length >= 2);
+    assert.ok(exported.incomes.length >= 1);
+
+    const logoutRes = await fetch(`${base}/api/auth/logout`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${activeToken}` },
+    });
+    assert.equal(logoutRes.status, 200);
+
+    const afterLogout = await fetch(`${base}/api/auth/me`, {
+      headers: { Authorization: `Bearer ${activeToken}` },
+    });
+    assert.equal(afterLogout.status, 401);
+
+    // Login again with canonical phone and delete account completely
+    const relogin = await fetch(`${base}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ identifier: '9876500111', password: 'Test@1234' }),
+    });
+    assert.equal(relogin.status, 200);
+    const { access_token: delToken } = (await relogin.json()) as { access_token: string };
+
+    const delAcct = await fetch(`${base}/api/auth/me`, {
+      method: 'DELETE',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${delToken}` },
+      body: JSON.stringify({ current_password: 'Test@1234' }),
+    });
+    assert.equal(delAcct.status, 200);
+
+    const afterDelete = await fetch(`${base}/api/auth/me`, {
+      headers: { Authorization: `Bearer ${delToken}` },
+    });
+    assert.equal(afterDelete.status, 401);
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
@@ -414,4 +566,43 @@ test('commitMutation rolls back in-memory state when persistence fails', () => {
   } finally {
     fs.rmSync(tmpFile, { force: true });
   }
+});
+
+test('corrupt JSON store is quarantined instead of silently overwritten', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kuberix-corrupt-'));
+  const dataFile = path.join(tmpDir, 'store.json');
+  fs.writeFileSync(dataFile, '{corrupt json', 'utf8');
+  try {
+    const script = `
+      const s = await import('./server/store.ts');
+      await s.initStorePersistence();
+      console.log('BOOT_OK:' + s.store.users.length);
+    `;
+    const out = execFileSync(process.execPath, ['--experimental-strip-types', '-e', script], {
+      cwd: process.cwd(),
+      env: { ...process.env, KUBERIX_PERSIST: '1', KUBERIX_DATA_FILE: dataFile, DATABASE_URL: '', ALLOW_DB_FALLBACK: '1' },
+      encoding: 'utf8',
+    });
+    assert.match(out, /BOOT_OK:0/);
+    const files = fs.readdirSync(tmpDir);
+    assert.ok(files.some((f) => f.startsWith('store.json.corrupt-')));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('production boot fails closed without DATABASE_URL unless ALLOW_DB_FALLBACK=1', () => {
+  const script = `
+    import { initStorePersistence } from './server/store.ts';
+    initStorePersistence().then(
+      () => { process.exit(2); },
+      () => { console.log('FAIL_CLOSED_OK'); }
+    );
+  `;
+  const out = execFileSync(process.execPath, ['--experimental-strip-types', '-e', script], {
+    cwd: process.cwd(),
+    env: { ...process.env, NODE_ENV: 'production', DATABASE_URL: '', ALLOW_DB_FALLBACK: '', KUBERIX_PERSIST: '1' },
+    encoding: 'utf8',
+  });
+  assert.match(out, /FAIL_CLOSED_OK/);
 });

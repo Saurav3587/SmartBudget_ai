@@ -112,19 +112,72 @@ function formatDate(dateStr?: string): string {
   if (!dateStr) return 'Recent';
   const d = new Date(dateStr);
   if (Number.isNaN(d.getTime())) return 'Recent';
-  return d.toLocaleDateString('en-IN', { day: 'numeric', month: 'short' });
+  return d.toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' });
+}
+
+function firstNameOf(name?: string | null): string {
+  const first = (name || '').trim().split(/\s+/)[0];
+  return first || 'Friend';
+}
+
+function csvCell(val: unknown): string {
+  const raw = String(val ?? '');
+  const safe = /^[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw;
+  return `"${safe.replace(/"/g, '""')}"`;
+}
+
+function renderInlineBold(line: string): React.ReactNode {
+  const parts = line.split(/(\*\*[^*]+\*\*)/g);
+  return parts.map((part, idx) =>
+    part.startsWith('**') && part.endsWith('**') && part.length > 4 ? (
+      <strong key={idx}>{part.slice(2, -2)}</strong>
+    ) : (
+      <React.Fragment key={idx}>{part}</React.Fragment>
+    ),
+  );
+}
+
+function renderAdvisorText(text: string): React.ReactNode {
+  const lines = text.split(/\r?\n/);
+  return lines.map((rawLine, idx) => {
+    const trimmed = rawLine.trim();
+    if (!trimmed) return <div key={idx} style={{ height: '6px' }} />;
+    const cleanBullet = trimmed.replace(/^[-*•]\s+/, '• ');
+    return (
+      <div key={idx} style={{ marginBottom: idx < lines.length - 1 ? '4px' : 0 }}>
+        {renderInlineBold(cleanBullet)}
+      </div>
+    );
+  });
 }
 
 function isValidJwtToken(token: string | null): token is string {
   if (!token) return false;
   if (token === 'demo-token' || token.startsWith('demo_')) return false;
-  return token.split('.').length === 3;
+  const parts = token.split('.');
+  if (parts.length !== 3) return false;
+  try {
+    const base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const padded = base64 + '='.repeat((4 - (base64.length % 4)) % 4);
+    const payload = JSON.parse(atob(padded)) as { exp?: unknown };
+    if (typeof payload.exp === 'number' && payload.exp <= Math.floor(Date.now() / 1000) + 5) {
+      return false;
+    }
+  } catch {
+    return false;
+  }
+  return true;
 }
 
 function getStoredToken(): string | null {
   if (typeof window === 'undefined') return null;
   const token = sessionStorage.getItem('kuberix_token') || localStorage.getItem('kuberix_token');
-  return isValidJwtToken(token) ? token : null;
+  if (!token) return null;
+  if (!isValidJwtToken(token)) {
+    clearAllAuthStorage();
+    return null;
+  }
+  return token;
 }
 
 function getStoredUser(): User | null {
@@ -182,13 +235,39 @@ function formatApiError(errBody: unknown, fallback: string): string {
 }
 
 function validatePasswordRule(pw: string): string | null {
-  if (pw.length < 8 || pw.length > 12) {
-    return 'Password must be between 8 and 12 characters';
+  if (pw.length < 8 || pw.length > 64) {
+    return 'Password must be between 8 and 64 characters';
   }
   if (!/[A-Za-z]/.test(pw) || !/\d/.test(pw) || !/[^A-Za-z0-9\s]/.test(pw)) {
     return 'Password must include alphabets, numbers, and a special character';
   }
   return null;
+}
+
+function getBudgetStorageKey(userId?: string | null): string | null {
+  return userId ? `kuberix_limits_${userId}` : null;
+}
+
+function loadUserBudgetLimits(userId?: string | null): BudgetLimits {
+  if (typeof window === 'undefined') return DEFAULT_LIMITS;
+  const key = getBudgetStorageKey(userId);
+  if (!key) return DEFAULT_LIMITS;
+  const saved = localStorage.getItem(key);
+  if (saved) {
+    try {
+      const parsed = JSON.parse(saved) as Record<string, unknown>;
+      return {
+        overall: Number(parsed.overall) > 0 ? Number(parsed.overall) : DEFAULT_LIMITS.overall,
+        food: Number(parsed.food) >= 0 ? Number(parsed.food) : DEFAULT_LIMITS.food,
+        bills: Number(parsed.bills) >= 0 ? Number(parsed.bills) : DEFAULT_LIMITS.bills,
+        travel: Number(parsed.travel) >= 0 ? Number(parsed.travel) : DEFAULT_LIMITS.travel,
+        shopping: Number(parsed.shopping) >= 0 ? Number(parsed.shopping) : DEFAULT_LIMITS.shopping,
+      };
+    } catch {
+      return DEFAULT_LIMITS;
+    }
+  }
+  return DEFAULT_LIMITS;
 }
 
 function capitalize(str?: string): string {
@@ -254,7 +333,7 @@ export const App: React.FC = () => {
   const [loginIdentifier, setLoginIdentifier] = useState('');
   const [loginPassword, setLoginPassword] = useState('');
   const [showLoginPassword, setShowLoginPassword] = useState(false);
-  const [rememberMe, setRememberMe] = useState(true);
+  const [rememberMe, setRememberMe] = useState(() => isAndroidNative());
 
   const [regName, setRegName] = useState('');
   const [regEmail, setRegEmail] = useState('');
@@ -263,7 +342,7 @@ export const App: React.FC = () => {
   const [regConfirmPassword, setRegConfirmPassword] = useState('');
   const [showRegPassword, setShowRegPassword] = useState(false);
   const [showRegConfirmPassword, setShowRegConfirmPassword] = useState(false);
-  const [agreeTerms, setAgreeTerms] = useState(true);
+  const [agreeTerms, setAgreeTerms] = useState(false);
 
   const [authLoading, setAuthLoading] = useState(false);
   const [authError, setAuthError] = useState('');
@@ -282,21 +361,51 @@ export const App: React.FC = () => {
   // TRANSACTIONS & BUDGET STATE
   // -------------------------------------------------------------
   const [transactions, setTransactions] = useState<Transaction[]>([]);
+  const [transactionsHasMore, setTransactionsHasMore] = useState(false);
 
-  const [budgetLimits, setBudgetLimits] = useState<BudgetLimits>(() => {
-    const saved = localStorage.getItem('smartbudget_limits');
-    if (saved) {
-      try { return JSON.parse(saved); } catch { return DEFAULT_LIMITS; }
-    }
-    return DEFAULT_LIMITS;
+  const [budgetByUser, setBudgetByUser] = useState<Record<string, BudgetLimits>>(() => {
+    const uid = getStoredUser()?.user_id;
+    return uid ? { [uid]: loadUserBudgetLimits(uid) } : {};
   });
+
+  const budgetLimits = useMemo(
+    () =>
+      currentUser?.user_id
+        ? budgetByUser[currentUser.user_id] ?? loadUserBudgetLimits(currentUser.user_id)
+        : DEFAULT_LIMITS,
+    [budgetByUser, currentUser]
+  );
+
+  const setBudgetLimits = useCallback(
+    (next: BudgetLimits) => {
+      const uid = currentUser?.user_id;
+      if (!uid) return;
+      setBudgetByUser((prev) => ({ ...prev, [uid]: next }));
+    },
+    [currentUser]
+  );
 
   const [isBudgetExpanded, setIsBudgetExpanded] = useState(false);
 
-  // Save budget limits
+  // Clean legacy global budget key on mount.
   useEffect(() => {
-    localStorage.setItem('smartbudget_limits', JSON.stringify(budgetLimits));
-  }, [budgetLimits]);
+    try {
+      localStorage.removeItem('smartbudget_limits');
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
+
+  // Save per-user budget limits cleanly.
+  useEffect(() => {
+    const key = getBudgetStorageKey(currentUser?.user_id);
+    if (!key) return;
+    try {
+      localStorage.setItem(key, JSON.stringify(budgetLimits));
+    } catch {
+      // ignore storage errors
+    }
+  }, [budgetLimits, currentUser?.user_id]);
 
   // -------------------------------------------------------------
   // MODALS STATE
@@ -389,10 +498,22 @@ export const App: React.FC = () => {
   const [profileCurrentPassword, setProfileCurrentPassword] = useState('');
   const [profileSaving, setProfileSaving] = useState(false);
 
+  const [showChangePassword, setShowChangePassword] = useState(false);
+  const [pwCurrent, setPwCurrent] = useState('');
+  const [pwNew, setPwNew] = useState('');
+  const [pwConfirm, setPwConfirm] = useState('');
+  const [pwSaving, setPwSaving] = useState(false);
+
+  const [showDeleteAccount, setShowDeleteAccount] = useState(false);
+  const [deleteAcctPassword, setDeleteAcctPassword] = useState('');
+  const [deleteAcctConfirmText, setDeleteAcctConfirmText] = useState('');
+  const [deleteAcctBusy, setDeleteAcctBusy] = useState(false);
+
   // Reusable Delete Confirmation state
   const [pendingDelete, setPendingDelete] = useState<
     | { kind: 'tx'; id: number; type: 'income' | 'expense'; label: string }
     | { kind: 'capture'; id: number; label: string }
+    | { kind: 'photo'; label: string }
     | null
   >(null);
   const [deleteConfirming, setDeleteConfirming] = useState(false);
@@ -404,14 +525,17 @@ export const App: React.FC = () => {
   const [incomeAmount, setIncomeAmount] = useState('');
   const [incomeSource, setIncomeSource] = useState('Salary');
   const [incomeNote, setIncomeNote] = useState('');
+  const [incomeSubmitting, setIncomeSubmitting] = useState(false);
 
   const [expenseAmount, setExpenseAmount] = useState('');
   const [expenseCategory, setExpenseCategory] = useState('food');
   const [expenseDescription, setExpenseDescription] = useState('');
+  const [expenseSubmitting, setExpenseSubmitting] = useState(false);
 
   const [editAmount, setEditAmount] = useState('');
   const [editCategory, setEditCategory] = useState('food');
   const [editDescription, setEditDescription] = useState('');
+  const [editSubmitting, setEditSubmitting] = useState(false);
 
   const [budgetOverallInput, setBudgetOverallInput] = useState(String(DEFAULT_LIMITS.overall));
   const [budgetFoodInput, setBudgetFoodInput] = useState(String(DEFAULT_LIMITS.food));
@@ -475,8 +599,58 @@ export const App: React.FC = () => {
     toastTimerRef.current = window.setTimeout(() => {
       setToastMessage(null);
       toastTimerRef.current = null;
-    }, 3000);
+    }, 4500);
   }, []);
+
+  useEffect(() => {
+    window.scrollTo({ top: 0, behavior: 'auto' });
+  }, [currentPage]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (pendingDelete && !deleteConfirming) {
+        setPendingDelete(null);
+      } else if (modalEditExpense) {
+        setModalEditExpense(null);
+      } else if (modalIncome) {
+        setModalIncome(false);
+      } else if (modalExpense) {
+        setModalExpense(false);
+      } else if (modalBudget) {
+        setModalBudget(false);
+      } else if (modalVoice) {
+        stopVoiceListening();
+        setModalVoice(false);
+      } else if (modalAdvisor) {
+        setModalAdvisor(false);
+      } else if (modalScanReceipt) {
+        setModalScanReceipt(false);
+      } else if (modalStatement) {
+        setModalStatement(false);
+      } else if (modalAutoTrack) {
+        setModalAutoTrack(false);
+      } else if (modalQuickAdd) {
+        setModalQuickAdd(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    pendingDelete,
+    deleteConfirming,
+    modalEditExpense,
+    modalIncome,
+    modalExpense,
+    modalBudget,
+    modalVoice,
+    modalAdvisor,
+    modalScanReceipt,
+    modalStatement,
+    modalAutoTrack,
+    modalQuickAdd,
+    stopVoiceListening,
+  ]);
 
   useEffect(() => {
     return () => {
@@ -506,10 +680,12 @@ export const App: React.FC = () => {
       if (!res.ok) return;
       const data = await res.json();
       const items = Array.isArray(data.transactions) ? data.transactions : [];
+      setTransactionsHasMore(Boolean(data.has_more));
       const mapped: Transaction[] = items.map((item: {
         id: number;
         type: 'income' | 'expense';
         title?: string;
+        category?: string | null;
         description?: string;
         amount: number;
         created_at?: string | null;
@@ -517,7 +693,7 @@ export const App: React.FC = () => {
         id: item.id,
         type: item.type,
         source: item.type === 'income' ? (item.title || 'Income') : undefined,
-        category: item.type === 'expense' ? (item.title || 'other').toLowerCase() : undefined,
+        category: item.type === 'expense' ? (item.category || item.title || 'other').toLowerCase() : undefined,
         title: item.title || (item.type === 'income' ? 'Income' : 'Expense'),
         description: item.description || item.title || '',
         amount: Number(item.amount || 0),
@@ -615,27 +791,33 @@ export const App: React.FC = () => {
     netBalance,
     totalSavings,
     categoryTotals,
+    monthlyIncome,
     monthlyExpenses,
+    monthlySavings,
     monthlyCategoryTotals,
     topCategoryInfo,
   } = useMemo(() => {
     let inc = 0;
     let exp = 0;
+    let monthInc = 0;
     let monthExp = 0;
     const catMap: Record<string, number> = {};
     const monthCatMap: Record<string, number> = {};
 
     transactions.forEach((tx) => {
       const amt = Number(tx.amount || 0);
+      const dt = new Date(tx.date);
+      const isCurMonth = !Number.isNaN(dt.getTime()) && dt.getFullYear() === curYear && dt.getMonth() === curMonth;
+
       if (tx.type === 'income') {
         inc += amt;
+        if (isCurMonth) monthInc += amt;
       } else {
         exp += amt;
-        const cat = (tx.category || tx.title || 'other').toLowerCase();
+        const cat = (tx.category || 'other').toLowerCase();
         catMap[cat] = (catMap[cat] || 0) + amt;
 
-        const dt = new Date(tx.date);
-        if (!Number.isNaN(dt.getTime()) && dt.getFullYear() === curYear && dt.getMonth() === curMonth) {
+        if (isCurMonth) {
           monthExp += amt;
           monthCatMap[cat] = (monthCatMap[cat] || 0) + amt;
         }
@@ -644,6 +826,7 @@ export const App: React.FC = () => {
 
     const net = inc - exp;
     const sav = Math.max(0, net);
+    const monthSav = Math.max(0, monthInc - monthExp);
 
     let topCat = '—';
     let topAmt = 0;
@@ -660,7 +843,9 @@ export const App: React.FC = () => {
       netBalance: net,
       totalSavings: sav,
       categoryTotals: catMap,
+      monthlyIncome: monthInc,
       monthlyExpenses: monthExp,
+      monthlySavings: monthSav,
       monthlyCategoryTotals: monthCatMap,
       topCategoryInfo: { topCat, topAmt },
     };
@@ -679,8 +864,10 @@ export const App: React.FC = () => {
     const canvas = dashboardChartRef.current;
     if (!canvas) return;
 
-    const labels = Object.keys(categoryTotals).map(capitalize);
-    const data = Object.values(categoryTotals);
+    const entries = Object.entries(categoryTotals).sort((a, b) => b[1] - a[1]);
+    const labels = entries.map(([k]) => capitalize(k));
+    const data = entries.map(([, v]) => v);
+    const total = data.reduce((sum, v) => sum + v, 0);
 
     if (data.length === 0) return;
 
@@ -689,7 +876,10 @@ export const App: React.FC = () => {
     const chartInstance = new Chart(canvas, {
       type: 'doughnut',
       data: {
-        labels: labels,
+        labels: labels.map((lbl, i) => {
+          const pct = total > 0 ? Math.round((data[i] / total) * 100) : 0;
+          return isBalanceHidden ? `${lbl} (${pct}%)` : `${lbl} · ${formatCurrency(data[i])} (${pct}%)`;
+        }),
         datasets: [
           {
             data: data,
@@ -711,8 +901,18 @@ export const App: React.FC = () => {
               boxWidth: 8,
               boxHeight: 8,
               usePointStyle: true,
-              font: { family: "'Instrument Sans', sans-serif", size: 12, weight: 500 },
+              font: { family: "'Manrope', sans-serif", size: 11, weight: 500 },
               color: '#5e554a',
+            },
+          },
+          tooltip: {
+            callbacks: {
+              label: (ctx) => {
+                const raw = Number(ctx.raw || 0);
+                const pct = total > 0 ? Math.round((raw / total) * 100) : 0;
+                const name = labels[ctx.dataIndex] || ctx.label || '';
+                return isBalanceHidden ? ` ${name}: •••• (${pct}%)` : ` ${name}: ${formatCurrency(raw)} (${pct}%)`;
+              },
             },
           },
         },
@@ -722,7 +922,7 @@ export const App: React.FC = () => {
     return () => {
       chartInstance.destroy();
     };
-  }, [currentPage, categoryTotals, currentUser]);
+  }, [currentPage, categoryTotals, currentUser, isBalanceHidden]);
 
   // 2. Analytics Cashflow Bar Chart & Category Chart
   useEffect(() => {
@@ -748,16 +948,27 @@ export const App: React.FC = () => {
         options: {
           responsive: true,
           maintainAspectRatio: false,
-          plugins: { legend: { display: false } },
+          plugins: {
+            legend: { display: false },
+            tooltip: {
+              callbacks: {
+                label: (ctx) => (isBalanceHidden ? ' ••••' : ` ${formatCurrency(Number(ctx.raw || 0))}`),
+              },
+            },
+          },
           scales: {
             y: {
               beginAtZero: true,
-              ticks: { font: { size: 11, family: "'JetBrains Mono', monospace" }, color: '#7b7266' },
+              ticks: {
+                font: { size: 11, family: "'JetBrains Mono', monospace" },
+                color: '#7b7266',
+                callback: (value) => (isBalanceHidden ? '••' : `₹${Number(value).toLocaleString('en-IN')}`),
+              },
               grid: { color: 'rgba(31, 27, 22, 0.06)' },
             },
             x: {
               grid: { display: false },
-              ticks: { font: { size: 12, weight: 500, family: "'Instrument Sans', sans-serif" }, color: '#5e554a' },
+              ticks: { font: { size: 12, weight: 500, family: "'Manrope', sans-serif" }, color: '#5e554a' },
             },
           },
         },
@@ -765,14 +976,21 @@ export const App: React.FC = () => {
     }
 
     if (categoryPolarChartRef.current) {
-      const labels = Object.keys(categoryTotals).map(capitalize);
-      const data = Object.values(categoryTotals);
+      const entries = Object.entries(categoryTotals).sort((a, b) => b[1] - a[1]);
+      const labels = entries.map(([k]) => capitalize(k));
+      const data = entries.map(([, v]) => v);
+      const total = data.reduce((sum, v) => sum + v, 0);
       const palette = ['#a16207', '#44403c', '#78716c', '#15803d', '#a8a29e', '#57534e', '#b91c1c'];
 
       catInstance = new Chart(categoryPolarChartRef.current, {
         type: 'doughnut',
         data: {
-          labels: labels.length ? labels : ['No Expenses'],
+          labels: labels.length
+            ? labels.map((lbl, i) => {
+                const pct = total > 0 ? Math.round((data[i] / total) * 100) : 0;
+                return isBalanceHidden ? `${lbl} (${pct}%)` : `${lbl} · ${formatCurrency(data[i])} (${pct}%)`;
+              })
+            : ['No Expenses'],
           datasets: [
             {
               data: data.length ? data : [1],
@@ -789,7 +1007,18 @@ export const App: React.FC = () => {
           plugins: {
             legend: {
               position: 'bottom',
-              labels: { font: { size: 12, family: "'Instrument Sans', sans-serif" }, color: '#5e554a', boxWidth: 8, boxHeight: 8, usePointStyle: true },
+              labels: { font: { size: 11, family: "'Manrope', sans-serif" }, color: '#5e554a', boxWidth: 8, boxHeight: 8, usePointStyle: true },
+            },
+            tooltip: {
+              callbacks: {
+                label: (ctx) => {
+                  if (!data.length) return ' No expenses recorded';
+                  const raw = Number(ctx.raw || 0);
+                  const pct = total > 0 ? Math.round((raw / total) * 100) : 0;
+                  const name = labels[ctx.dataIndex] || ctx.label || '';
+                  return isBalanceHidden ? ` ${name}: •••• (${pct}%)` : ` ${name}: ${formatCurrency(raw)} (${pct}%)`;
+                },
+              },
             },
           },
         },
@@ -800,7 +1029,7 @@ export const App: React.FC = () => {
       if (cfInstance) cfInstance.destroy();
       if (catInstance) catInstance.destroy();
     };
-  }, [currentPage, totalIncome, totalExpenses, categoryTotals, currentUser]);
+  }, [currentPage, totalIncome, totalExpenses, categoryTotals, currentUser, isBalanceHidden]);
 
   // -------------------------------------------------------------
   // AUTHENTICATION HANDLERS
@@ -848,7 +1077,7 @@ export const App: React.FC = () => {
       saveAuthSession(data.access_token, user, rememberMe);
       setLoginPassword('');
       setPendingUser(user);
-      setAuthSuccess({ firstName: user.name.split(' ')[0], isNew: false });
+      setAuthSuccess({ firstName: firstNameOf(user.name), isNew: false });
     } catch {
       setAuthError('Unable to reach server. Please ensure the backend is running.');
     } finally {
@@ -916,7 +1145,7 @@ export const App: React.FC = () => {
       setRegPassword('');
       setRegConfirmPassword('');
       setPendingUser(user);
-      setAuthSuccess({ firstName: user.name.split(' ')[0], isNew: true });
+      setAuthSuccess({ firstName: firstNameOf(user.name), isNew: true });
     } catch {
       setAuthError('Unable to reach server. Please ensure the backend is running.');
     } finally {
@@ -1015,9 +1244,18 @@ export const App: React.FC = () => {
   };
 
   const handleLogout = () => {
+    const token = getStoredToken();
+    if (token) {
+      void fetch('/api/auth/logout', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+      }).catch(() => {});
+    }
     void clearNativeAutoTrack();
     clearAuthStorage();
     setTransactions([]);
+    setTransactionsHasMore(false);
+    setCaptureLogs([]);
     setCurrentUser(null);
     setCurrentPage('dashboard');
     setAuthView('login');
@@ -1034,7 +1272,7 @@ export const App: React.FC = () => {
     setCurrentUser(user);
     setPendingUser(null);
     setAuthSuccess(null);
-    showToast(`Signed in as ${user.name.split(' ')[0]}`);
+    showToast(`Signed in as ${firstNameOf(user.name)}`);
   };
 
   const restartAuth = () => {
@@ -1257,6 +1495,150 @@ export const App: React.FC = () => {
       showToast('Network error removing photo');
     } finally {
       setPhotoUploading(false);
+    }
+  };
+
+  const handleChangePassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (pwSaving) return;
+    if (!pwCurrent) {
+      showToast('Enter your current password');
+      return;
+    }
+    const ruleErr = validatePasswordRule(pwNew);
+    if (ruleErr) {
+      showToast(ruleErr);
+      return;
+    }
+    if (pwNew !== pwConfirm) {
+      showToast('New passwords do not match');
+      return;
+    }
+    const token = getStoredToken();
+    if (!token) {
+      handleLogout();
+      return;
+    }
+    setPwSaving(true);
+    try {
+      const res = await fetch('/api/auth/password', {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ current_password: pwCurrent, new_password: pwNew }),
+      });
+      if (res.status === 401) {
+        handleLogout();
+        return;
+      }
+      if (!res.ok) {
+        const errBody = await res.json().catch(() => ({}));
+        showToast(formatApiError(errBody, 'Failed to update password'));
+        return;
+      }
+      setPwCurrent('');
+      setPwNew('');
+      setPwConfirm('');
+      setShowChangePassword(false);
+      showToast('Password updated. Other sessions revoked.');
+    } catch {
+      showToast('Network error updating password');
+    } finally {
+      setPwSaving(false);
+    }
+  };
+
+  const handleExportAccountJson = async () => {
+    const token = getStoredToken();
+    if (!token) {
+      handleLogout();
+      return;
+    }
+    try {
+      const res = await fetch('/api/auth/export', {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (res.status === 401) {
+        handleLogout();
+        return;
+      }
+      if (!res.ok) {
+        const errBody = await res.json().catch(() => ({}));
+        showToast(formatApiError(errBody, 'Could not export account data'));
+        return;
+      }
+      const data = await res.json();
+      const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json;charset=utf-8;' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `kuberix_account_export_${new Date().toISOString().slice(0, 10)}.json`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      showToast('Account data (JSON) downloaded');
+    } catch {
+      showToast('Network error exporting account data');
+    }
+  };
+
+  const handleDeleteAccount = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (deleteAcctBusy) return;
+    if (deleteAcctConfirmText.trim().toUpperCase() !== 'DELETE') {
+      showToast('Type DELETE to confirm permanent account removal');
+      return;
+    }
+    if (!deleteAcctPassword) {
+      showToast('Enter your current password to delete your account');
+      return;
+    }
+    const token = getStoredToken();
+    if (!token) {
+      handleLogout();
+      return;
+    }
+    setDeleteAcctBusy(true);
+    try {
+      const res = await fetch('/api/auth/me', {
+        method: 'DELETE',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ current_password: deleteAcctPassword }),
+      });
+      if (res.status === 401) {
+        handleLogout();
+        return;
+      }
+      if (!res.ok) {
+        const errBody = await res.json().catch(() => ({}));
+        showToast(formatApiError(errBody, 'Could not delete account'));
+        return;
+      }
+      if (currentUser?.user_id) {
+        try {
+          localStorage.removeItem(`kuberix_limits_${currentUser.user_id}`);
+        } catch {
+          // ignore
+        }
+      }
+      void clearNativeAutoTrack();
+      clearAllAuthStorage();
+      setTransactions([]);
+      setCurrentUser(null);
+      setShowDeleteAccount(false);
+      setDeleteAcctPassword('');
+      setDeleteAcctConfirmText('');
+      showToast('Your account and all records were permanently deleted');
+    } catch {
+      showToast('Network error deleting account');
+    } finally {
+      setDeleteAcctBusy(false);
     }
   };
 
@@ -1526,7 +1908,7 @@ export const App: React.FC = () => {
             idx: number
           ) => ({
             uid: `${idx}-${item.amount}-${item.type}`,
-            selected: true,
+            selected: false,
             type: item.type === 'income' ? 'income' : 'expense',
             amount: Number(item.amount),
             category: item.category || (item.type === 'income' ? 'Other' : 'other'),
@@ -1710,6 +2092,7 @@ export const App: React.FC = () => {
           app_name: simApp.trim() || 'PhonePe',
           title: simTitle.trim(),
           text: simText.trim(),
+          timestamp_ms: Date.now(),
         }),
       });
       if (res.status === 401) {
@@ -1780,9 +2163,10 @@ export const App: React.FC = () => {
   // -------------------------------------------------------------
   const handleAddIncome = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (incomeSubmitting) return;
     const val = parseFloat(incomeAmount);
-    if (isNaN(val) || val <= 0) {
-      showToast('Please enter a valid amount');
+    if (isNaN(val) || val <= 0 || val > 1_000_000_000) {
+      showToast('Please enter a valid amount (up to ₹100 Cr)');
       return;
     }
 
@@ -1792,14 +2176,20 @@ export const App: React.FC = () => {
       return;
     }
 
+    setIncomeSubmitting(true);
     try {
+      const cleanedNote = incomeNote.trim();
       const res = await fetch('/api/income/', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${token}`,
         },
-        body: JSON.stringify({ amount: val, source: incomeSource }),
+        body: JSON.stringify({
+          amount: val,
+          source: incomeSource,
+          note: cleanedNote || undefined,
+        }),
       });
       if (res.status === 401) {
         handleLogout();
@@ -1816,27 +2206,28 @@ export const App: React.FC = () => {
         type: 'income',
         source: created.source,
         title: created.source,
-        description: incomeNote.trim() || `Income from ${created.source}`,
+        description: created.note || cleanedNote || `Income from ${created.source}`,
         amount: Number(created.amount),
         date: created.created_at || new Date().toISOString(),
       };
       setTransactions((prev) => [savedTx, ...prev]);
+      setIncomeAmount('');
+      setIncomeNote('');
+      setModalIncome(false);
+      showToast(`Added income of ${formatCurrency(val)}`);
     } catch {
       showToast('Network error saving income');
-      return;
+    } finally {
+      setIncomeSubmitting(false);
     }
-
-    setIncomeAmount('');
-    setIncomeNote('');
-    setModalIncome(false);
-    showToast(`Added income of ${formatCurrency(val)}`);
   };
 
   const handleAddExpense = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (expenseSubmitting) return;
     const val = parseFloat(expenseAmount);
-    if (isNaN(val) || val <= 0) {
-      showToast('Please enter a valid amount');
+    if (isNaN(val) || val <= 0 || val > 1_000_000_000) {
+      showToast('Please enter a valid amount (up to ₹100 Cr)');
       return;
     }
 
@@ -1846,6 +2237,7 @@ export const App: React.FC = () => {
       return;
     }
 
+    setExpenseSubmitting(true);
     try {
       const res = await fetch('/api/expenses/', {
         method: 'POST',
@@ -1879,30 +2271,36 @@ export const App: React.FC = () => {
         date: created.created_at || new Date().toISOString(),
       };
       setTransactions((prev) => [savedTx, ...prev]);
+      setExpenseAmount('');
+      setExpenseDescription('');
+      setModalExpense(false);
+      showToast(`Added expense of ${formatCurrency(val)} in ${capitalize(expenseCategory)}`);
     } catch {
       showToast('Network error saving expense');
-      return;
+    } finally {
+      setExpenseSubmitting(false);
     }
-
-    setExpenseAmount('');
-    setExpenseDescription('');
-    setModalExpense(false);
-    showToast(`Added expense of ${formatCurrency(val)} in ${capitalize(expenseCategory)}`);
   };
 
   const openEditModalForTx = (tx: Transaction) => {
     setModalEditExpense(tx);
     setEditAmount(String(tx.amount));
-    setEditCategory(tx.category || 'food');
-    setEditDescription(tx.description || tx.title || '');
+    if (tx.type === 'income') {
+      setEditCategory(tx.source || tx.title || 'Salary');
+      const defLabel = `Income from ${tx.source || tx.title || 'Salary'}`;
+      setEditDescription(tx.description === defLabel ? '' : tx.description || '');
+    } else {
+      setEditCategory(tx.category || 'food');
+      setEditDescription(tx.description || tx.title || '');
+    }
   };
 
   const handleSaveEditExpense = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!modalEditExpense) return;
+    if (!modalEditExpense || editSubmitting) return;
     const val = parseFloat(editAmount);
-    if (isNaN(val) || val <= 0) {
-      showToast('Please enter a valid amount');
+    if (isNaN(val) || val <= 0 || val > 1_000_000_000) {
+      showToast('Please enter a valid amount (up to ₹100 Cr)');
       return;
     }
 
@@ -1912,18 +2310,21 @@ export const App: React.FC = () => {
       return;
     }
 
+    const isInc = modalEditExpense.type === 'income';
+    const endpoint = isInc ? `/api/income/${modalEditExpense.id}` : `/api/expenses/${modalEditExpense.id}`;
+    const body = isInc
+      ? { amount: val, source: editCategory, note: editDescription.trim() }
+      : { amount: val, category: editCategory, description: editDescription.trim() };
+
+    setEditSubmitting(true);
     try {
-      const res = await fetch(`/api/expenses/${modalEditExpense.id}`, {
+      const res = await fetch(endpoint, {
         method: 'PUT',
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${token}`,
         },
-        body: JSON.stringify({
-          amount: val,
-          category: editCategory,
-          description: editDescription.trim(),
-        }),
+        body: JSON.stringify(body),
       });
       if (res.status === 401) {
         handleLogout();
@@ -1931,30 +2332,40 @@ export const App: React.FC = () => {
       }
       if (!res.ok) {
         const errBody = await res.json().catch(() => ({}));
-        showToast(formatApiError(errBody, 'Failed to update expense'));
+        showToast(formatApiError(errBody, `Failed to update ${isInc ? 'income' : 'expense'}`));
         return;
       }
-    } catch {
-      showToast('Network error updating expense');
-      return;
-    }
-
-    setTransactions((prev) =>
-      prev.map((t) =>
-        t.id === modalEditExpense.id && t.type === 'expense'
-          ? {
+      const updated = await res.json();
+      setTransactions((prev) =>
+        prev.map((t) => {
+          if (t.id !== modalEditExpense.id || t.type !== modalEditExpense.type) return t;
+          if (isInc) {
+            const nextSource = updated.source || editCategory;
+            return {
               ...t,
-              amount: val,
-              category: editCategory,
-              title: capitalize(editCategory),
-              description: editDescription.trim(),
-            }
-          : t
-      )
-    );
-
-    setModalEditExpense(null);
-    showToast('Expense updated');
+              amount: Number(updated.amount ?? val),
+              source: nextSource,
+              title: nextSource,
+              description: updated.note || editDescription.trim() || `Income from ${nextSource}`,
+            };
+          }
+          const nextCat = (updated.category || editCategory).toLowerCase();
+          return {
+            ...t,
+            amount: Number(updated.amount ?? val),
+            category: nextCat,
+            title: capitalize(nextCat),
+            description: updated.description || editDescription.trim(),
+          };
+        }),
+      );
+      setModalEditExpense(null);
+      showToast(isInc ? 'Income updated' : 'Expense updated');
+    } catch {
+      showToast(`Network error updating ${isInc ? 'income' : 'expense'}`);
+    } finally {
+      setEditSubmitting(false);
+    }
   };
 
   const handleDeleteTransaction = async (id: number, type: 'income' | 'expense') => {
@@ -1997,6 +2408,8 @@ export const App: React.FC = () => {
     try {
       if (pendingDelete.kind === 'capture') {
         await handleUndoCapture(pendingDelete.id);
+      } else if (pendingDelete.kind === 'photo') {
+        await handleRemoveProfilePhoto();
       } else {
         await handleDeleteTransaction(pendingDelete.id, pendingDelete.type);
       }
@@ -2133,7 +2546,7 @@ export const App: React.FC = () => {
 
     if (!SpeechRec) {
       setIsVoiceListening(false);
-      setVoiceStatusText('Voice recognition requires Chrome or Edge');
+      setVoiceStatusText('Live browser mic requires Chrome or Edge — use Quick Add (+) anytime');
       return;
     }
 
@@ -2195,13 +2608,14 @@ export const App: React.FC = () => {
     const token = getStoredToken();
 
     if (action === 'remove') {
-      const match = transactions.find((t) => {
+      const matches = transactions.filter((t) => {
         if (t.type !== 'expense') return false;
-        const txCat = (t.category || t.title || '').toLowerCase();
+        const txCat = (t.category || 'other').toLowerCase();
         const sameAmt = Math.abs(t.amount - amount) < 1;
         return category !== 'other' ? txCat === category && sameAmt : sameAmt;
       });
-      if (match) {
+      if (matches.length === 1) {
+        const match = matches[0];
         setModalVoice(false);
         setPendingDelete({
           kind: 'tx',
@@ -2209,6 +2623,8 @@ export const App: React.FC = () => {
           type: match.type,
           label: `${capitalize(match.category || match.title || 'Expense')} (${formatCurrency(match.amount)})`,
         });
+      } else if (matches.length > 1) {
+        showToast(`Multiple ${formatCurrency(amount)} entries matched — delete the specific one from Activity`);
       } else {
         showToast(`No exact expense match found for ${capitalize(category)} of ${formatCurrency(amount)}`);
       }
@@ -2370,8 +2786,8 @@ export const App: React.FC = () => {
     let csv = 'ID,Type,Category/Source,Description,Amount,Date\n';
     transactions.forEach((tx) => {
       const cat = tx.category || tx.source || tx.title || 'other';
-      const desc = (tx.description || tx.title || '').replace(/"/g, '""');
-      csv += `${tx.id},${tx.type},${cat},"${desc}",${tx.amount},${tx.date || ''}\n`;
+      const desc = tx.description || tx.title || '';
+      csv += `${csvCell(tx.id)},${csvCell(tx.type)},${csvCell(cat)},${csvCell(desc)},${Number(tx.amount || 0)},${csvCell(tx.date || '')}\n`;
     });
     const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
@@ -2410,22 +2826,23 @@ export const App: React.FC = () => {
 
   // Active category budget rows (current calendar month)
   const activeCategoryBudgets = useMemo(() => {
-    const list: Array<{ key: string; label: string; spent: number; limit: number }> = [];
-    const meta: Record<string, { label: string; defaultLimit: number }> = {
+    const list: Array<{ key: string; label: string; spent: number; limit: number | null }> = [];
+    const meta: Record<string, { label: string; defaultLimit?: number }> = {
       food: { label: 'Food & Dining', defaultLimit: budgetLimits.food },
       bills: { label: 'Bills & Utilities', defaultLimit: budgetLimits.bills },
       travel: { label: 'Travel & Fuel', defaultLimit: budgetLimits.travel },
       shopping: { label: 'Shopping', defaultLimit: budgetLimits.shopping },
-      entertainment: { label: 'Entertainment', defaultLimit: 4000 },
-      health: { label: 'Health & Medical', defaultLimit: 3000 },
-      education: { label: 'Education', defaultLimit: 5000 },
+      entertainment: { label: 'Entertainment' },
+      health: { label: 'Health & Medical' },
+      education: { label: 'Education' },
     };
 
     Object.entries(monthlyCategoryTotals).forEach(([key, amount]) => {
       if (amount > 0) {
         const k = key.toLowerCase();
-        const m = meta[k] || { label: capitalize(k), defaultLimit: Math.max(5000, Math.round(amount * 1.25)) };
-        const lim = (budgetLimits as Record<string, number>)[k] || m.defaultLimit;
+        const m = meta[k] || { label: capitalize(k) };
+        const configured = (budgetLimits as Record<string, number | undefined>)[k];
+        const lim = typeof configured === 'number' && configured > 0 ? configured : m.defaultLimit && m.defaultLimit > 0 ? m.defaultLimit : null;
         list.push({ key: k, label: m.label, spent: amount, limit: lim });
       }
     });
@@ -2453,8 +2870,8 @@ export const App: React.FC = () => {
               <span className="brand-name">Kuberix</span>
             </div>
           </div>
-          <p style={{ color: 'var(--text-muted)', fontSize: '13px', fontWeight: 400 }}>
-            Checking session
+          <p role="status" aria-live="polite" style={{ color: 'var(--text-muted)', fontSize: '13px', fontWeight: 400 }}>
+            Verifying your session…
           </p>
         </div>
       </div>
@@ -2552,7 +2969,7 @@ export const App: React.FC = () => {
                 </span>
                 <h1 className="topbar-heading">
                   {currentUser.name && currentUser.name.trim()
-                    ? `${currentUser.name.trim().split(' ')[0]}'s Wallet`
+                    ? `${firstNameOf(currentUser.name)}'s Wallet`
                     : 'My Wallet'}
                 </h1>
               </div>
@@ -2595,7 +3012,7 @@ export const App: React.FC = () => {
             <section className="hero-wallet-card">
               <div className="wallet-card-header">
                 <div className="wallet-title-group">
-                  <span className="wallet-card-label">Net balance</span>
+                  <span className="wallet-card-label">Net ledger balance</span>
                   <button
                     type="button"
                     className="balance-eye-btn"
@@ -2620,7 +3037,7 @@ export const App: React.FC = () => {
                   <span className="stat-cell-dot"></span>
                   <div className="stat-cell-info">
                     <small>Income</small>
-                    <strong>{formatCurrency(totalIncome)}</strong>
+                    <strong>{isBalanceHidden ? '••••' : formatCurrency(totalIncome)}</strong>
                   </div>
                 </div>
 
@@ -2630,7 +3047,7 @@ export const App: React.FC = () => {
                   <span className="stat-cell-dot"></span>
                   <div className="stat-cell-info">
                     <small>Spent</small>
-                    <strong>{formatCurrency(totalExpenses)}</strong>
+                    <strong>{isBalanceHidden ? '••••' : formatCurrency(totalExpenses)}</strong>
                   </div>
                 </div>
 
@@ -2640,7 +3057,7 @@ export const App: React.FC = () => {
                   <span className="stat-cell-dot"></span>
                   <div className="stat-cell-info">
                     <small>Saved</small>
-                    <strong>{formatCurrency(totalSavings)}</strong>
+                    <strong>{isBalanceHidden ? '••••' : formatCurrency(totalSavings)}</strong>
                   </div>
                 </div>
               </div>
@@ -2664,7 +3081,8 @@ export const App: React.FC = () => {
                 <div>
                   <h2>Monthly Budget & Limits</h2>
                   <p className="budget-overview-sub">
-                    <span>{formatCurrency(budgetSpent)}</span> <span>of {formatCurrency(budgetOverall)}</span>
+                    <span>{isBalanceHidden ? '••••' : formatCurrency(budgetSpent)}</span>{' '}
+                    <span>of {isBalanceHidden ? '••••' : formatCurrency(budgetOverall)}</span>
                   </p>
                 </div>
                 <button type="button" className="card-action-link-btn" onClick={openBudgetModal}>
@@ -2683,9 +3101,11 @@ export const App: React.FC = () => {
                     className="budget-total-stat"
                     style={{ color: budgetRemaining < 0 ? 'var(--expense-red)' : 'var(--text-muted)' }}
                   >
-                    {budgetRemaining >= 0
-                      ? `${formatCurrency(budgetRemaining)} remaining`
-                      : `${formatCurrency(Math.abs(budgetRemaining))} over limit`}
+                    {isBalanceHidden
+                      ? '••••'
+                      : budgetRemaining >= 0
+                        ? `${formatCurrency(budgetRemaining)} remaining`
+                        : `${formatCurrency(Math.abs(budgetRemaining))} over limit`}
                   </span>
                 </div>
                 <div className="budget-bar-track">
@@ -2704,9 +3124,10 @@ export const App: React.FC = () => {
                   </div>
                 ) : (
                   (isBudgetExpanded ? activeCategoryBudgets : activeCategoryBudgets.slice(0, 2)).map((item) => {
-                    const pct = item.limit > 0 ? Math.round((item.spent / item.limit) * 100) : 0;
-                    const statusClass = pct > 100 ? 'danger' : pct >= 75 ? 'warning' : 'safe';
-                    const statusLabel = pct > 100 ? `Exceeded (${pct}%)` : `${pct}%`;
+                    const hasLimit = item.limit !== null && item.limit > 0;
+                    const pct = hasLimit && item.limit ? Math.round((item.spent / item.limit) * 100) : 0;
+                    const statusClass = !hasLimit ? 'safe' : pct > 100 ? 'danger' : pct >= 75 ? 'warning' : 'safe';
+                    const statusLabel = !hasLimit ? 'No limit set' : pct > 100 ? `Exceeded (${pct}%)` : `${pct}%`;
 
                     return (
                       <div className="category-budget-row" key={item.key}>
@@ -2717,11 +3138,12 @@ export const App: React.FC = () => {
                             <span className={`cat-budget-badge ${statusClass}`}>{statusLabel}</span>
                           </div>
                           <div className="cat-budget-amounts">
-                            <strong>{formatCurrency(item.spent)}</strong> / {formatCurrency(item.limit)}
+                            <strong>{isBalanceHidden ? '••••' : formatCurrency(item.spent)}</strong>
+                            {hasLimit && item.limit ? ` / ${isBalanceHidden ? '••••' : formatCurrency(item.limit)}` : ''}
                           </div>
                         </div>
                         <div className="cat-meter-track">
-                          <div className={`cat-meter-fill ${statusClass}`} style={{ width: `${Math.min(pct, 100)}%` }}></div>
+                          <div className={`cat-meter-fill ${statusClass}`} style={{ width: `${hasLimit ? Math.min(pct, 100) : 0}%` }}></div>
                         </div>
                       </div>
                     );
@@ -2776,14 +3198,17 @@ export const App: React.FC = () => {
               </div>
 
               <div className="insights-content-box">
-                {totalIncome > 0 && totalSavings >= totalIncome * 0.2 && (
+                {monthlyIncome > 0 && monthlySavings >= monthlyIncome * 0.2 && (
                   <div className="insight-item">
                     <span className="insight-icon-pill">
                       <TrendingUp size={16} strokeWidth={1.5} />
                     </span>
                     <div className="insight-item-body">
-                      <strong>Healthy savings rate</strong>
-                      <p>You saved {Math.round((totalSavings / totalIncome) * 100)}% of your income ({formatCurrency(totalSavings)}), above the 20% target.</p>
+                      <strong>Healthy monthly savings rate</strong>
+                      <p>
+                        You saved {Math.round((monthlySavings / monthlyIncome) * 100)}% this month (
+                        {isBalanceHidden ? '••••' : formatCurrency(monthlySavings)}), above the 20% target.
+                      </p>
                     </div>
                   </div>
                 )}
@@ -2795,7 +3220,10 @@ export const App: React.FC = () => {
                     </span>
                     <div className="insight-item-body">
                       <strong>Monthly limit exceeded</strong>
-                      <p>Spending is {formatCurrency(Math.abs(budgetRemaining))} above your monthly limit of {formatCurrency(budgetOverall)}.</p>
+                      <p>
+                        Spending is {isBalanceHidden ? '••••' : formatCurrency(Math.abs(budgetRemaining))} above your monthly limit of{' '}
+                        {isBalanceHidden ? '••••' : formatCurrency(budgetOverall)}.
+                      </p>
                     </div>
                   </div>
                 )}
@@ -2806,7 +3234,15 @@ export const App: React.FC = () => {
                   </span>
                   <div className="insight-item-body">
                     <strong>50/30/20 allocation benchmark</strong>
-                    <p>On {formatCurrency(totalIncome || 75000)} income, 50% for essentials is {formatCurrency((totalIncome || 75000) * 0.5)} and 20% for savings is {formatCurrency((totalIncome || 75000) * 0.2)}.</p>
+                    {monthlyIncome > 0 ? (
+                      <p>
+                        On this month&apos;s {isBalanceHidden ? '••••' : formatCurrency(monthlyIncome)} income, 50% for essentials is{' '}
+                        {isBalanceHidden ? '••••' : formatCurrency(monthlyIncome * 0.5)} and 20% for savings is{' '}
+                        {isBalanceHidden ? '••••' : formatCurrency(monthlyIncome * 0.2)}.
+                      </p>
+                    ) : (
+                      <p>Log this month&apos;s income to calculate your personalized 50/30/20 budget targets.</p>
+                    )}
                   </div>
                 </div>
               </div>
@@ -2875,7 +3311,9 @@ export const App: React.FC = () => {
                           </div>
                         </div>
                         <div className="transaction-row-right">
-                          <span className="tx-amount expense">-₹{tx.amount.toLocaleString('en-IN')}</span>
+                          <span className="tx-amount expense">
+                            {isBalanceHidden ? '••••' : `-₹${tx.amount.toLocaleString('en-IN')}`}
+                          </span>
                           <div className="tx-actions-row">
                             <button
                               type="button"
@@ -2904,6 +3342,11 @@ export const App: React.FC = () => {
                     ))
                 )}
               </div>
+              {transactionsHasMore && (
+                <p style={{ fontSize: '12px', color: 'var(--text-muted)', marginTop: '10px', textAlign: 'center' }}>
+                  Showing your latest {transactions.length} transactions. Export CSV or JSON for your full history.
+                </p>
+              )}
             </section>
           </div>
         )}
@@ -2929,13 +3372,13 @@ export const App: React.FC = () => {
 
               <div className="metric-card">
                 <span className="metric-label">Total Inflow</span>
-                <h3 className="income-text">{formatCurrency(totalIncome)}</h3>
+                <h3 className="income-text">{isBalanceHidden ? '••••' : formatCurrency(totalIncome)}</h3>
                 <small>Money added</small>
               </div>
 
               <div className="metric-card">
                 <span className="metric-label">Total Outflow</span>
-                <h3 className="expense-text">{formatCurrency(totalExpenses)}</h3>
+                <h3 className="expense-text">{isBalanceHidden ? '••••' : formatCurrency(totalExpenses)}</h3>
                 <small>Money spent</small>
               </div>
 
@@ -2943,7 +3386,7 @@ export const App: React.FC = () => {
                 <span className="metric-label">Highest Category</span>
                 <h3>{topCategoryInfo.topCat}</h3>
                 <small>
-                  {topCategoryInfo.topAmt > 0 ? formatCurrency(topCategoryInfo.topAmt) : 'No expenses yet'}
+                  {topCategoryInfo.topAmt > 0 ? (isBalanceHidden ? '••••' : formatCurrency(topCategoryInfo.topAmt)) : 'No expenses yet'}
                 </small>
               </div>
             </section>
@@ -3042,11 +3485,11 @@ export const App: React.FC = () => {
               </div>
               <div className="activity-stat-cell">
                 <span className="activity-stat-label">Income</span>
-                <h4 className="income-text">{formatCurrency(totalIncome)}</h4>
+                <h4 className="income-text">{isBalanceHidden ? '••••' : formatCurrency(totalIncome)}</h4>
               </div>
               <div className="activity-stat-cell">
                 <span className="activity-stat-label">Expenses</span>
-                <h4 className="expense-text">{formatCurrency(totalExpenses)}</h4>
+                <h4 className="expense-text">{isBalanceHidden ? '••••' : formatCurrency(totalExpenses)}</h4>
               </div>
             </section>
 
@@ -3126,18 +3569,16 @@ export const App: React.FC = () => {
                         </div>
                         <div className="transaction-row-right">
                           <span className={`tx-amount ${isInc ? 'income' : 'expense'}`}>
-                            {isInc ? '+' : '-'}₹{tx.amount.toLocaleString('en-IN')}
+                            {isBalanceHidden ? '••••' : `${isInc ? '+' : '-'}₹${tx.amount.toLocaleString('en-IN')}`}
                           </span>
                           <div className="tx-actions-row">
-                            {!isInc && (
-                              <button
-                                type="button"
-                                className="tx-action-btn"
-                                onClick={() => openEditModalForTx(tx)}
-                              >
-                                Edit
-                              </button>
-                            )}
+                            <button
+                              type="button"
+                              className="tx-action-btn"
+                              onClick={() => openEditModalForTx(tx)}
+                            >
+                              Edit
+                            </button>
                             <button
                               type="button"
                               className="tx-action-btn delete"
@@ -3159,6 +3600,11 @@ export const App: React.FC = () => {
                   })
                 )}
               </div>
+              {transactionsHasMore && (
+                <p style={{ fontSize: '12px', color: 'var(--text-muted)', marginTop: '10px', textAlign: 'center' }}>
+                  Showing your latest {transactions.length} transactions. Export CSV or JSON for your full history.
+                </p>
+              )}
             </section>
           </div>
         )}
@@ -3256,7 +3702,7 @@ export const App: React.FC = () => {
                     <button
                       type="button"
                       className="profile-photo-remove-btn"
-                      onClick={handleRemoveProfilePhoto}
+                      onClick={() => setPendingDelete({ kind: 'photo', label: 'your profile photo' })}
                       disabled={photoUploading}
                     >
                       Remove
@@ -3372,9 +3818,76 @@ export const App: React.FC = () => {
               </form>
             </section>
 
-            {/* DATA & SIGN OUT */}
+            {/* ACCOUNT SECURITY: CHANGE PASSWORD & DELETE ACCOUNT */}
             <section className="section-card">
               <div className="profile-options-list">
+                <button
+                  type="button"
+                  className="profile-option-row"
+                  onClick={() => setShowChangePassword((v) => !v)}
+                >
+                  <div className="option-icon-label">
+                    <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                      <rect x="3" y="11" width="18" height="11" rx="2" ry="2" />
+                      <path d="M7 11V7a5 5 0 0 1 10 0v4" />
+                    </svg>
+                    <span>Change Password</span>
+                  </div>
+                  <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                    <polyline points="9 18 15 12 9 6" />
+                  </svg>
+                </button>
+                {showChangePassword && (
+                  <form onSubmit={handleChangePassword} style={{ padding: '12px 4px 4px', display: 'flex', flexDirection: 'column', gap: '10px' }}>
+                    <div className="form-group" style={{ marginBottom: 0 }}>
+                      <label htmlFor="pwCurrentInput">Current Password</label>
+                      <div className="input-wrap">
+                        <input
+                          id="pwCurrentInput"
+                          type="password"
+                          value={pwCurrent}
+                          onChange={(e) => setPwCurrent(e.target.value)}
+                          required
+                          autoComplete="current-password"
+                        />
+                      </div>
+                    </div>
+                    <div className="form-group" style={{ marginBottom: 0 }}>
+                      <label htmlFor="pwNewInput">New Password (8–64 chars)</label>
+                      <div className="input-wrap">
+                        <input
+                          id="pwNewInput"
+                          type="password"
+                          value={pwNew}
+                          onChange={(e) => setPwNew(e.target.value)}
+                          minLength={8}
+                          maxLength={64}
+                          required
+                          autoComplete="new-password"
+                        />
+                      </div>
+                    </div>
+                    <div className="form-group" style={{ marginBottom: 0 }}>
+                      <label htmlFor="pwConfirmInput">Confirm New Password</label>
+                      <div className="input-wrap">
+                        <input
+                          id="pwConfirmInput"
+                          type="password"
+                          value={pwConfirm}
+                          onChange={(e) => setPwConfirm(e.target.value)}
+                          minLength={8}
+                          maxLength={64}
+                          required
+                          autoComplete="new-password"
+                        />
+                      </div>
+                    </div>
+                    <button type="submit" className="submit-btn primary-btn" disabled={pwSaving}>
+                      <span>{pwSaving ? 'Updating...' : 'Update Password'}</span>
+                    </button>
+                  </form>
+                )}
+
                 <button type="button" className="profile-option-row" onClick={openAutoTrackModal}>
                   <div className="option-icon-label">
                     <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
@@ -3382,8 +3895,8 @@ export const App: React.FC = () => {
                       <path d="M10.3 21a1.94 1.94 0 0 0 3.4 0" />
                     </svg>
                     <span>Auto-Track Phone Notifications</span>
-                    <span className={`autotrack-pill ${autoTrackEnabled ? 'on' : 'off'}`}>
-                      {autoTrackEnabled ? 'On' : 'Paused'}
+                    <span className={`autotrack-pill ${isAndroidNative() && autoTrackEnabled ? 'on' : 'off'}`}>
+                      {isAndroidNative() ? (autoTrackEnabled ? 'On' : 'Paused') : 'Preview'}
                     </span>
                   </div>
                   <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
@@ -3397,12 +3910,76 @@ export const App: React.FC = () => {
                       <polyline points="7 10 12 15 17 10" />
                       <line x1="12" y1="15" x2="12" y2="3" />
                     </svg>
-                    <span>Export All Data (CSV)</span>
+                    <span>Export Transactions (CSV)</span>
                   </div>
                   <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
                     <polyline points="9 18 15 12 9 6" />
                   </svg>
                 </button>
+                <button type="button" className="profile-option-row" onClick={() => void handleExportAccountJson()}>
+                  <div className="option-icon-label">
+                    <FileText size={18} strokeWidth={2} />
+                    <span>Export Full Account Data (JSON)</span>
+                  </div>
+                  <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                    <polyline points="9 18 15 12 9 6" />
+                  </svg>
+                </button>
+                <button
+                  type="button"
+                  className="profile-option-row"
+                  onClick={() => setShowDeleteAccount((v) => !v)}
+                  style={{ color: 'var(--expense-red)' }}
+                >
+                  <div className="option-icon-label">
+                    <AlertTriangle size={18} strokeWidth={2} />
+                    <span>Delete Account &amp; Data</span>
+                  </div>
+                  <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                    <polyline points="9 18 15 12 9 6" />
+                  </svg>
+                </button>
+                {showDeleteAccount && (
+                  <form onSubmit={handleDeleteAccount} style={{ padding: '12px 4px 4px', display: 'flex', flexDirection: 'column', gap: '10px' }}>
+                    <p style={{ fontSize: '12px', color: 'var(--expense-red)', margin: 0 }}>
+                      Permanently deletes your account, transactions, holdings, watchlist, and captured alerts.
+                    </p>
+                    <div className="form-group" style={{ marginBottom: 0 }}>
+                      <label htmlFor="deleteAcctPwInput">Current Password</label>
+                      <div className="input-wrap">
+                        <input
+                          id="deleteAcctPwInput"
+                          type="password"
+                          value={deleteAcctPassword}
+                          onChange={(e) => setDeleteAcctPassword(e.target.value)}
+                          required
+                          autoComplete="current-password"
+                        />
+                      </div>
+                    </div>
+                    <div className="form-group" style={{ marginBottom: 0 }}>
+                      <label htmlFor="deleteAcctConfirmInput">Type DELETE to confirm</label>
+                      <div className="input-wrap">
+                        <input
+                          id="deleteAcctConfirmInput"
+                          type="text"
+                          value={deleteAcctConfirmText}
+                          onChange={(e) => setDeleteAcctConfirmText(e.target.value)}
+                          placeholder="DELETE"
+                          required
+                        />
+                      </div>
+                    </div>
+                    <button
+                      type="submit"
+                      className="submit-btn"
+                      style={{ background: 'var(--expense-red)', color: '#fff' }}
+                      disabled={deleteAcctBusy}
+                    >
+                      <span>{deleteAcctBusy ? 'Deleting Account...' : 'Permanently Delete Account'}</span>
+                    </button>
+                  </form>
+                )}
               </div>
 
               <button type="button" className="logout-btn-full" onClick={handleLogout}>
@@ -3654,8 +4231,8 @@ export const App: React.FC = () => {
                 </div>
               </div>
 
-              <button type="submit" className="submit-btn income-submit-btn">
-                <span>Confirm Income</span>
+              <button type="submit" className="submit-btn income-submit-btn" disabled={incomeSubmitting}>
+                <span>{incomeSubmitting ? 'Saving...' : 'Confirm Income'}</span>
                 <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
                   <polyline points="20 6 9 17 4 12" />
                 </svg>
@@ -3732,8 +4309,8 @@ export const App: React.FC = () => {
                 </div>
               </div>
 
-              <button type="submit" className="submit-btn expense-submit-btn">
-                <span>Confirm Expense</span>
+              <button type="submit" className="submit-btn expense-submit-btn" disabled={expenseSubmitting}>
+                <span>{expenseSubmitting ? 'Saving...' : 'Confirm Expense'}</span>
                 <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
                   <polyline points="20 6 9 17 4 12" />
                 </svg>
@@ -3751,7 +4328,7 @@ export const App: React.FC = () => {
             <div className="modal-header-row">
               <div className="modal-title-with-badge">
                 <span className="sheet-badge">Edit Entry</span>
-                <h3>Modify Expense</h3>
+                <h3>{modalEditExpense.type === 'income' ? 'Modify Income' : 'Modify Expense'}</h3>
               </div>
               <button type="button" className="modal-close-icon" onClick={() => setModalEditExpense(null)} aria-label="Close">
                 <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
@@ -3779,7 +4356,9 @@ export const App: React.FC = () => {
               </div>
 
               <div className="form-group">
-                <label htmlFor="editExpenseCategory">Category</label>
+                <label htmlFor="editExpenseCategory">
+                  {modalEditExpense.type === 'income' ? 'Income Source' : 'Category'}
+                </label>
                 <div className="input-wrap">
                   <select
                     id="editExpenseCategory"
@@ -3787,27 +4366,42 @@ export const App: React.FC = () => {
                     onChange={(e) => setEditCategory(e.target.value)}
                     required
                   >
-                    <option value="food">Food & Dining</option>
-                    <option value="bills">Bills & Utilities</option>
-                    <option value="travel">Travel & Fuel</option>
-                    <option value="shopping">Shopping</option>
-                    <option value="entertainment">Entertainment</option>
-                    <option value="health">Health & Medical</option>
-                    <option value="education">Education</option>
-                    <option value="other">Other</option>
+                    {modalEditExpense.type === 'income' ? (
+                      <>
+                        <option value="Salary">Salary</option>
+                        <option value="Freelance">Freelance / Consulting</option>
+                        <option value="Investment">Investment Return</option>
+                        <option value="Rental">Rental Income</option>
+                        <option value="Gift">Gift / Bonus</option>
+                        <option value="Other">Other Income</option>
+                      </>
+                    ) : (
+                      <>
+                        <option value="food">Food & Dining</option>
+                        <option value="bills">Bills & Utilities</option>
+                        <option value="travel">Travel & Fuel</option>
+                        <option value="shopping">Shopping</option>
+                        <option value="entertainment">Entertainment</option>
+                        <option value="health">Health & Medical</option>
+                        <option value="education">Education</option>
+                        <option value="other">Other</option>
+                      </>
+                    )}
                   </select>
                 </div>
               </div>
 
               <div className="form-group">
-                <label htmlFor="editExpenseDescription">Description</label>
+                <label htmlFor="editExpenseDescription">
+                  {modalEditExpense.type === 'income' ? 'Note (optional)' : 'Description'}
+                </label>
                 <div className="input-wrap">
                   <input
                     type="text"
                     id="editExpenseDescription"
                     value={editDescription}
                     onChange={(e) => setEditDescription(e.target.value)}
-                    required
+                    required={modalEditExpense.type !== 'income'}
                   />
                 </div>
               </div>
@@ -3816,6 +4410,7 @@ export const App: React.FC = () => {
                 <button
                   type="button"
                   className="delete-outline-btn"
+                  disabled={editSubmitting}
                   onClick={() =>
                     setPendingDelete({
                       kind: 'tx',
@@ -3831,8 +4426,8 @@ export const App: React.FC = () => {
                   </svg>
                   <span>Delete</span>
                 </button>
-                <button type="submit" className="submit-btn primary-btn flex-1">
-                  <span>Save Changes</span>
+                <button type="submit" className="submit-btn primary-btn flex-1" disabled={editSubmitting}>
+                  <span>{editSubmitting ? 'Saving...' : 'Save Changes'}</span>
                 </button>
               </div>
             </form>
@@ -3976,8 +4571,8 @@ export const App: React.FC = () => {
                     id="monthlyOverallBudget"
                     value={budgetOverallInput}
                     onChange={(e) => setBudgetOverallInput(e.target.value)}
-                    min="1000"
-                    step="500"
+                    min="1"
+                    step="any"
                     required
                   />
                 </div>
@@ -3997,7 +4592,7 @@ export const App: React.FC = () => {
                       onChange={(e) => setBudgetFoodInput(e.target.value)}
                       placeholder="10000"
                       min="0"
-                      step="500"
+                      step="any"
                     />
                   </div>
                 </div>
@@ -4014,7 +4609,7 @@ export const App: React.FC = () => {
                       onChange={(e) => setBudgetBillsInput(e.target.value)}
                       placeholder="8000"
                       min="0"
-                      step="500"
+                      step="any"
                     />
                   </div>
                 </div>
@@ -4031,7 +4626,7 @@ export const App: React.FC = () => {
                       onChange={(e) => setBudgetTravelInput(e.target.value)}
                       placeholder="5000"
                       min="0"
-                      step="500"
+                      step="any"
                     />
                   </div>
                 </div>
@@ -4048,7 +4643,7 @@ export const App: React.FC = () => {
                       onChange={(e) => setBudgetShoppingInput(e.target.value)}
                       placeholder="6000"
                       min="0"
-                      step="500"
+                      step="any"
                     />
                   </div>
                 </div>
@@ -4074,7 +4669,7 @@ export const App: React.FC = () => {
                 </div>
                 <div>
                   <h3>Spending Assistant</h3>
-                  <span className="advisor-status-pill">Based on your ledger</span>
+                  <span className="advisor-status-pill">Educational AI • Gemini</span>
                 </div>
               </div>
               <button type="button" className="modal-close-icon" onClick={() => setModalAdvisor(false)} aria-label="Close">
@@ -4085,11 +4680,15 @@ export const App: React.FC = () => {
               </button>
             </div>
 
+            <p style={{ fontSize: '11px', color: 'var(--text-muted)', margin: '0 0 8px' }}>
+              Educational budgeting estimates only — not financial advice. Questions and ledger summaries are sent to Gemini when enabled.
+            </p>
+
             {/* CHAT MESSAGES THREAD */}
             <div className="advisor-chat-thread">
               {chatMessages.map((msg, idx) => (
                 <div key={idx} className={`advisor-msg ${msg.role === 'assistant' ? 'bot' : 'user'}`}>
-                  <p>{msg.text}</p>
+                  <div style={{ fontSize: '13.5px', lineHeight: 1.5 }}>{renderAdvisorText(msg.text)}</div>
                 </div>
               ))}
               {chatLoading && (
@@ -4181,7 +4780,7 @@ export const App: React.FC = () => {
                   </svg>
                 </div>
                 <strong>Upload UPI Screenshot or Bill</strong>
-                <span>Supports Google Pay, PhonePe, Paytm, and paper receipts</span>
+                <span>Supports Google Pay, PhonePe, Paytm, and paper receipts • Processed via Gemini Vision when configured</span>
               </button>
             ) : (
               <div className="scan-preview-wrap">
@@ -4348,7 +4947,7 @@ export const App: React.FC = () => {
                 </svg>
               </div>
               <strong>{statementFileName || 'Choose Bank Statement File'}</strong>
-              <span>Upload CSV, TXT, or PDF statement (max 9 MB)</span>
+              <span>Upload CSV, TXT, or PDF (max 9 MB) • Review extracted rows &amp; select which to import (duplicates skipped)</span>
             </button>
 
             {statementParsing && (
@@ -4481,7 +5080,13 @@ export const App: React.FC = () => {
                 <div className="autotrack-toggle-row">
                   <div>
                     <strong>Auto-Track Payments</strong>
-                    <small>{autoTrackEnabled ? 'Active for UPI & bank alerts' : 'Paused'}</small>
+                    <small>
+                      {!isAndroidNative()
+                        ? 'Web preview mode — install Android app for live capture'
+                        : autoTrackEnabled
+                          ? 'Active for UPI & bank alerts'
+                          : 'Paused'}
+                    </small>
                   </div>
                   <button
                     type="button"
@@ -4722,7 +5327,7 @@ export const App: React.FC = () => {
                       placeholder="Paste any UPI or Bank notification text..."
                     />
                     <button type="submit" className="submit-btn primary-btn" disabled={simRunning}>
-                      <span>{simRunning ? 'Processing...' : 'Test Notification'}</span>
+                      <span>{simRunning ? 'Processing...' : 'Simulate Sample Notification (adds to ledger)'}</span>
                     </button>
                   </form>
 

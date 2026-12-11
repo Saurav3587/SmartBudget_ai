@@ -2,6 +2,7 @@ services:
   - type: web
     name: smartbudget-ai
     env: node
+    plan: free
     buildCommand: "npm ci --include=dev && npm run build"
     startCommand: "npm start"
     healthCheckPath: /api/health
@@ -11,9 +12,13 @@ services:
       - key: DATABASE_URL
         sync: false
       - key: SECRET_KEY
-        generateValue: true
+        sync: false
       - key: ACCESS_TOKEN_EXPIRE_MINUTES
         value: "60"
+      - key: ALLOWED_ORIGINS
+        value: "https://smartbudget-ai-c8sf.onrender.com"
+      - key: ALLOW_DB_FALLBACK
+        value: "0"
       - key: GEMINI_API_KEY
         sync: false
       - key: BREVO_API_KEY
@@ -22,5 +27,3 @@ services:
         sync: false
       - key: BREVO_SENDER_NAME
         value: "Kuberix"
-      - key: KUBERIX_DATA_FILE
-        value: "data/kuberix-data.json"

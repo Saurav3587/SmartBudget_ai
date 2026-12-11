@@ -127,10 +127,12 @@ export function normalizeCategory(raw: string | null | undefined, txType: 'incom
   return categorizeNarration(val, 'expense');
 }
 
+export const MAX_MONEY_AMOUNT = 1_000_000_000;
+
 export function parseAmount(raw: unknown): number | null {
   if (raw === null || raw === undefined) return null;
   if (typeof raw === 'number') {
-    if (!Number.isFinite(raw) || raw <= 0) return null;
+    if (!Number.isFinite(raw) || raw <= 0 || raw > MAX_MONEY_AMOUNT) return null;
     return Math.round(raw * 100) / 100;
   }
   const text = String(raw).trim();
@@ -140,7 +142,7 @@ export function parseAmount(raw: unknown): number | null {
     .replace(/(cr|dr)$/i, '')
     .trim();
   const num = Math.abs(Number(cleaned));
-  if (!Number.isFinite(num) || num <= 0) return null;
+  if (!Number.isFinite(num) || num <= 0 || num > MAX_MONEY_AMOUNT) return null;
   return Math.round(num * 100) / 100;
 }
 
@@ -148,6 +150,24 @@ const MONTH_NAMES: Record<string, string> = {
   jan: '01', feb: '02', mar: '03', apr: '04', may: '05', jun: '06',
   jul: '07', aug: '08', sep: '09', oct: '10', nov: '11', dec: '12',
 };
+
+function validateCalendarYmd(year: number, month: number, day: number): string | null {
+  if (!Number.isInteger(year) || !Number.isInteger(month) || !Number.isInteger(day)) return null;
+  if (year < 1970 || year > new Date().getUTCFullYear() + 1) return null;
+  if (month < 1 || month > 12 || day < 1 || day > 31) return null;
+  const dt = new Date(Date.UTC(year, month - 1, day));
+  if (
+    Number.isNaN(dt.getTime()) ||
+    dt.getUTCFullYear() !== year ||
+    dt.getUTCMonth() !== month - 1 ||
+    dt.getUTCDate() !== day
+  ) {
+    return null;
+  }
+  const maxAllowedMs = Date.now() + 2 * 24 * 60 * 60 * 1000;
+  if (dt.getTime() > maxAllowedMs) return null;
+  return `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+}
 
 export function normalizeDateStr(raw?: string | null): string | null {
   if (!raw) return null;
@@ -157,21 +177,16 @@ export function normalizeDateStr(raw?: string | null): string | null {
   // YYYY-MM-DD
   let m = text.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/);
   if (m) {
-    return `${m[1]}-${m[2].padStart(2, '0')}-${m[3].padStart(2, '0')}`;
+    return validateCalendarYmd(Number(m[1]), Number(m[2]), Number(m[3]));
   }
   // DD/MM/YYYY or DD-MM-YYYY
   m = text.match(/^(\d{1,2})[/-](\d{1,2})[/-](\d{2,4})$/);
   if (m) {
-    const d = Number(m[1]);
-    const mo = Number(m[2]);
+    const a = Number(m[1]);
+    const b = Number(m[2]);
     let y = Number(m[3]);
     if (y < 100) y += 2000;
-    if (mo >= 1 && mo <= 12 && d >= 1 && d <= 31) {
-      return `${String(y).padStart(4, '0')}-${String(mo).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
-    }
-    if (d >= 1 && d <= 12 && mo >= 1 && mo <= 31) {
-      return `${String(y).padStart(4, '0')}-${String(d).padStart(2, '0')}-${String(mo).padStart(2, '0')}`;
-    }
+    return validateCalendarYmd(y, b, a) || validateCalendarYmd(y, a, b);
   }
   // DD-Mon-YYYY or DD-Mon-YY
   m = text.match(/^(\d{1,2})-([A-Za-z]{3})-(\d{2,4})$/);
@@ -180,7 +195,7 @@ export function normalizeDateStr(raw?: string | null): string | null {
     let y = Number(m[3]);
     if (y < 100) y += 2000;
     if (mon) {
-      return `${String(y).padStart(4, '0')}-${mon}-${m[1].padStart(2, '0')}`;
+      return validateCalendarYmd(y, Number(mon), Number(m[1]));
     }
   }
   return null;

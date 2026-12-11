@@ -20,6 +20,7 @@ export interface IncomeRecord {
   user_id: string;
   amount: number;
   source: string;
+  note?: string | null;
   created_at: string;
 }
 
@@ -252,7 +253,50 @@ let mutationMutex: Promise<void> = Promise.resolve();
 let lastSyncedRows = new Map<string, Map<number, string>>();
 
 function cloneStoreSnapshot(snap: StoreSnapshot = store.snapshot()): StoreSnapshot {
-  return structuredClone(snap);
+  return {
+    users: snap.users.map((u) => ({ ...u })),
+    incomes: snap.incomes.map((i) => ({ ...i })),
+    expenses: snap.expenses.map((e) => ({ ...e })),
+    watchlist: snap.watchlist.map((w) => ({ ...w })),
+    holdings: snap.holdings.map((h) => ({ ...h })),
+    notifications: snap.notifications.map((n) => ({ ...n })),
+    passwordResetOtps: snap.passwordResetOtps.map((o) => ({ ...o })),
+    nextIds: { ...snap.nextIds },
+  };
+}
+
+function pruneStaleStoreRecords(): void {
+  const cutoffOtpMs = Date.now() - 24 * 60 * 60 * 1000;
+  store.passwordResetOtps = store.passwordResetOtps.filter((o) => {
+    const expMs = new Date(o.expires_at).getTime();
+    return (!o.used && expMs > cutoffOtpMs) || new Date(o.created_at).getTime() > cutoffOtpMs;
+  });
+
+  const cutoffNotifMs = Date.now() - 90 * 24 * 60 * 60 * 1000;
+  const perUserCounts = new Map<string, number>();
+  const kept: CapturedNotificationRecord[] = [];
+  const desc = [...store.notifications].sort((a, b) => b.id - a.id);
+  for (const row of desc) {
+    const recMs = new Date(row.received_at).getTime();
+    if (!Number.isNaN(recMs) && recMs < cutoffNotifMs) continue;
+    const count = perUserCounts.get(row.user_id) || 0;
+    if (count >= 300) continue;
+    perUserCounts.set(row.user_id, count + 1);
+    kept.push(row);
+  }
+  if (kept.length !== store.notifications.length) {
+    store.notifications = kept.reverse();
+  }
+}
+
+export function deleteUserRecords(userId: string): void {
+  store.users = store.users.filter((u) => u.user_id !== userId);
+  store.incomes = store.incomes.filter((i) => i.user_id !== userId);
+  store.expenses = store.expenses.filter((e) => e.user_id !== userId);
+  store.watchlist = store.watchlist.filter((w) => w.user_id !== userId);
+  store.holdings = store.holdings.filter((h) => h.user_id !== userId);
+  store.notifications = store.notifications.filter((n) => n.user_id !== userId);
+  store.passwordResetOtps = store.passwordResetOtps.filter((o) => o.user_id !== userId);
 }
 
 function toMysqlDatetime(iso: string | null | undefined): string {
@@ -286,12 +330,12 @@ function parseMysqlUrl(rawUrl: string): {
   const user = decodeURIComponent(parsed.username);
   const password = decodeURIComponent(parsed.password);
 
-  let needsTls = host.toLowerCase().includes('tidbcloud.com');
+  let needsTls = true;
   let caPath = (process.env.DATABASE_SSL_CA || '').trim();
   const sslMode = (parsed.searchParams.get('ssl-mode') || parsed.searchParams.get('ssl_mode') || '').toLowerCase();
   const qCa = (parsed.searchParams.get('ssl_ca') || '').trim();
   if (qCa && fs.existsSync(qCa)) caPath = qCa;
-  if (sslMode && !['disabled', 'false', '0', 'no'].includes(sslMode)) needsTls = true;
+  if (sslMode && ['disabled', 'false', '0', 'no'].includes(sslMode)) needsTls = false;
 
   let ssl: mysql.SslOptions | undefined;
   if (needsTls || caPath) {
@@ -332,6 +376,7 @@ const CREATE_TABLE_STATEMENTS = [
     user_id VARCHAR(20) NOT NULL,
     amount DOUBLE NOT NULL,
     source VARCHAR(100) NOT NULL DEFAULT 'Salary',
+    note VARCHAR(255) NULL,
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
     INDEX idx_incomes_user (user_id)
   )`,
@@ -450,6 +495,7 @@ async function loadFromMysql(pool: Pool): Promise<void> {
       user_id: String(r.user_id),
       amount: Number(r.amount),
       source: String(r.source || 'Salary'),
+      note: r.note ? String(r.note) : null,
       created_at: fromMysqlDatetime(r.created_at),
     })),
     expenses: expRows.map((r) => ({
@@ -576,10 +622,10 @@ async function syncStoreToMysql(frozen: StoreSnapshot): Promise<boolean> {
       conn,
       'incomes',
       frozen.incomes,
-      `INSERT INTO incomes (id, user_id, amount, source, created_at)
-       VALUES (?, ?, ?, ?, ?)
-       ON DUPLICATE KEY UPDATE amount=VALUES(amount), source=VALUES(source)`,
-      (i) => [i.id, i.user_id, i.amount, i.source, toMysqlDatetime(i.created_at)],
+      `INSERT INTO incomes (id, user_id, amount, source, note, created_at)
+       VALUES (?, ?, ?, ?, ?, ?)
+       ON DUPLICATE KEY UPDATE amount=VALUES(amount), source=VALUES(source), note=VALUES(note)`,
+      (i) => [i.id, i.user_id, i.amount, i.source, i.note ?? null, toMysqlDatetime(i.created_at)],
     );
     await syncTableDiff(
       conn,
@@ -628,7 +674,7 @@ async function syncStoreToMysql(frozen: StoreSnapshot): Promise<boolean> {
          id, user_id, package_name, app_name, source_kind, title, raw_text, fingerprint,
          utr_ref, tx_type, amount, category, counterparty, status, dedup_reason, linked_tx_id, linked_capture_id, received_at
        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-       ON DUPLICATE KEY UPDATE status=VALUES(status), dedup_reason=VALUES(dedup_reason), linked_tx_id=VALUES(linked_tx_id)`,
+       ON DUPLICATE KEY UPDATE status=VALUES(status), dedup_reason=VALUES(dedup_reason), linked_tx_id=VALUES(linked_tx_id), counterparty=VALUES(counterparty)`,
       (n) => [
         n.id, n.user_id, n.package_name, n.app_name, n.source_kind, n.title, n.raw_text, n.fingerprint,
         n.utr_ref, n.tx_type, n.amount, n.category, n.counterparty, n.status, n.dedup_reason,
@@ -660,13 +706,31 @@ function loadFromDataFile(file: string): void {
   try {
     const raw = fs.readFileSync(file, 'utf8');
     const parsed = JSON.parse(raw) as Partial<StoreSnapshot> & { version?: number };
-    if (!parsed || typeof parsed !== 'object' || parsed.version !== 1) return;
+    if (!parsed || typeof parsed !== 'object' || parsed.version !== 1) {
+      const quarantinePath = `${file}.corrupt-${Date.now()}`;
+      try {
+        fs.renameSync(file, quarantinePath);
+        console.error(`[store] Invalid data file version/format; quarantined to ${quarantinePath}`);
+      } catch {
+        console.error(`[store] Invalid data file version/format at ${file}`);
+      }
+      return;
+    }
     store.restore(parsed);
     console.log(`[store] Loaded ${store.users.length} users and ${store.incomes.length + store.expenses.length} transactions from ${file}`);
   } catch (err) {
     const code = (err as { code?: unknown } | null)?.code;
     if (code !== 'ENOENT') {
-      console.warn(`[store] Could not load data file ${file}:`, err instanceof Error ? err.message : err);
+      const quarantinePath = `${file}.corrupt-${Date.now()}`;
+      try {
+        fs.renameSync(file, quarantinePath);
+        console.error(
+          `[store] Corrupt JSON in ${file}; quarantined to ${quarantinePath}:`,
+          err instanceof Error ? err.message : err,
+        );
+      } catch {
+        console.warn(`[store] Could not load data file ${file}:`, err instanceof Error ? err.message : err);
+      }
     }
   }
 }
@@ -678,7 +742,13 @@ function saveToDataFileNow(frozen: StoreSnapshot = store.snapshot()): boolean {
     if (json === lastSavedFileJson) return true;
     fs.mkdirSync(path.dirname(dataFilePath), { recursive: true });
     const tmpFile = `${dataFilePath}.tmp-${process.pid}`;
-    fs.writeFileSync(tmpFile, json, 'utf8');
+    const fd = fs.openSync(tmpFile, 'w');
+    try {
+      fs.writeFileSync(fd, json, 'utf8');
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
     fs.renameSync(tmpFile, dataFilePath);
     lastSavedFileJson = json;
     return true;
@@ -692,14 +762,25 @@ export async function initStorePersistence(): Promise<void> {
   if (initialized) return;
   initialized = true;
 
+  const isProd = process.env.NODE_ENV === 'production';
+  const allowFallback = process.env.ALLOW_DB_FALLBACK === '1';
+
   const persistFlag = (process.env.KUBERIX_PERSIST || '').trim().toLowerCase();
   if (persistFlag === '0' || persistFlag === 'false' || persistFlag === 'off') {
+    if (isProd && !allowFallback) {
+      throw new Error('Refusing KUBERIX_PERSIST=0 in production without ALLOW_DB_FALLBACK=1.');
+    }
     persistenceMode = 'memory';
     persistenceReason = 'persistence disabled via KUBERIX_PERSIST=0';
     return;
   }
 
   const rawDbUrl = (process.env.DATABASE_URL || '').trim();
+  if (isProd && !/^mysql(?:\+pymysql)?:\/\//i.test(rawDbUrl) && !allowFallback) {
+    throw new Error(
+      'DATABASE_URL must be configured to a MySQL/TiDB URL in production (set ALLOW_DB_FALLBACK=1 only for single-instance ephemeral testing).',
+    );
+  }
   if (/^mysql(?:\+pymysql)?:\/\//i.test(rawDbUrl)) {
     let lastDbErr: unknown = null;
     for (let attempt = 1; attempt <= 3; attempt += 1) {
@@ -740,6 +821,12 @@ export async function initStorePersistence(): Promise<void> {
         if (!Array.isArray(tvCols) || tvCols.length === 0) {
           await dbPool.query('ALTER TABLE users ADD COLUMN token_version INT NOT NULL DEFAULT 1');
         }
+        const [incNoteCols] = await dbPool.query<RowDataPacket[]>(
+          "SHOW COLUMNS FROM incomes LIKE 'note'",
+        );
+        if (!Array.isArray(incNoteCols) || incNoteCols.length === 0) {
+          await dbPool.query('ALTER TABLE incomes ADD COLUMN note VARCHAR(255) NULL');
+        }
         const [currCols] = await dbPool.query<RowDataPacket[]>(
           "SHOW COLUMNS FROM holdings LIKE 'asset_currency'",
         );
@@ -767,7 +854,7 @@ export async function initStorePersistence(): Promise<void> {
       }
     }
 
-    if (process.env.NODE_ENV === 'production' && process.env.ALLOW_DB_FALLBACK !== '1') {
+    if (isProd && !allowFallback) {
       throw new Error(
         `Refusing silent JSON fallback in production because configured DATABASE_URL failed: ${
           lastDbErr instanceof Error ? lastDbErr.message : String(lastDbErr)
@@ -825,6 +912,7 @@ export async function commitMutation<T>(
     const rollbackPoint = cloneStoreSnapshot(store.snapshot());
     try {
       const value = mutator();
+      pruneStaleStoreRecords();
       if (persistenceMode === 'memory') {
         outcome = { ok: true, value };
         return;

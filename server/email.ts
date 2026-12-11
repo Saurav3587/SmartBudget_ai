@@ -30,7 +30,7 @@ export async function sendPasswordResetEmail(
 
   const safeName = escapeHtml(recipientName || 'there');
   const safeOtp = escapeHtml(otpCode);
-  const subject = `${otpCode} is your Kuberix password reset code`;
+  const subject = 'Your Kuberix password reset code';
 
   const htmlBody = `
     <div style="font-family: 'Segoe UI', Arial, sans-serif; max-width: 480px; margin: 0 auto; background: #faf8f5; padding: 24px; border-radius: 16px; border: 1px solid #e5e0d8; color: #1c1917;">
@@ -50,21 +50,33 @@ export async function sendPasswordResetEmail(
     </div>
   `;
 
-  const resp = await fetch(BREVO_API_URL, {
-    method: 'POST',
-    headers: {
-      accept: 'application/json',
-      'api-key': apiKey,
-      'content-type': 'application/json',
-    },
-    body: JSON.stringify({
-      sender: { name: senderName, email: senderEmail },
-      to: [{ email: recipientEmail, name: recipientName || recipientEmail }],
-      subject,
-      htmlContent: htmlBody,
-    }),
-  });
-  if (!resp.ok) {
-    throw new Error('Failed to send password reset email via Brevo');
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 10_000);
+  try {
+    const resp = await fetch(BREVO_API_URL, {
+      method: 'POST',
+      headers: {
+        accept: 'application/json',
+        'api-key': apiKey,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        sender: { name: senderName, email: senderEmail },
+        to: [{ email: recipientEmail, name: recipientName || recipientEmail }],
+        subject,
+        htmlContent: htmlBody,
+      }),
+      signal: controller.signal,
+    });
+    if (!resp.ok) {
+      throw new Error('Password reset email delivery failed');
+    }
+  } catch (err) {
+    if (err instanceof Error && err.name === 'AbortError') {
+      throw new Error('Password reset email provider timed out. Please retry shortly.');
+    }
+    throw err;
+  } finally {
+    clearTimeout(timeout);
   }
 }

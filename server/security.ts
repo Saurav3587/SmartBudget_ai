@@ -43,6 +43,8 @@ declare global {
 
 export type AuthenticatedRequest = Request;
 
+export const DUMMY_PASSWORD_HASH = bcrypt.hashSync('Kuberix-Constant-Time-Dummy!', 10);
+
 export async function hashPassword(password: string): Promise<string> {
   const salt = await bcrypt.genSalt(10);
   return bcrypt.hash(password.slice(0, 72), salt);
@@ -58,8 +60,8 @@ export async function verifyPassword(plainPassword: string, hashedPassword: stri
 }
 
 export function validatePasswordStrength(password: string): string | null {
-  if (typeof password !== 'string' || password.length < 8 || password.length > 12) {
-    return 'Password must be between 8 and 12 characters';
+  if (typeof password !== 'string' || password.length < 8 || password.length > 64) {
+    return 'Password must be between 8 and 64 characters';
   }
   if (!/[A-Za-z]/.test(password)) {
     return 'Password must include at least one alphabet letter';
@@ -79,15 +81,30 @@ export function normalizePhone(raw?: string | null): { value: string | null; err
   if (raw === undefined || raw === null) return { value: null };
   const cleaned = String(raw).trim().replace(/[\s\-()]+/g, '');
   if (!cleaned) return { value: null };
-  if (!/^\+?\d{10,15}$/.test(cleaned)) {
-    return { value: null, error: 'Enter a valid phone number (10 to 15 digits)' };
+  if (/^\d{10}$/.test(cleaned)) {
+    return { value: `+91${cleaned}` };
   }
-  return { value: cleaned };
+  if (/^0\d{10}$/.test(cleaned)) {
+    return { value: `+91${cleaned.slice(1)}` };
+  }
+  if (/^\+[1-9]\d{9,14}$/.test(cleaned)) {
+    return { value: cleaned };
+  }
+  if (/^[1-9]\d{10,14}$/.test(cleaned)) {
+    return { value: `+${cleaned}` };
+  }
+  return { value: null, error: 'Enter a valid phone number (10 to 15 digits with country code)' };
+}
+
+export function phoneEquals(a?: string | null, b?: string | null): boolean {
+  const normA = normalizePhone(a).value;
+  const normB = normalizePhone(b).value;
+  return Boolean(normA && normB && normA === normB);
 }
 
 export function isValidEmail(raw: string): boolean {
   const email = (raw || '').trim();
-  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
+  return email.length > 0 && email.length <= 150 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
 }
 
 export function generateUserId(): string {

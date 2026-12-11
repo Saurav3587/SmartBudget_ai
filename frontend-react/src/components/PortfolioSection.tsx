@@ -52,6 +52,7 @@ interface MarketQuote {
   low?: number | null;
   currency: string;
   exchange: string;
+  fetched_at?: string;
 }
 
 interface PortfolioSectionProps {
@@ -104,6 +105,7 @@ export const PortfolioSection: React.FC<PortfolioSectionProps> = ({
   const [holdings, setHoldings] = useState<HoldingItem[]>([]);
   const [watchlist, setWatchlist] = useState<WatchlistItem[]>([]);
   const [loadingPortfolio, setLoadingPortfolio] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
 
   const [quotesBySymbol, setQuotesBySymbol] = useState<Record<string, MarketQuote>>({});
   const [refreshingQuotes, setRefreshingQuotes] = useState(false);
@@ -191,22 +193,34 @@ export const PortfolioSection: React.FC<PortfolioSectionProps> = ({
 
   const refreshPortfolio = useCallback(
     async (signal?: { cancelled: boolean }) => {
+      setLoadError(null);
       try {
         const [holdRes, wlRes] = await Promise.all([
           authFetch('/api/holdings/'),
           authFetch('/api/watchlist/'),
         ]);
         if (signal?.cancelled) return;
+        let failed = false;
         if (holdRes && holdRes.ok) {
           const rows = (await holdRes.json()) as HoldingItem[];
           setHoldings(Array.isArray(rows) ? rows : []);
+        } else if (holdRes) {
+          failed = true;
         }
         if (wlRes && wlRes.ok) {
           const rows = (await wlRes.json()) as WatchlistItem[];
           setWatchlist(Array.isArray(rows) ? rows : []);
+        } else if (wlRes) {
+          failed = true;
+        }
+        if (failed) {
+          setLoadError('Some portfolio data could not be loaded right now.');
         }
       } catch {
-        if (!signal?.cancelled) onShowToast('Could not load portfolio right now');
+        if (!signal?.cancelled) {
+          setLoadError('Could not reach the server to load your portfolio.');
+          onShowToast('Could not load portfolio right now');
+        }
       } finally {
         if (!signal?.cancelled) setLoadingPortfolio(false);
       }
@@ -262,7 +276,8 @@ export const PortfolioSection: React.FC<PortfolioSectionProps> = ({
       const res = await authFetch(`/api/market/search?q=${encodeURIComponent(q)}`);
       if (!res) return;
       if (!res.ok) {
-        onShowToast('Unable to search market symbols');
+        const err = await res.json().catch(() => ({}));
+        onShowToast(readDetailMessage(err, 'Market search unavailable right now'));
         return;
       }
       const items = (await res.json()) as MarketSearchResult[];
@@ -426,13 +441,14 @@ export const PortfolioSection: React.FC<PortfolioSectionProps> = ({
   };
 
   const summary = useMemo(() => {
-    const byCurrency: Record<string, { invested: number; liveValue: number; pricedHoldings: number; currencyMismatch: boolean }> = {};
+    const byCurrency: Record<string, { invested: number; liveValue: number; pricedHoldings: number; totalHoldings: number; currencyMismatch: boolean }> = {};
     holdings.forEach((h) => {
       const q = quotesBySymbol[h.asset_symbol];
       const baseCurrency = (h.asset_currency || q?.currency || 'INR').toUpperCase();
       if (!byCurrency[baseCurrency]) {
-        byCurrency[baseCurrency] = { invested: 0, liveValue: 0, pricedHoldings: 0, currencyMismatch: false };
+        byCurrency[baseCurrency] = { invested: 0, liveValue: 0, pricedHoldings: 0, totalHoldings: 0, currencyMismatch: false };
       }
+      byCurrency[baseCurrency].totalHoldings += 1;
       const cost = h.quantity * h.average_buy_price;
       byCurrency[baseCurrency].invested += cost;
       if (q && Number.isFinite(q.price)) {
@@ -456,9 +472,11 @@ export const PortfolioSection: React.FC<PortfolioSectionProps> = ({
 
     const sixMonthTarget = monthlyExpenses > 0 ? monthlyExpenses * 6 : 0;
     const reserveCoveragePct = sixMonthTarget > 0 ? Math.min(100, Math.max(0, Math.round((totalSavings / sixMonthTarget) * 100))) : null;
+    const hasRefreshableSymbol =
+      holdings.some((h) => Boolean(h.asset_symbol)) || watchlist.some((w) => Boolean(w.asset_symbol));
 
-    return { currencyEntries, sixMonthTarget, reserveCoveragePct };
-  }, [holdings, quotesBySymbol, monthlyExpenses, totalSavings]);
+    return { currencyEntries, sixMonthTarget, reserveCoveragePct, hasRefreshableSymbol };
+  }, [holdings, watchlist, quotesBySymbol, monthlyExpenses, totalSavings]);
 
   return (
     <>
@@ -473,7 +491,7 @@ export const PortfolioSection: React.FC<PortfolioSectionProps> = ({
             type="button"
             className="portfolio-ghost-btn"
             onClick={() => void handleRefreshAllQuotes()}
-            disabled={refreshingQuotes || (holdings.length === 0 && watchlist.length === 0)}
+            disabled={refreshingQuotes || !summary.hasRefreshableSymbol}
             title="Refresh live market quotes"
           >
             <RefreshCw size={14} className={refreshingQuotes ? 'portfolio-spin' : ''} />
@@ -496,7 +514,11 @@ export const PortfolioSection: React.FC<PortfolioSectionProps> = ({
           </div>
           <div className="portfolio-metric-box">
             <span className="portfolio-metric-label">
-              {summary.currencyEntries.some((e) => e.pricedHoldings > 0) ? 'Current Value' : 'Tracked Total'}
+              {summary.currencyEntries.some((e) => e.pricedHoldings > 0 && e.pricedHoldings === e.totalHoldings)
+                ? 'Current Value'
+                : summary.currencyEntries.some((e) => e.pricedHoldings > 0)
+                  ? 'Est. Value (partial)'
+                  : 'Cost Basis'}
             </span>
             {summary.currencyEntries.length === 0 ? (
               <strong className="portfolio-metric-value">{formatMoney(0, 'INR', isBalanceHidden)}</strong>
@@ -504,6 +526,9 @@ export const PortfolioSection: React.FC<PortfolioSectionProps> = ({
               summary.currencyEntries.map((entry) => (
                 <strong key={`val-${entry.currency}`} className="portfolio-metric-value">
                   {formatMoney(entry.liveValue, entry.currency, isBalanceHidden)}
+                  {entry.pricedHoldings > 0 && entry.pricedHoldings < entry.totalHoldings
+                    ? ` (${entry.pricedHoldings}/${entry.totalHoldings})`
+                    : ''}
                 </strong>
               ))
             )}
@@ -613,6 +638,7 @@ export const PortfolioSection: React.FC<PortfolioSectionProps> = ({
                 className="portfolio-icon-btn"
                 onClick={() => setActiveQuote(null)}
                 aria-label="Dismiss quote"
+                title="Dismiss quote"
               >
                 <X size={15} />
               </button>
@@ -631,10 +657,20 @@ export const PortfolioSection: React.FC<PortfolioSectionProps> = ({
             </div>
 
             {(activeQuote.low !== null && activeQuote.low !== undefined) ||
-            (activeQuote.high !== null && activeQuote.high !== undefined) ? (
+            (activeQuote.high !== null && activeQuote.high !== undefined) ||
+            activeQuote.fetched_at ? (
               <div className="portfolio-quote-range">
-                <span>Day Low: {activeQuote.low ?? '—'}</span>
-                <span>Day High: {activeQuote.high ?? '—'}</span>
+                {activeQuote.low !== null && activeQuote.low !== undefined && <span>Day Low: {activeQuote.low}</span>}
+                {activeQuote.high !== null && activeQuote.high !== undefined && <span>Day High: {activeQuote.high}</span>}
+                {activeQuote.fetched_at && (
+                  <span>
+                    As of{' '}
+                    {new Date(activeQuote.fetched_at).toLocaleTimeString('en-IN', {
+                      hour: '2-digit',
+                      minute: '2-digit',
+                    })}
+                  </span>
+                )}
               </div>
             ) : null}
 
@@ -747,6 +783,20 @@ export const PortfolioSection: React.FC<PortfolioSectionProps> = ({
 
         {loadingPortfolio ? (
           <p className="portfolio-status-note">Loading your holdings...</p>
+        ) : loadError && holdings.length === 0 ? (
+          <div className="portfolio-empty">
+            <p>{loadError}</p>
+            <button
+              type="button"
+              className="portfolio-ghost-btn"
+              onClick={() => {
+                setLoadingPortfolio(true);
+                void refreshPortfolio();
+              }}
+            >
+              Retry
+            </button>
+          </div>
         ) : holdings.length === 0 ? (
           <div className="portfolio-empty">
             <TrendingUp size={20} strokeWidth={1.5} />
@@ -799,6 +849,7 @@ export const PortfolioSection: React.FC<PortfolioSectionProps> = ({
                           className="portfolio-icon-btn confirm"
                           onClick={() => void handleSaveEditHolding(item.id)}
                           aria-label="Save changes"
+                          title="Save changes"
                         >
                           <Check size={14} />
                         </button>
@@ -807,6 +858,7 @@ export const PortfolioSection: React.FC<PortfolioSectionProps> = ({
                           className="portfolio-icon-btn"
                           onClick={() => setEditingHoldingId(null)}
                           aria-label="Cancel edit"
+                          title="Cancel edit"
                         >
                           <X size={14} />
                         </button>
@@ -874,6 +926,7 @@ export const PortfolioSection: React.FC<PortfolioSectionProps> = ({
                                 setEditPrice(String(item.average_buy_price));
                               }}
                               aria-label={`Edit ${item.asset_symbol}`}
+                              title={`Edit ${item.asset_symbol}`}
                             >
                               <Pencil size={13} />
                             </button>
@@ -882,6 +935,7 @@ export const PortfolioSection: React.FC<PortfolioSectionProps> = ({
                               className="portfolio-icon-btn danger"
                               onClick={() => setConfirmDeleteKey(deleteKey)}
                               aria-label={`Remove ${item.asset_symbol}`}
+                              title={`Remove ${item.asset_symbol}`}
                             >
                               <Trash2 size={13} />
                             </button>
@@ -949,6 +1003,20 @@ export const PortfolioSection: React.FC<PortfolioSectionProps> = ({
 
         {loadingPortfolio ? (
           <p className="portfolio-status-note">Loading watchlist...</p>
+        ) : loadError && watchlist.length === 0 ? (
+          <div className="portfolio-empty">
+            <p>{loadError}</p>
+            <button
+              type="button"
+              className="portfolio-ghost-btn"
+              onClick={() => {
+                setLoadingPortfolio(true);
+                void refreshPortfolio();
+              }}
+            >
+              Retry
+            </button>
+          </div>
         ) : watchlist.length === 0 ? (
           <div className="portfolio-empty">
             <Star size={18} strokeWidth={1.5} />
@@ -1017,6 +1085,7 @@ export const PortfolioSection: React.FC<PortfolioSectionProps> = ({
                           className="portfolio-icon-btn danger"
                           onClick={() => setConfirmDeleteKey(`watchlist:${item.id}`)}
                           aria-label={`Remove ${item.asset_name}`}
+                          title={`Remove ${item.asset_name}`}
                         >
                           <Trash2 size={13} />
                         </button>

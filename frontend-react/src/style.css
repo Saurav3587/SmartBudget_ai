@@ -15,11 +15,11 @@
     --border-card: rgba(31, 27, 22, 0.11);
     --border-focus: #854d0e;
 
-    /* Ink Typography Roles */
+    /* Ink Typography Roles (WCAG AA compliant contrast on warm paper) */
     --text-primary: #1f1b16;
-    --text-secondary: #5e554a;
-    --text-muted: #7b7266;
-    --text-dim: #8c8275;
+    --text-secondary: #4a4239;
+    --text-muted: #5e554a;
+    --text-dim: #685f53;
 
     /* Single Restrained Accent (Warm Brass) + Primary Ink Fill */
     --primary: #a16207;
@@ -37,7 +37,7 @@
     --warning-surface: rgba(161, 98, 7, 0.1);
 
     /* Fonts */
-    --font-sans: 'Instrument Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+    --font-sans: 'Manrope', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
     --font-mono: 'JetBrains Mono', Consolas, monospace;
 
     /* Radii (Nested scale: card 16 -> inner 10 -> control 8 -> tag 6) */
@@ -1410,158 +1410,6 @@ button {
     color: var(--text-muted);
 }
 
-/* =========================================================
-   SMART INVEST (ROADMAP / PORTFOLIO WAITLIST)
-========================================================= */
-.invest-coming-soon-card {
-    background: var(--card-surface);
-    border: 1px solid var(--border-subtle);
-    border-radius: var(--radius-card);
-    padding: 24px 20px;
-}
-
-.coming-soon-badge {
-    display: inline-block;
-    font-family: var(--font-mono);
-    font-size: 11px;
-    color: var(--text-muted);
-    background: var(--canvas-bg);
-    border: 1px solid var(--border-subtle);
-    padding: 4px 8px;
-    border-radius: var(--radius-tag);
-    margin-bottom: 16px;
-}
-
-.invest-hero-icon {
-    width: 44px;
-    height: 44px;
-    border-radius: var(--radius-inner);
-    background: var(--canvas-bg);
-    border: 1px solid var(--border-card);
-    color: var(--text-primary);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    margin-bottom: 12px;
-}
-
-.invest-title {
-    font-size: 24px;
-    font-weight: 500;
-    letter-spacing: -0.01em;
-    color: var(--text-primary);
-}
-
-.invest-subtitle {
-    font-size: 14px;
-    color: var(--text-secondary);
-    line-height: 1.5;
-    margin: 8px 0 20px 0;
-}
-
-.invest-features-grid {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-    margin-bottom: 20px;
-}
-
-.invest-feature-tile {
-    display: flex;
-    align-items: flex-start;
-    gap: 12px;
-    padding: 12px;
-    background: var(--canvas-bg);
-    border: 1px solid var(--border-subtle);
-    border-radius: var(--radius-inner);
-}
-
-.feature-tile-icon {
-    width: 32px;
-    height: 32px;
-    border-radius: var(--radius-control);
-    background: var(--card-surface);
-    color: var(--text-secondary);
-    border: 1px solid var(--border-subtle);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    flex-shrink: 0;
-}
-
-.feature-tile-text strong {
-    font-size: 14px;
-    font-weight: 500;
-    color: var(--text-primary);
-    display: block;
-    margin-bottom: 2px;
-}
-
-.feature-tile-text span {
-    font-size: 13px;
-    color: var(--text-secondary);
-    line-height: 1.4;
-    display: block;
-}
-
-.waitlist-card {
-    background: var(--canvas-bg);
-    border: 1px solid var(--border-subtle);
-    border-radius: var(--radius-inner);
-    padding: 16px;
-    margin-bottom: 16px;
-}
-
-.waitlist-card h3 {
-    font-size: 15px;
-    font-weight: 500;
-    color: var(--text-primary);
-}
-
-.waitlist-card p {
-    font-size: 13px;
-    color: var(--text-muted);
-    margin: 4px 0 12px 0;
-}
-
-.waitlist-form-row {
-    display: flex;
-    gap: 8px;
-}
-
-.waitlist-form-row input {
-    flex: 1;
-    height: 40px;
-    border-radius: var(--radius-control);
-    border: 1px solid var(--border-card);
-    background: var(--card-surface);
-    padding: 0 12px;
-    font-size: 13px;
-    outline: none;
-}
-
-.waitlist-form-row input:focus {
-    border-color: var(--border-focus);
-}
-
-.waitlist-btn {
-    padding: 0 16px;
-    height: 40px;
-    border-radius: var(--radius-control);
-    background: var(--text-primary);
-    color: var(--card-surface);
-    font-size: 13px;
-    font-weight: 500;
-    white-space: nowrap;
-}
-
-.waitlist-note {
-    display: block;
-    font-size: 12px;
-    color: var(--text-muted);
-    margin-top: 8px;
-}
-
 .back-dashboard-btn {
     display: inline-flex;
     align-items: center;
@@ -1683,6 +1531,59 @@ button {
     to {
         opacity: 1;
         transform: translateY(0);
+    }
+}
+
+.modal-card {
+    width: calc(100% - 32px);
+    max-width: 390px;
+    margin: auto;
+    background: var(--card-surface);
+    border: 1px solid var(--border-card);
+    border-radius: var(--radius-card);
+    padding: 20px;
+    box-shadow: var(--shadow-float);
+    animation: fadeInModal var(--dur-fast) var(--ease-smooth) both;
+}
+
+.modal-card.modal-compact h2 {
+    font-size: 17px;
+    font-weight: 600;
+    color: var(--text-primary);
+}
+
+.modal-close-btn {
+    width: 34px;
+    height: 34px;
+    border-radius: var(--radius-control);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--text-secondary);
+    background: var(--canvas-bg);
+}
+
+.modal-body-stack {
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+}
+
+@media (min-width: 768px) {
+    .app-viewport,
+    .floating-bottom-nav,
+    .bottom-sheet-card,
+    .voice-sheet-card,
+    .budget-settings-card,
+    .advisor-sheet-card {
+        max-width: 480px;
+    }
+
+    .bottom-sheet-card,
+    .voice-sheet-card,
+    .budget-settings-card,
+    .advisor-sheet-card {
+        margin: 0 auto;
     }
 }
 

@@ -1,8 +1,11 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import { Router } from 'express';
 import type { Request, Response } from 'express';
 import {
   commitMutation,
+  deleteUserRecords,
   getStoreStatus,
   isInDateRange,
   parseMonthRange,
@@ -13,6 +16,7 @@ import {
   type WatchlistRecord,
 } from './store.ts';
 import {
+  DUMMY_PASSWORD_HASH,
   createAccessToken,
   generateUserId,
   hashPassword,
@@ -20,6 +24,7 @@ import {
   isValidEmail,
   normalizePhone,
   optionalAuth,
+  phoneEquals,
   requireAuth,
   validatePasswordComplexity,
   verifyPassword,
@@ -28,27 +33,13 @@ import {
 import { isEmailServiceConfigured, sendPasswordResetEmail } from './email.ts';
 import { queryGeminiAdvisor } from './advisor.ts';
 import {
+  MAX_MONEY_AMOUNT,
   extractUpiOrReceipt,
   normalizeCategory,
   normalizeDateStr,
   parseBankStatement,
 } from './imports.ts';
 import { processAndIngestNotification } from './notifications.ts';
-
-function maskEmail(email: string): string {
-  const [local, domain] = email.split('@');
-  if (!domain) return '***';
-  const prefix = local.length > 2 ? local.slice(0, 2) : local.slice(0, 1);
-  return `${prefix}***@${domain}`;
-}
-
-function phoneMatches(storedPhone: string | null, normalizedInput: string | null): boolean {
-  if (!storedPhone || !normalizedInput) return false;
-  if (storedPhone === normalizedInput) return true;
-  const sDigits = storedPhone.replace(/\D/g, '');
-  const iDigits = normalizedInput.replace(/\D/g, '');
-  return sDigits.length >= 10 && iDigits.length >= 10 && sDigits.slice(-10) === iDigits.slice(-10);
-}
 
 function findUserByIdentifier(identifier: string): { user: UserRecord | null; error?: string } {
   const ident = (identifier || '').trim();
@@ -62,12 +53,12 @@ function findUserByIdentifier(identifier: string): { user: UserRecord | null; er
   const norm = normalizePhone(ident);
   if (norm.error) return { user: null, error: norm.error };
   if (!norm.value) return { user: null };
-  return { user: store.users.find((u) => phoneMatches(u.phone, norm.value)) || null };
+  return { user: store.users.find((u) => phoneEquals(u.phone, norm.value)) || null };
 }
 
 function safePositiveNumber(val: unknown): number | null {
   const n = Number(val);
-  return Number.isFinite(n) && n > 0 ? n : null;
+  return Number.isFinite(n) && n > 0 && n <= MAX_MONEY_AMOUNT ? n : null;
 }
 
 function normalizeCurrencyCode(raw: unknown): string {
@@ -109,19 +100,37 @@ async function persistOrFail<T>(
   return result;
 }
 
+function resolveCommitSha(): string | undefined {
+  const fromEnv = (process.env.RENDER_GIT_COMMIT || process.env.GIT_COMMIT || '').trim();
+  if (fromEnv) return fromEnv.slice(0, 12);
+  try {
+    const head = fs.readFileSync(path.resolve(process.cwd(), '.git/HEAD'), 'utf8').trim();
+    if (head.startsWith('ref: ')) {
+      const refPath = path.resolve(process.cwd(), '.git', head.slice(5).trim());
+      return fs.readFileSync(refPath, 'utf8').trim().slice(0, 12) || undefined;
+    }
+    return head.slice(0, 12) || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export function createApiRouter(): Router {
   const router = Router();
+  const commitSha = resolveCommitSha();
 
   // =========================================================
   // HEALTH
   // =========================================================
   const healthHandler = (_req: Request, res: Response) => {
     const status = getStoreStatus();
-    res.json({
-      status: 'healthy',
+    const isProdDegraded = process.env.NODE_ENV === 'production' && status.backend === 'memory';
+    res.status(isProdDegraded ? 503 : 200).json({
+      status: isProdDegraded ? 'degraded' : 'healthy',
       application: 'Kuberix',
       version: '1.0.0',
       persistence: status.backend,
+      ...(commitSha ? { commit: commitSha } : {}),
     });
   };
   router.get('/health', healthHandler);
@@ -142,7 +151,7 @@ export function createApiRouter(): Router {
       return;
     }
     if (!isValidEmail(emailRaw)) {
-      res.status(400).json({ detail: 'Please enter a valid email address' });
+      res.status(400).json({ detail: 'Please enter a valid email address (max 150 chars)' });
       return;
     }
     const phoneNorm = normalizePhone(phoneRaw);
@@ -160,7 +169,7 @@ export function createApiRouter(): Router {
       res.status(400).json({ detail: 'Email is already registered' });
       return;
     }
-    if (store.users.some((u) => phoneMatches(u.phone, phoneNorm.value))) {
+    if (store.users.some((u) => phoneEquals(u.phone, phoneNorm.value))) {
       res.status(400).json({ detail: 'Phone number is already registered' });
       return;
     }
@@ -172,7 +181,7 @@ export function createApiRouter(): Router {
       if (store.users.some((u) => u.email === emailRaw)) {
         return { conflict: 'Email is already registered' as const };
       }
-      if (store.users.some((u) => phoneMatches(u.phone, phoneNorm.value))) {
+      if (store.users.some((u) => phoneEquals(u.phone, phoneNorm.value))) {
         return { conflict: 'Phone number is already registered' as const };
       }
       let userId = generateUserId();
@@ -234,7 +243,7 @@ export function createApiRouter(): Router {
         res.status(400).json({ detail: norm.error });
         return;
       }
-      user = store.users.find((u) => phoneMatches(u.phone, norm.value)) || null;
+      user = store.users.find((u) => phoneEquals(u.phone, norm.value)) || null;
     } else if (body.identifier) {
       const found = findUserByIdentifier(String(body.identifier));
       if (found.error) {
@@ -247,7 +256,8 @@ export function createApiRouter(): Router {
       return;
     }
 
-    if (!user || !(await verifyPassword(password, user.password_hash))) {
+    const validPassword = await verifyPassword(password, user ? user.password_hash : DUMMY_PASSWORD_HASH);
+    if (!user || !validPassword) {
       res.status(401).json({ detail: 'Invalid credentials' });
       return;
     }
@@ -263,6 +273,54 @@ export function createApiRouter(): Router {
       token_type: 'bearer',
       user: toPublicUser(user),
     });
+  });
+
+  router.post('/auth/logout', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+    const saved = await persistOrFail(res, () => {
+      const target = store.users.find((u) => u.user_id === req.currentUser?.user_id);
+      if (!target) return false;
+      target.token_version = (target.token_version ?? 1) + 1;
+      return true;
+    });
+    if (!saved.ok) return;
+    res.json({ message: 'Signed out cleanly' });
+  });
+
+  router.get('/auth/export', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    const userId = req.currentUser!.user_id;
+    const user = store.users.find((u) => u.user_id === userId);
+    if (!user) {
+      res.status(404).json({ detail: 'Account not found' });
+      return;
+    }
+    const payload = {
+      exported_at: new Date().toISOString(),
+      user: toPublicUser(user),
+      incomes: store.incomes.filter((i) => i.user_id === userId),
+      expenses: store.expenses.filter((e) => e.user_id === userId),
+      holdings: store.holdings.filter((h) => h.user_id === userId),
+      watchlist: store.watchlist.filter((w) => w.user_id === userId),
+    };
+    res.setHeader('Content-Disposition', 'attachment; filename="kuberix-account-export.json"');
+    res.json(payload);
+  });
+
+  router.delete('/auth/me', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+    const user = store.users.find((u) => u.user_id === req.currentUser?.user_id);
+    if (!user) {
+      res.status(404).json({ detail: 'Account not found' });
+      return;
+    }
+    const currentPassword = String(req.body?.current_password || '');
+    if (!(await verifyPassword(currentPassword, user.password_hash))) {
+      res.status(403).json({ detail: 'Current password is required to delete your account' });
+      return;
+    }
+    const saved = await persistOrFail(res, () => {
+      deleteUserRecords(user.user_id);
+    });
+    if (!saved.ok) return;
+    res.json({ message: 'Account and all associated ledger data deleted' });
   });
 
   router.get('/auth/me', requireAuth, (req: AuthenticatedRequest, res: Response) => {
@@ -293,12 +351,12 @@ export function createApiRouter(): Router {
     const email = String(body.email || '').trim().toLowerCase();
     const phoneNorm = normalizePhone(String(body.phone || ''));
 
-    if (!name) {
-      res.status(400).json({ detail: 'Name is required' });
+    if (!name || name.length > 100) {
+      res.status(400).json({ detail: 'Name is required (max 100 chars)' });
       return;
     }
     if (!isValidEmail(email)) {
-      res.status(400).json({ detail: 'Please enter a valid email address' });
+      res.status(400).json({ detail: 'Please enter a valid email address (max 150 chars)' });
       return;
     }
     if (phoneNorm.error || !phoneNorm.value) {
@@ -310,12 +368,12 @@ export function createApiRouter(): Router {
       res.status(400).json({ detail: 'Email is already registered to another account' });
       return;
     }
-    if (store.users.some((u) => phoneMatches(u.phone, phoneNorm.value) && u.user_id !== user.user_id)) {
+    if (store.users.some((u) => phoneEquals(u.phone, phoneNorm.value) && u.user_id !== user.user_id)) {
       res.status(400).json({ detail: 'Phone number is already registered to another account' });
       return;
     }
 
-    const contactChanging = user.email !== email || !phoneMatches(user.phone, phoneNorm.value);
+    const contactChanging = user.email !== email || !phoneEquals(user.phone, phoneNorm.value);
     if (contactChanging) {
       const currentPassword = String(body.current_password || '');
       if (!currentPassword) {
@@ -336,7 +394,7 @@ export function createApiRouter(): Router {
       if (store.users.some((u) => u.email === email && u.user_id !== target.user_id)) {
         return { conflict: 'Email is already registered to another account' as const };
       }
-      if (store.users.some((u) => phoneMatches(u.phone, phoneNorm.value) && u.user_id !== target.user_id)) {
+      if (store.users.some((u) => phoneEquals(u.phone, phoneNorm.value) && u.user_id !== target.user_id)) {
         return { conflict: 'Phone number is already registered to another account' as const };
       }
       target.name = name;
@@ -481,7 +539,7 @@ export function createApiRouter(): Router {
   router.post('/auth/forgot-password', async (req: Request, res: Response) => {
     if (!isEmailServiceConfigured()) {
       res.status(503).json({
-        detail: 'Email reset service is not configured yet. Set BREVO_API_KEY and BREVO_SENDER_EMAIL.',
+        detail: 'Password reset email service is temporarily unavailable.',
       });
       return;
     }
@@ -492,40 +550,34 @@ export function createApiRouter(): Router {
     }
     const user = found.user;
     if (!user || !user.email) {
-      res.status(404).json({ detail: 'No account found matching that email ID or phone number' });
+      res.json({
+        message: 'If an account matches that email or phone, a 6-digit reset code was sent.',
+        masked_email: 'your registered email',
+        expires_in_minutes: 10,
+      });
       return;
     }
 
     const nowMs = Date.now();
-    const latest = store.passwordResetOtps
-      .filter((o) => o.user_id === user.user_id && !o.used)
-      .sort((a, b) => b.id - a.id)[0];
-
-    if (latest) {
-      const elapsedSec = (nowMs - new Date(latest.created_at).getTime()) / 1000;
-      if (elapsedSec < 45) {
-        const waitSec = Math.max(1, Math.floor(45 - elapsedSec));
-        res.status(429).json({ detail: `Please wait ${waitSec}s before requesting another reset code` });
-        return;
-      }
-    }
-
     const otpCode = String(crypto.randomInt(100000, 1000000));
-    try {
-      await sendPasswordResetEmail(user.email, user.name, otpCode);
-    } catch (err) {
-      res.status(502).json({ detail: err instanceof Error ? err.message : 'Failed to send reset email' });
-      return;
-    }
-
-    const saved = await persistOrFail(res, () => {
+    const reserved = await persistOrFail(res, () => {
+      const latest = store.passwordResetOtps
+        .filter((o) => o.user_id === user.user_id && !o.used)
+        .sort((a, b) => b.id - a.id)[0];
+      if (latest) {
+        const elapsedSec = (nowMs - new Date(latest.created_at).getTime()) / 1000;
+        if (elapsedSec < 45) {
+          return { waitSec: Math.max(1, Math.floor(45 - elapsedSec)) };
+        }
+      }
       store.passwordResetOtps
         .filter((o) => o.user_id === user.user_id && !o.used)
         .forEach((o) => {
           o.used = true;
         });
+      const otpId = store.nextId('otp');
       store.passwordResetOtps.push({
-        id: store.nextId('otp'),
+        id: otpId,
         user_id: user.user_id,
         email: user.email!,
         otp_hash: hashResetOtp(user.user_id, otpCode),
@@ -534,12 +586,32 @@ export function createApiRouter(): Router {
         expires_at: new Date(nowMs + 10 * 60 * 1000).toISOString(),
         created_at: new Date(nowMs).toISOString(),
       });
+      return { otpId };
     });
-    if (!saved.ok) return;
+    if (!reserved.ok) return;
+    if ('waitSec' in reserved.value) {
+      res.status(429).json({
+        detail: `Please wait ${reserved.value.waitSec}s before requesting another reset code`,
+      });
+      return;
+    }
+
+    try {
+      await sendPasswordResetEmail(user.email, user.name, otpCode);
+    } catch (err) {
+      await persistOrFail(res, () => {
+        const row = store.passwordResetOtps.find((o) => o.id === (reserved.value as { otpId: number }).otpId);
+        if (row) row.used = true;
+      });
+      if (!res.headersSent) {
+        res.status(502).json({ detail: err instanceof Error ? err.message : 'Failed to send reset email' });
+      }
+      return;
+    }
 
     res.json({
-      message: `6-digit reset code sent to ${maskEmail(user.email)}`,
-      masked_email: maskEmail(user.email),
+      message: 'If an account matches that email or phone, a 6-digit reset code was sent.',
+      masked_email: 'your registered email',
       expires_in_minutes: 10,
     });
   });
@@ -552,7 +624,7 @@ export function createApiRouter(): Router {
     }
     const user = found.user;
     if (!user) {
-      res.status(404).json({ detail: 'No account found matching that email ID or phone number' });
+      res.status(400).json({ detail: 'Invalid or expired reset code.' });
       return;
     }
     const otp = String(req.body?.otp || '').trim();
@@ -648,10 +720,12 @@ export function createApiRouter(): Router {
   router.post(['/income', '/income/'], requireAuth, async (req: AuthenticatedRequest, res: Response) => {
     const amount = safePositiveNumber(req.body?.amount);
     if (!amount) {
-      res.status(422).json({ detail: 'Amount must be greater than 0' });
+      res.status(422).json({ detail: 'Amount must be greater than 0 and within valid bounds' });
       return;
     }
     const source = String(req.body?.source || 'Salary').trim().slice(0, 100) || 'Salary';
+    const rawNote = req.body?.note;
+    const note = rawNote ? String(rawNote).trim().slice(0, 255) || null : null;
     const userId = req.currentUser!.user_id;
     const saved = await persistOrFail(res, () => {
       const record = {
@@ -659,12 +733,54 @@ export function createApiRouter(): Router {
         user_id: userId,
         amount: Math.round(amount * 100) / 100,
         source,
+        note,
         created_at: new Date().toISOString(),
       };
       store.incomes.push(record);
       return record;
     });
     if (!saved.ok) return;
+    res.json(saved.value);
+  });
+
+  router.put('/income/:id', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+    const id = Number(req.params.id);
+    let nextSource: string | undefined;
+    if (req.body?.source !== undefined && req.body?.source !== null) {
+      const cleaned = String(req.body.source).trim().slice(0, 100);
+      if (!cleaned) {
+        res.status(400).json({ detail: 'Income source cannot be empty' });
+        return;
+      }
+      nextSource = cleaned;
+    }
+    let nextAmount: number | undefined;
+    if (req.body?.amount !== undefined && req.body?.amount !== null) {
+      const amount = safePositiveNumber(req.body.amount);
+      if (!amount) {
+        res.status(422).json({ detail: 'Amount must be greater than 0 and within valid bounds' });
+        return;
+      }
+      nextAmount = Math.round(amount * 100) / 100;
+    }
+    const hasNote = req.body?.note !== undefined;
+    const nextNote = hasNote ? (req.body.note ? String(req.body.note).trim().slice(0, 255) || null : null) : undefined;
+
+    const saved = await persistOrFail(res, () => {
+      const inc = store.incomes.find(
+        (i) => i.id === id && i.user_id === req.currentUser!.user_id
+      );
+      if (!inc) return null;
+      if (nextSource !== undefined) inc.source = nextSource;
+      if (nextAmount !== undefined) inc.amount = nextAmount;
+      if (hasNote) inc.note = nextNote ?? null;
+      return inc;
+    });
+    if (!saved.ok) return;
+    if (!saved.value) {
+      res.status(404).json({ detail: 'Income not found' });
+      return;
+    }
     res.json(saved.value);
   });
 
@@ -811,7 +927,7 @@ export function createApiRouter(): Router {
         id: inc.id,
         type: 'income' as const,
         title: inc.source || 'Income',
-        description: 'Income received',
+        description: inc.note || 'Income received',
         amount: inc.amount,
         created_at: inc.created_at,
       })),
@@ -1127,22 +1243,62 @@ export function createApiRouter(): Router {
     const saved = await persistOrFail(res, () => {
       let incomeCount = 0;
       let expenseCount = 0;
+      let skippedDuplicates = 0;
+      let skippedInvalid = 0;
+
+      const existingKeys = new Set<string>();
+      for (const inc of store.incomes) {
+        if (inc.user_id !== userId) continue;
+        existingKeys.add(
+          `income|${inc.created_at.slice(0, 10)}|${Math.round(inc.amount * 100)}|${inc.source.toLowerCase()}`,
+        );
+      }
+      for (const exp of store.expenses) {
+        if (exp.user_id !== userId) continue;
+        existingKeys.add(
+          `expense|${exp.created_at.slice(0, 10)}|${Math.round(exp.amount * 100)}|${exp.category.toLowerCase()}|${(exp.description || '').toLowerCase()}`,
+        );
+      }
+
       for (const item of items) {
         const amount = safePositiveNumber(item?.amount);
         const txType = item?.type === 'income' ? 'income' : item?.type === 'expense' ? 'expense' : null;
-        if (!amount || !txType) continue;
+        if (!amount || !txType) {
+          skippedInvalid += 1;
+          continue;
+        }
+        const rawDate = typeof item.date === 'string' && item.date.trim() ? item.date.trim() : null;
+        const normDate = rawDate ? normalizeDateStr(rawDate) : null;
+        if (rawDate && !normDate) {
+          skippedInvalid += 1;
+          continue;
+        }
 
-        const normDate = normalizeDateStr(typeof item.date === 'string' ? item.date : null);
         const createdAt = normDate ? new Date(`${normDate}T00:00:00.000Z`).toISOString() : new Date().toISOString();
+        const dateKey = createdAt.slice(0, 10);
+        const roundedAmt = Math.round(amount * 100) / 100;
+        const amtCents = Math.round(roundedAmt * 100);
         const cleanCat = normalizeCategory(String(item.category || ''), txType);
         const cleanDesc = item.description ? String(item.description).trim().slice(0, 255) || null : null;
+
+        const key =
+          txType === 'income'
+            ? `income|${dateKey}|${amtCents}|${cleanCat.toLowerCase()}`
+            : `expense|${dateKey}|${amtCents}|${cleanCat.toLowerCase()}|${(cleanDesc || '').toLowerCase()}`;
+
+        if (existingKeys.has(key)) {
+          skippedDuplicates += 1;
+          continue;
+        }
+        existingKeys.add(key);
 
         if (txType === 'income') {
           store.incomes.push({
             id: store.nextId('income'),
             user_id: userId,
-            amount: Math.round(amount * 100) / 100,
+            amount: roundedAmt,
             source: cleanCat,
+            note: cleanDesc,
             created_at: createdAt,
           });
           incomeCount += 1;
@@ -1150,7 +1306,7 @@ export function createApiRouter(): Router {
           store.expenses.push({
             id: store.nextId('expense'),
             user_id: userId,
-            amount: Math.round(amount * 100) / 100,
+            amount: roundedAmt,
             category: cleanCat,
             description: cleanDesc,
             created_at: createdAt,
@@ -1158,7 +1314,7 @@ export function createApiRouter(): Router {
           expenseCount += 1;
         }
       }
-      return { incomeCount, expenseCount };
+      return { incomeCount, expenseCount, skippedDuplicates, skippedInvalid };
     });
     if (!saved.ok) return;
 
@@ -1166,7 +1322,11 @@ export function createApiRouter(): Router {
       imported_count: saved.value.incomeCount + saved.value.expenseCount,
       income_count: saved.value.incomeCount,
       expense_count: saved.value.expenseCount,
-      message: `Imported ${saved.value.incomeCount + saved.value.expenseCount} transactions successfully`,
+      skipped_duplicates: saved.value.skippedDuplicates,
+      skipped_invalid: saved.value.skippedInvalid,
+      message: `Imported ${saved.value.incomeCount + saved.value.expenseCount} transactions${
+        saved.value.skippedDuplicates ? ` (${saved.value.skippedDuplicates} duplicates skipped)` : ' successfully'
+      }`,
     });
   });
 
@@ -1183,6 +1343,7 @@ export function createApiRouter(): Router {
       res.status(422).json({ detail: 'Notification text must be between 3 and 2500 characters' });
       return;
     }
+    const rawTs = Number(req.body?.timestamp_ms);
     const saved = await persistOrFail(res, () =>
       processAndIngestNotification(
         store,
@@ -1190,7 +1351,8 @@ export function createApiRouter(): Router {
         String(req.body?.package_name || 'unknown').slice(0, 150),
         String(req.body?.app_name || '').slice(0, 100),
         String(req.body?.title || '').slice(0, 255),
-        text
+        text,
+        Number.isFinite(rawTs) ? rawTs : Date.now(),
       ),
     );
     if (!saved.ok) return;
@@ -1473,11 +1635,19 @@ export function createApiRouter(): Router {
       res.json([]);
       return;
     }
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8000);
     try {
       const url = `https://query1.finance.yahoo.com/v1/finance/search?q=${encodeURIComponent(q)}&quotesCount=20&newsCount=0`;
-      const resp = await fetch(url, { headers: { 'User-Agent': 'Kuberix/1.0' } });
+      const resp = await fetch(url, {
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (compatible; Kuberix/1.0)',
+          Accept: 'application/json',
+        },
+        signal: controller.signal,
+      });
       if (!resp.ok) {
-        res.json([]);
+        res.status(502).json({ detail: `Live market search temporarily unavailable (HTTP ${resp.status})` });
         return;
       }
       const data = (await resp.json()) as {
@@ -1498,22 +1668,41 @@ export function createApiRouter(): Router {
           ['NSI', 'NSE', 'BSE', 'BOM'].includes(r.exchange.toUpperCase())
       );
       res.json((indian.length > 0 ? indian : results).slice(0, 10));
-    } catch {
-      res.status(500).json({ detail: 'Unable to search assets' });
+    } catch (err) {
+      const timedOut = err instanceof Error && err.name === 'AbortError';
+      res.status(timedOut ? 504 : 502).json({
+        detail: timedOut ? 'Market search timed out. Please try again.' : 'Unable to reach market search provider',
+      });
+    } finally {
+      clearTimeout(timer);
     }
   });
 
   router.get('/market/quote', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
     const symbol = String(req.query.symbol || '').trim().toUpperCase();
-    if (!symbol) {
-      res.status(400).json({ detail: 'Symbol is required' });
+    if (!symbol || symbol.length > 30 || !/^[A-Z0-9._^-]+$/.test(symbol)) {
+      res.status(400).json({ detail: 'Valid ticker symbol is required' });
       return;
     }
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8000);
     try {
       const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}?range=5d&interval=1d`;
-      const resp = await fetch(url, { headers: { 'User-Agent': 'Kuberix/1.0' } });
+      const resp = await fetch(url, {
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (compatible; Kuberix/1.0)',
+          Accept: 'application/json',
+        },
+        signal: controller.signal,
+      });
       if (!resp.ok) {
-        res.status(404).json({ detail: 'Market data not found' });
+        if (resp.status === 404) {
+          res.status(404).json({ detail: `Symbol "${symbol}" not found` });
+          return;
+        }
+        res.status(502).json({
+          detail: `Live market quote service temporarily unavailable (HTTP ${resp.status})`,
+        });
         return;
       }
       const json = (await resp.json()) as {
@@ -1537,7 +1726,7 @@ export function createApiRouter(): Router {
       };
       const meta = json.chart?.result?.[0]?.meta;
       if (!meta || typeof meta.regularMarketPrice !== 'number') {
-        res.status(404).json({ detail: 'Market data not found' });
+        res.status(404).json({ detail: `No quote returned for "${symbol}"` });
         return;
       }
       const price = Math.round(meta.regularMarketPrice * 100) / 100;
@@ -1568,9 +1757,15 @@ export function createApiRouter(): Router {
         city: null,
         currency: meta.currency || 'INR',
         exchange: meta.exchangeName || '',
+        fetched_at: new Date().toISOString(),
       });
-    } catch {
-      res.status(500).json({ detail: 'Unable to fetch market data' });
+    } catch (err) {
+      const timedOut = err instanceof Error && err.name === 'AbortError';
+      res.status(timedOut ? 504 : 502).json({
+        detail: timedOut ? 'Live market provider timed out' : 'Unable to reach live market provider',
+      });
+    } finally {
+      clearTimeout(timer);
     }
   });
 

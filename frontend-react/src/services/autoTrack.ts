@@ -48,7 +48,12 @@ export function isAllowedCustomServerUrl(raw: string): boolean {
     if (parsed.protocol === 'https:') return true;
     if (parsed.protocol === 'http:') {
       const host = parsed.hostname.toLowerCase();
-      return host === 'localhost' || host === '127.0.0.1' || host === '10.0.2.2' || host.startsWith('192.168.');
+      return (
+        host === 'localhost' ||
+        host === '127.0.0.1' ||
+        host === '10.0.2.2' ||
+        /^192\.168\.\d{1,3}\.\d{1,3}$/.test(host)
+      );
     }
     return false;
   } catch {
@@ -119,10 +124,22 @@ export function installApiBaseInterceptor(): void {
 
   const wrappedFetch: typeof window.fetch = (input: RequestInfo | URL, init?: RequestInit) => {
     const base = isAndroidNative() ? getSavedServerUrl() : '';
-    if (base && typeof input === 'string' && input.startsWith('/api/')) {
-      return originalFetch(`${base}${input}`, init);
+    const isApiCall = typeof input === 'string' && input.startsWith('/api/');
+    const targetInput = base && isApiCall ? `${base}${input}` : input;
+
+    if (!isApiCall || init?.signal) {
+      return originalFetch(targetInput, init);
     }
-    return originalFetch(input, init);
+
+    const isHeavyUpload =
+      typeof input === 'string' &&
+      (input.startsWith('/api/imports/scan-receipt') || input.startsWith('/api/imports/parse-statement'));
+    const timeoutMs = isHeavyUpload ? 32_000 : 20_000;
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+    return originalFetch(targetInput, { ...init, signal: controller.signal }).finally(() => {
+      window.clearTimeout(timer);
+    });
   };
 
   try {

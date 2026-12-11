@@ -24,6 +24,8 @@ function titleCase(str: string): string {
     .join(' ');
 }
 
+const ADVISOR_DISCLAIMER = '\n\n*Educational estimates only — not registered financial advice.*';
+
 export function generateFallbackFinancialAdvice(query: string, metrics: AdvisorMetrics): string {
   const q = (query || '').toLowerCase().trim();
   const totalIncome = Number(metrics.total_income || 0);
@@ -48,13 +50,15 @@ export function generateFallbackFinancialAdvice(query: string, metrics: AdvisorM
         `**Action Plan to Save More:**\n` +
         `• Target a 15% reduction in **${titleCase(topCat)}**, which puts **${formatInr(potential15Cut)}** back into your wallet this month.\n` +
         `• Set a weekly cap of **${formatInr(topCatAmount / 4.5)}** for this category.\n` +
-        `• Your current net savings stand at **${formatInr(netSavings)}** (${savingsRate}% savings rate).`
+        `• Your current net savings stand at **${formatInr(netSavings)}** (${savingsRate}% savings rate).` +
+        ADVISOR_DISCLAIMER
       );
     }
     return (
       `To boost your monthly savings, track all recurring discretionary costs. ` +
       `Currently your net savings stand at **${formatInr(netSavings)}** (${savingsRate}% savings rate). ` +
-      `Aim to divert at least 20% of your earnings to savings on salary day before spending!`
+      `Aim to divert at least 20% of your earnings to savings on salary day before spending!` +
+      ADVISOR_DISCLAIMER
     );
   }
 
@@ -72,29 +76,45 @@ export function generateFallbackFinancialAdvice(query: string, metrics: AdvisorM
       `• Remaining Runway: **${formatInr(remainingBudget)}**\n\n` +
       (utilizationPct <= 70
         ? "You're in the green zone! Keep daily discretionary spending steady."
-        : 'Consider pausing non-essential purchases until next month.')
+        : 'Consider pausing non-essential purchases until next month.') +
+      ADVISOR_DISCLAIMER
     );
   }
 
   if (['emergency', 'safety', 'buffer', 'reserve', 'rainy day'].some((k) => q.includes(k))) {
-    const monthlyBase = totalExpenses > 0 ? totalExpenses : totalIncome > 0 ? totalIncome * 0.7 : 25000;
+    if (totalExpenses <= 0 && totalIncome <= 0) {
+      return (
+        `**Emergency Fund Blueprint:**\n\n` +
+        `Log your monthly expenses first so I can calculate your exact 3-month and 6-month reserve targets.\n\n` +
+        `*Educational estimates only — not registered financial advice.*`
+      );
+    }
+    const monthlyBase = totalExpenses > 0 ? totalExpenses : totalIncome * 0.7;
     return (
       `**Emergency Fund Blueprint:**\n\n` +
       `Based on your monthly expense pace of **${formatInr(monthlyBase)}**:\n` +
       `• **3-Month Baseline Buffer:** ${formatInr(monthlyBase * 3)} (covers essentials like rent, utilities, food)\n` +
       `• **6-Month Complete Buffer:** ${formatInr(monthlyBase * 6)} (maximum peace-of-mind safety net)\n\n` +
-      `Keep this in a liquid high-yield savings account or overnight debt fund, separate from your daily checking account.`
+      `Keep this in a liquid high-yield savings account or overnight debt fund, separate from your daily checking account.\n\n` +
+      `*Educational estimates only — not registered financial advice.*`
     );
   }
 
   if (['50/30/20', 'rule', 'split', 'formula', 'allocation'].some((k) => q.includes(k))) {
-    const incomeBase = totalIncome > 0 ? totalIncome : 50000;
+    if (totalIncome <= 0) {
+      return (
+        `**50/30/20 Wealth Allocation Framework:**\n\n` +
+        `No income entries recorded for this month yet. Log your monthly income first to calculate your 50% Needs / 30% Wants / 20% Savings split.\n\n` +
+        `*Educational estimates only — not registered financial advice.*`
+      );
+    }
     return (
-      `**50/30/20 Wealth Allocation Framework** for **${formatInr(incomeBase)}** monthly income:\n\n` +
-      `• **50% Needs (${formatInr(incomeBase * 0.5)}):** Rent, groceries, utilities, loan repayments, transport\n` +
-      `• **30% Wants (${formatInr(incomeBase * 0.3)}):** Dining out, entertainment, shopping, subscriptions\n` +
-      `• **20% Savings & Wealth (${formatInr(incomeBase * 0.2)}):** Emergency fund, SIPs, retirement investments\n\n` +
-      `Your current savings rate is **${savingsRate}%**.`
+      `**50/30/20 Wealth Allocation Framework** for **${formatInr(totalIncome)}** monthly income:\n\n` +
+      `• **50% Needs (${formatInr(totalIncome * 0.5)}):** Rent, groceries, utilities, loan repayments, transport\n` +
+      `• **30% Wants (${formatInr(totalIncome * 0.3)}):** Dining out, entertainment, shopping, subscriptions\n` +
+      `• **20% Savings & Wealth (${formatInr(totalIncome * 0.2)}):** Emergency fund, SIPs, retirement investments\n\n` +
+      `Your current savings rate is **${savingsRate}%**.\n\n` +
+      `*Educational estimates only — not registered financial advice.*`
     );
   }
 
@@ -106,7 +126,8 @@ export function generateFallbackFinancialAdvice(query: string, metrics: AdvisorM
       `• Share of Total Expenses: **${topCatPct}%**\n\n` +
       (topCatPct >= 50
         ? 'Since this represents over half your expenses, trimming 10-20% here will have the highest immediate impact on your wealth building.'
-        : 'Maintain a steady tracking habit here to prevent category creep.')
+        : 'Maintain a steady tracking habit here to prevent category creep.') +
+      ADVISOR_DISCLAIMER
     );
   }
 
@@ -116,7 +137,8 @@ export function generateFallbackFinancialAdvice(query: string, metrics: AdvisorM
     `• **Total Expenses:** ${formatInr(totalExpenses)}\n` +
     `• **Net Savings:** ${formatInr(netSavings)} (${savingsRate}% savings rate)\n` +
     `• **Top Spending Center:** ${titleCase(topCat)} (${formatInr(topCatAmount)})\n\n` +
-    `You can ask me how to save ₹5,000 more, calculate your 50/30/20 split, or assess your emergency fund runway!`
+    `You can ask me how to save ₹5,000 more, calculate your 50/30/20 split, or assess your emergency fund runway!\n\n` +
+    `*Educational estimates only — not registered financial advice.*`
   );
 }
 
@@ -156,7 +178,8 @@ export async function queryGeminiAdvisor(
     '1. Always use Indian Rupee (₹) by default with clean formatting (e.g. ₹15,000).\n' +
     "2. Directly incorporate the user's live financial data provided below into your answers.\n" +
     '3. Provide actionable, concise advice. Use short paragraphs and clear bullet points.\n' +
-    '4. Tone is empowering, respectful, concise, and focused on building sustainable wealth.\n\n' +
+    '4. Tone is empowering, respectful, concise, and focused on building sustainable wealth. Never invent missing income/expense figures.\n' +
+    '5. End with a short reminder that outputs are educational suggestions, not licensed financial advice.\n\n' +
     `--- USER'S LIVE FINANCIAL CONTEXT ---\n` +
     `• Monthly Income: ${formatInr(totalIncome)}\n` +
     `• Monthly Expenses: ${formatInr(totalExpenses)}\n` +

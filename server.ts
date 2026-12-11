@@ -4,29 +4,21 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import express from 'express';
 import type { NextFunction, Request, Response, RequestHandler } from 'express';
-import { rateLimit } from 'express-rate-limit';
+import { ipKeyGenerator, rateLimit } from 'express-rate-limit';
 import { createApiRouter } from './server/routes.ts';
-import { requireAuth, normalizePhone } from './server/security.ts';
+import { requireAuth, normalizePhone, phoneEquals } from './server/security.ts';
 import { closeStore, getStoreStatus, initStorePersistence, store } from './server/store.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const FRONTEND_ROOT = path.resolve(__dirname, 'frontend-react');
 const DIST_PATH = path.resolve(FRONTEND_ROOT, 'dist');
-const IS_PROD = process.env.NODE_ENV === 'production';
 const PORT = Number(process.env.PORT || 3000);
 const HOST = process.env.HOST || '0.0.0.0';
 
-function phoneMatches(storedPhone: string | null, normalizedInput: string | null): boolean {
-  if (!storedPhone || !normalizedInput) return false;
-  if (storedPhone === normalizedInput) return true;
-  const sDigits = storedPhone.replace(/\D/g, '');
-  const iDigits = normalizedInput.replace(/\D/g, '');
-  return sDigits.length >= 10 && iDigits.length >= 10 && sDigits.slice(-10) === iDigits.slice(-10);
-}
-
 export async function createConfiguredApp(options: { skipFrontend?: boolean } = {}): Promise<express.Express> {
-  if (IS_PROD && !(process.env.SECRET_KEY || '').trim()) {
+  const isProd = process.env.NODE_ENV === 'production';
+  if (isProd && !(process.env.SECRET_KEY || '').trim()) {
     throw new Error(
       'SECRET_KEY is not set. Set SECRET_KEY in production (Render generates one via render.yaml). Refusing to start without a JWT secret.',
     );
@@ -35,7 +27,19 @@ export async function createConfiguredApp(options: { skipFrontend?: boolean } = 
   await initStorePersistence();
 
   const app = express();
+  app.disable('x-powered-by');
   app.set('trust proxy', 1);
+
+  app.use((_req: Request, res: Response, next: NextFunction) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'camera=(self), microphone=(self), geolocation=()');
+    if (isProd) {
+      res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+    }
+    next();
+  });
 
   const envAllowedOrigins = (process.env.ALLOWED_ORIGINS || '')
     .split(',')
@@ -46,30 +50,36 @@ export async function createConfiguredApp(options: { skipFrontend?: boolean } = 
     .map((s) => s.trim())
     .filter(Boolean);
 
+  const devOrigins = isProd
+    ? []
+    : [
+        'http://localhost:5173',
+        'http://localhost:4173',
+        'http://localhost:8080',
+        'http://localhost:3000',
+        'http://localhost:3001',
+        'http://127.0.0.1:5173',
+        'http://127.0.0.1:4173',
+        'http://127.0.0.1:8080',
+        'http://127.0.0.1:3000',
+        'http://127.0.0.1:3001',
+        'http://localhost:5000',
+        'http://127.0.0.1:5000',
+        'http://localhost:19000',
+        'http://localhost:19006',
+        'http://127.0.0.1:19006',
+      ];
+
   const allowedOrigins = new Set<string>([
     ...envAllowedOrigins,
-    'http://localhost:5173',
-    'http://localhost:4173',
-    'http://localhost:8080',
-    'http://localhost:3000',
-    'http://localhost:3001',
-    'http://127.0.0.1:5173',
-    'http://127.0.0.1:4173',
-    'http://127.0.0.1:8080',
-    'http://127.0.0.1:3000',
-    'http://127.0.0.1:3001',
-    'http://localhost:5000',
-    'http://127.0.0.1:5000',
-    'http://localhost:19000',
-    'http://localhost:19006',
-    'http://127.0.0.1:19006',
+    ...devOrigins,
     'capacitor://localhost',
     'ionic://localhost',
     'http://localhost',
     'https://localhost',
     'https://smartbudget-ai-c8sf.onrender.com',
   ]);
-  const allowedSuffixes = [...envAllowedSuffixes, '.onrender.com', '.run.app'];
+  const allowedSuffixes = envAllowedSuffixes;
 
   app.use((req: Request, res: Response, next: NextFunction) => {
     const origin = req.headers.origin;
@@ -117,12 +127,18 @@ export async function createConfiguredApp(options: { skipFrontend?: boolean } = 
   });
   app.use(smallUrlParser);
 
+  const userOrIpKey = (req: Request): string => {
+    const uid = (req as { currentUser?: { user_id?: string } }).currentUser?.user_id;
+    return uid ? `user:${uid}` : ipKeyGenerator(req.ip || 'unknown');
+  };
+
   const loginLimiter = rateLimit({
     windowMs: 15 * 60 * 1000,
     limit: 10,
+    skipSuccessfulRequests: true,
     standardHeaders: 'draft-7',
     legacyHeaders: false,
-    message: { detail: 'Too many sign-in attempts. Please try again in 15 minutes.' },
+    message: { detail: 'Too many failed sign-in attempts. Please try again in 15 minutes.' },
   });
   const registerLimiter = rateLimit({
     windowMs: 15 * 60 * 1000,
@@ -155,6 +171,7 @@ export async function createConfiguredApp(options: { skipFrontend?: boolean } = 
   const aiLimiter = rateLimit({
     windowMs: 15 * 60 * 1000,
     limit: 25,
+    keyGenerator: userOrIpKey,
     standardHeaders: 'draft-7',
     legacyHeaders: false,
     message: { detail: 'AI & OCR quota temporarily reached. Please wait a few minutes before retrying.' },
@@ -162,6 +179,7 @@ export async function createConfiguredApp(options: { skipFrontend?: boolean } = 
   const marketLimiter = rateLimit({
     windowMs: 5 * 60 * 1000,
     limit: 60,
+    keyGenerator: userOrIpKey,
     standardHeaders: 'draft-7',
     legacyHeaders: false,
     message: { detail: 'Market lookup rate limit reached. Please wait a moment.' },
@@ -169,6 +187,7 @@ export async function createConfiguredApp(options: { skipFrontend?: boolean } = 
   const writeLimiter = rateLimit({
     windowMs: 5 * 60 * 1000,
     limit: 120,
+    keyGenerator: userOrIpKey,
     standardHeaders: 'draft-7',
     legacyHeaders: false,
     message: { detail: 'Too many write requests. Please slow down and try again shortly.' },
@@ -182,7 +201,7 @@ export async function createConfiguredApp(options: { skipFrontend?: boolean } = 
     }
     const norm = normalizePhone(ident);
     if (norm.error || !norm.value) return null;
-    return store.users.find((u) => phoneMatches(u.phone, norm.value))?.user_id || null;
+    return store.users.find((u) => phoneEquals(u.phone, norm.value))?.user_id || null;
   }
 
   const otpAttemptBudget: RequestHandler = (req, res, next) => {
@@ -226,21 +245,24 @@ export async function createConfiguredApp(options: { skipFrontend?: boolean } = 
   app.use('/api/auth', authLimiter);
 
   app.use('/api/insights/advisor', requireAuth, aiLimiter);
-  app.use('/api/imports/scan-receipt', aiLimiter);
-  app.use('/api/imports/parse-statement', aiLimiter);
-  app.use('/api/market', marketLimiter);
-  app.use('/api/income', writeLimiter);
-  app.use('/api/expenses', writeLimiter);
-  app.use('/api/holdings', writeLimiter);
-  app.use('/api/watchlist', writeLimiter);
-  app.use('/api/imports/commit', writeLimiter);
-  app.use('/api/notifications/ingest', writeLimiter);
+  app.use('/api/imports/scan-receipt', requireAuth, aiLimiter);
+  app.use('/api/imports/parse-statement', requireAuth, aiLimiter);
+  app.use('/api/market', requireAuth, marketLimiter);
+  app.use('/api/income', requireAuth, writeLimiter);
+  app.use('/api/expenses', requireAuth, writeLimiter);
+  app.use('/api/holdings', requireAuth, writeLimiter);
+  app.use('/api/watchlist', requireAuth, writeLimiter);
+  app.use('/api/imports/commit', requireAuth, writeLimiter);
+  app.use('/api/notifications/ingest', requireAuth, writeLimiter);
 
   app.use('/api', createApiRouter());
+  app.use('/api', (_req: Request, res: Response) => {
+    res.status(404).json({ detail: 'API endpoint not found' });
+  });
 
   const viteEntryPath = path.resolve(FRONTEND_ROOT, 'node_modules/vite/dist/node/index.js');
   if (!options.skipFrontend) {
-    if (!IS_PROD && fs.existsSync(viteEntryPath)) {
+    if (!isProd && fs.existsSync(viteEntryPath)) {
       const { createServer: createViteServer } = await import(pathToFileURL(viteEntryPath).href);
       const vite = await createViteServer({
         root: FRONTEND_ROOT,
@@ -254,7 +276,19 @@ export async function createConfiguredApp(options: { skipFrontend?: boolean } = 
       });
       app.use(vite.middlewares);
     } else if (fs.existsSync(DIST_PATH)) {
-      app.use(express.static(DIST_PATH, { maxAge: '1h', index: false }));
+      app.use(
+        '/assets',
+        express.static(path.join(DIST_PATH, 'assets'), { maxAge: '1y', immutable: true, index: false }),
+      );
+      app.use(
+        express.static(DIST_PATH, {
+          maxAge: 0,
+          index: false,
+          setHeaders: (res) => {
+            res.setHeader('Cache-Control', 'no-cache');
+          },
+        }),
+      );
       app.use((req: Request, res: Response, next: NextFunction) => {
         if (req.path.startsWith('/api')) {
           next();
@@ -264,6 +298,7 @@ export async function createConfiguredApp(options: { skipFrontend?: boolean } = 
           next();
           return;
         }
+        res.setHeader('Cache-Control', 'no-cache');
         res.sendFile(path.join(DIST_PATH, 'index.html'), (err) => {
           if (err) next(err);
         });
