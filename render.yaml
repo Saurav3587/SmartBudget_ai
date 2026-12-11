@@ -2,7 +2,7 @@ services:
   - type: web
     name: smartbudget-ai
     env: node
-    buildCommand: "npm install --include=dev && npm run build"
+    buildCommand: "npm ci --include=dev && npm run build"
     startCommand: "npm start"
     healthCheckPath: /api/health
     envVars:
