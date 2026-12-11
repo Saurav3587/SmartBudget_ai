@@ -1,36 +1,45 @@
 import crypto from 'node:crypto';
-import fs from 'node:fs';
-import path from 'node:path';
 import { Router } from 'express';
 import type { Request, Response } from 'express';
 import {
   commitMutation,
   deleteUserRecords,
+  getIdempotentResponse,
   getStoreStatus,
   isInDateRange,
   parseMonthRange,
+  saveIdempotentResponse,
   store,
   toPublicUser,
   type HoldingRecord,
+  type UserBudgetRecord,
   type UserRecord,
   type WatchlistRecord,
 } from './store.ts';
 import {
   DUMMY_PASSWORD_HASH,
+  REFRESH_COOKIE_NAME,
+  clearRefreshCookie,
   createAccessToken,
+  createRefreshToken,
   generateUserId,
+  hashIdentifierForRateLimit,
   hashPassword,
   hashResetOtp,
   isValidEmail,
   normalizePhone,
   optionalAuth,
+  parseCookies,
+  parseStrictBoolean,
   phoneEquals,
   requireAuth,
+  setRefreshCookie,
   validatePasswordComplexity,
   verifyPassword,
+  verifyRefreshToken,
   type AuthenticatedRequest,
 } from './security.ts';
-import { isEmailServiceConfigured, sendPasswordResetEmail } from './email.ts';
+import { isEmailServiceConfigured, sendContactVerificationEmail, sendPasswordResetEmail } from './email.ts';
 import { queryGeminiAdvisor } from './advisor.ts';
 import {
   MAX_MONEY_AMOUNT,
@@ -39,7 +48,7 @@ import {
   normalizeDateStr,
   parseBankStatement,
 } from './imports.ts';
-import { processAndIngestNotification } from './notifications.ts';
+import { maskUtrForDisplay, processAndIngestNotification } from './notifications.ts';
 
 function findUserByIdentifier(identifier: string): { user: UserRecord | null; error?: string } {
   const ident = (identifier || '').trim();
@@ -61,9 +70,41 @@ function safePositiveNumber(val: unknown): number | null {
   return Number.isFinite(n) && n > 0 && n <= MAX_MONEY_AMOUNT ? n : null;
 }
 
+function safeNonNegativeBudget(val: unknown): { ok: true; value: number | null } | { ok: false } {
+  if (val === null || val === undefined || val === '') return { ok: true, value: null };
+  const n = Number(val);
+  if (!Number.isFinite(n) || n < 0 || n > MAX_MONEY_AMOUNT) return { ok: false };
+  return { ok: true, value: Math.round(n * 100) / 100 };
+}
+
 function normalizeCurrencyCode(raw: unknown): string {
   const cleaned = String(raw || '').trim().toUpperCase();
   return /^[A-Z]{3}$/.test(cleaned) ? cleaned : 'INR';
+}
+
+function parseTransactionDateInput(raw: unknown): { ok: true; iso: string | null } | { ok: false } {
+  if (raw === undefined || raw === null || String(raw).trim() === '') {
+    return { ok: true, iso: null };
+  }
+  const norm = normalizeDateStr(String(raw));
+  if (!norm) return { ok: false };
+  const today = new Date().toISOString().slice(0, 10);
+  if (norm === today) {
+    return { ok: true, iso: new Date().toISOString() };
+  }
+  return { ok: true, iso: new Date(`${norm}T12:00:00.000Z`).toISOString() };
+}
+
+function escapeCsvCell(value: string | number | null | undefined): string {
+  let str = String(value ?? '');
+  // Neutralize spreadsheet formula injection
+  if (/^[=+\-@\t\r]/.test(str)) {
+    str = `'${str}`;
+  }
+  if (/[",\r\n]/.test(str)) {
+    return `"${str.replace(/"/g, '""')}"`;
+  }
+  return str;
 }
 
 function paginateItems<T>(
@@ -86,6 +127,41 @@ function paginateItems<T>(
   };
 }
 
+function sendPaginatedList<T>(req: Request, res: Response, items: T[], defaultLimit = 200, maxLimit = 500): void {
+  const page = paginateItems(items, req, defaultLimit, maxLimit);
+  res.setHeader('X-Total-Count', String(page.total));
+  res.setHeader('X-Limit', String(page.limit));
+  res.setHeader('X-Offset', String(page.offset));
+  res.setHeader('X-Has-More', String(page.hasMore));
+  const wantsEnvelope = req.query.envelope === '1' || req.query.envelope === 'true';
+  if (wantsEnvelope) {
+    res.json({
+      items: page.slice,
+      total: page.total,
+      limit: page.limit,
+      offset: page.offset,
+      has_more: page.hasMore,
+    });
+    return;
+  }
+  res.json(page.slice);
+}
+
+function getIdempotencyScope(req: AuthenticatedRequest, routeTag: string): string | null {
+  const raw = req.header('Idempotency-Key') || req.header('X-Idempotency-Key') || '';
+  const cleaned = raw.trim();
+  if (cleaned.length < 8 || cleaned.length > 128) return null;
+  const userId = req.currentUser?.user_id || 'anon';
+  return `${userId}:${routeTag}:${cleaned}`;
+}
+
+async function ensureMinimumElapsed(startedAtMs: number, minMs = 200): Promise<void> {
+  const elapsed = Date.now() - startedAtMs;
+  if (elapsed < minMs) {
+    await new Promise((resolve) => setTimeout(resolve, minMs - elapsed));
+  }
+}
+
 async function persistOrFail<T>(
   res: Response,
   mutator: () => T,
@@ -100,37 +176,28 @@ async function persistOrFail<T>(
   return result;
 }
 
-function resolveCommitSha(): string | undefined {
-  const fromEnv = (process.env.RENDER_GIT_COMMIT || process.env.GIT_COMMIT || '').trim();
-  if (fromEnv) return fromEnv.slice(0, 12);
-  try {
-    const head = fs.readFileSync(path.resolve(process.cwd(), '.git/HEAD'), 'utf8').trim();
-    if (head.startsWith('ref: ')) {
-      const refPath = path.resolve(process.cwd(), '.git', head.slice(5).trim());
-      return fs.readFileSync(refPath, 'utf8').trim().slice(0, 12) || undefined;
+function attachClientAbort(res: Response): AbortController {
+  const controller = new AbortController();
+  res.on('close', () => {
+    if (!res.writableEnded) {
+      controller.abort();
     }
-    return head.slice(0, 12) || undefined;
-  } catch {
-    return undefined;
-  }
+  });
+  return controller;
 }
 
 export function createApiRouter(): Router {
   const router = Router();
-  const commitSha = resolveCommitSha();
+  const forgotCooldownMap = new Map<string, number>();
 
   // =========================================================
-  // HEALTH
+  // HEALTH (minimal payload — no backend or commit SHA leakage)
   // =========================================================
   const healthHandler = (_req: Request, res: Response) => {
     const status = getStoreStatus();
     const isProdDegraded = process.env.NODE_ENV === 'production' && status.backend === 'memory';
     res.status(isProdDegraded ? 503 : 200).json({
       status: isProdDegraded ? 'degraded' : 'healthy',
-      application: 'Kuberix',
-      version: '1.0.0',
-      persistence: status.backend,
-      ...(commitSha ? { commit: commitSha } : {}),
     });
   };
   router.get('/health', healthHandler);
@@ -165,24 +232,16 @@ export function createApiRouter(): Router {
       return;
     }
 
-    if (store.users.some((u) => u.email === emailRaw)) {
-      res.status(400).json({ detail: 'Email is already registered' });
-      return;
-    }
-    if (store.users.some((u) => phoneEquals(u.phone, phoneNorm.value))) {
-      res.status(400).json({ detail: 'Phone number is already registered' });
-      return;
-    }
-
+    // Always hash password before uniqueness checks to prevent timing enumeration
     const passwordHash = await hashPassword(password);
     const createdAt = new Date().toISOString();
 
     const saved = await persistOrFail(res, () => {
-      if (store.users.some((u) => u.email === emailRaw)) {
-        return { conflict: 'Email is already registered' as const };
-      }
-      if (store.users.some((u) => phoneEquals(u.phone, phoneNorm.value))) {
-        return { conflict: 'Phone number is already registered' as const };
+      if (
+        store.users.some((u) => u.email === emailRaw) ||
+        store.users.some((u) => phoneEquals(u.phone, phoneNorm.value))
+      ) {
+        return { conflict: true as const };
       }
       let userId = generateUserId();
       while (store.users.some((u) => u.user_id === userId)) {
@@ -194,6 +253,8 @@ export function createApiRouter(): Router {
         name,
         email: emailRaw,
         phone: phoneNorm.value,
+        email_verified: false,
+        pending_email: null,
         password_hash: passwordHash,
         profile_photo: null,
         token_version: 1,
@@ -204,25 +265,30 @@ export function createApiRouter(): Router {
     });
     if (!saved.ok) return;
     if ('conflict' in saved.value) {
-      res.status(400).json({ detail: saved.value.conflict });
+      res.status(409).json({
+        detail: 'Unable to create account with the provided details. Try signing in or resetting your password.',
+      });
       return;
     }
     const newUser = saved.value.user;
 
-    const rememberMe = Boolean(body.remember_me);
-    const expiresMinutes = rememberMe ? 60 * 24 * 30 : undefined;
-    const token = createAccessToken(
-      {
-        sub: newUser.user_id,
-        email: newUser.email,
-        phone: newUser.phone,
-        tv: newUser.token_version ?? 1,
-      },
-      expiresMinutes,
-    );
+    const rememberMe = parseStrictBoolean(body.remember_me);
+    const accessToken = createAccessToken({
+      sub: newUser.user_id,
+      email: newUser.email,
+      phone: newUser.phone,
+      tv: newUser.token_version ?? 1,
+      rm: rememberMe,
+    });
+    const refreshToken = createRefreshToken({
+      sub: newUser.user_id,
+      tv: newUser.token_version ?? 1,
+      rm: rememberMe,
+    });
+    setRefreshCookie(req, res, refreshToken, rememberMe);
 
     res.status(201).json({
-      access_token: token,
+      access_token: accessToken,
       token_type: 'bearer',
       user: toPublicUser(newUser),
     });
@@ -231,7 +297,7 @@ export function createApiRouter(): Router {
   router.post('/auth/login', async (req: Request, res: Response) => {
     const body = req.body || {};
     const password = String(body.password || '');
-    const rememberMe = Boolean(body.remember_me);
+    const rememberMe = parseStrictBoolean(body.remember_me);
 
     let user: UserRecord | null = null;
     if (body.email) {
@@ -262,14 +328,63 @@ export function createApiRouter(): Router {
       return;
     }
 
-    const expiresMinutes = rememberMe ? 60 * 24 * 30 : undefined;
-    const token = createAccessToken(
-      { sub: user.user_id, email: user.email, phone: user.phone, tv: user.token_version ?? 1 },
-      expiresMinutes
-    );
+    const accessToken = createAccessToken({
+      sub: user.user_id,
+      email: user.email,
+      phone: user.phone,
+      tv: user.token_version ?? 1,
+      rm: rememberMe,
+    });
+    const refreshToken = createRefreshToken({
+      sub: user.user_id,
+      tv: user.token_version ?? 1,
+      rm: rememberMe,
+    });
+    setRefreshCookie(req, res, refreshToken, rememberMe);
 
     res.json({
-      access_token: token,
+      access_token: accessToken,
+      token_type: 'bearer',
+      user: toPublicUser(user),
+    });
+  });
+
+  router.post('/auth/refresh', (req: Request, res: Response) => {
+    const cookies = parseCookies(req);
+    const rawRefresh = cookies[REFRESH_COOKIE_NAME];
+    if (!rawRefresh) {
+      res.status(200).json({ authenticated: false, access_token: null });
+      return;
+    }
+    const verified = verifyRefreshToken(rawRefresh);
+    if (!verified) {
+      clearRefreshCookie(req, res);
+      res.status(401).json({ detail: 'Session expired. Please sign in again.' });
+      return;
+    }
+    const user = store.users.find((u) => u.user_id === verified.user_id);
+    if (!user || (user.token_version ?? 1) !== verified.token_version) {
+      clearRefreshCookie(req, res);
+      res.status(401).json({ detail: 'Session revoked. Please sign in again.' });
+      return;
+    }
+
+    const nextAccess = createAccessToken({
+      sub: user.user_id,
+      email: user.email,
+      phone: user.phone,
+      tv: user.token_version ?? 1,
+      rm: verified.rm,
+    });
+    const nextRefresh = createRefreshToken({
+      sub: user.user_id,
+      tv: user.token_version ?? 1,
+      rm: verified.rm,
+    });
+    setRefreshCookie(req, res, nextRefresh, verified.rm);
+
+    res.json({
+      access_token: nextAccess,
       token_type: 'bearer',
       user: toPublicUser(user),
     });
@@ -283,7 +398,20 @@ export function createApiRouter(): Router {
       return true;
     });
     if (!saved.ok) return;
+    clearRefreshCookie(req, res);
     res.json({ message: 'Signed out cleanly' });
+  });
+
+  router.post('/auth/revoke-sessions', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+    const saved = await persistOrFail(res, () => {
+      const target = store.users.find((u) => u.user_id === req.currentUser?.user_id);
+      if (!target) return false;
+      target.token_version = (target.token_version ?? 1) + 1;
+      return true;
+    });
+    if (!saved.ok) return;
+    clearRefreshCookie(req, res);
+    res.json({ message: 'All active sessions have been signed out' });
   });
 
   router.get('/auth/export', requireAuth, (req: AuthenticatedRequest, res: Response) => {
@@ -293,6 +421,7 @@ export function createApiRouter(): Router {
       res.status(404).json({ detail: 'Account not found' });
       return;
     }
+    const budget = store.budgets.find((b) => b.user_id === userId) || null;
     const payload = {
       exported_at: new Date().toISOString(),
       user: toPublicUser(user),
@@ -300,6 +429,14 @@ export function createApiRouter(): Router {
       expenses: store.expenses.filter((e) => e.user_id === userId),
       holdings: store.holdings.filter((h) => h.user_id === userId),
       watchlist: store.watchlist.filter((w) => w.user_id === userId),
+      budgets: budget
+        ? {
+            overall_limit: budget.overall_limit,
+            category_limits: budget.category_limits,
+            custom_categories: budget.custom_categories,
+            updated_at: budget.updated_at,
+          }
+        : null,
     };
     res.setHeader('Content-Disposition', 'attachment; filename="kuberix-account-export.json"');
     res.json(payload);
@@ -320,14 +457,11 @@ export function createApiRouter(): Router {
       deleteUserRecords(user.user_id);
     });
     if (!saved.ok) return;
+    clearRefreshCookie(req, res);
     res.json({ message: 'Account and all associated ledger data deleted' });
   });
 
   router.get('/auth/me', requireAuth, (req: AuthenticatedRequest, res: Response) => {
-    if (req.currentUser?.is_demo) {
-      res.status(401).json({ detail: 'Demo session is not a registered account' });
-      return;
-    }
     const user = store.users.find((u) => u.user_id === req.currentUser?.user_id);
     if (!user) {
       res.status(401).json({ detail: 'Account not found' });
@@ -336,11 +470,150 @@ export function createApiRouter(): Router {
     res.json(toPublicUser(user));
   });
 
-  router.put('/auth/profile', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
-    if (req.currentUser?.is_demo) {
-      res.status(401).json({ detail: 'Authentication required' });
+  router.get('/auth/profile-photo', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    const user = store.users.find((u) => u.user_id === req.currentUser?.user_id);
+    if (!user) {
+      res.status(404).json({ detail: 'Account not found' });
       return;
     }
+    res.setHeader('Cache-Control', 'private, max-age=300');
+    res.json({ profile_photo: user.profile_photo });
+  });
+
+  router.post('/auth/verify-contact/request', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+    const user = store.users.find((u) => u.user_id === req.currentUser?.user_id);
+    if (!user || !user.email) {
+      res.status(400).json({ detail: 'No email address associated with this account' });
+      return;
+    }
+    if (user.email_verified && !user.pending_email) {
+      res.json({ message: 'Your email address is already verified.', already_verified: true });
+      return;
+    }
+
+    const targetEmail = user.pending_email || user.email;
+    const nowMs = Date.now();
+    const otpCode = String(crypto.randomInt(100000, 1000000));
+
+    const reserved = await persistOrFail(res, () => {
+      const latest = store.emailVerificationOtps
+        .filter((o) => o.user_id === user.user_id && !o.used)
+        .sort((a, b) => b.id - a.id)[0];
+      if (latest) {
+        const elapsedSec = (nowMs - new Date(latest.created_at).getTime()) / 1000;
+        if (elapsedSec < 45) {
+          return { waitSec: Math.max(1, Math.floor(45 - elapsedSec)) };
+        }
+      }
+      store.emailVerificationOtps
+        .filter((o) => o.user_id === user.user_id && !o.used)
+        .forEach((o) => {
+          o.used = true;
+        });
+      const otpId = store.nextId('emailOtp');
+      store.emailVerificationOtps.push({
+        id: otpId,
+        user_id: user.user_id,
+        email: targetEmail,
+        otp_hash: hashResetOtp(user.user_id, otpCode),
+        attempts: 0,
+        used: false,
+        expires_at: new Date(nowMs + 15 * 60 * 1000).toISOString(),
+        created_at: new Date(nowMs).toISOString(),
+      });
+      return { otpId };
+    });
+    if (!reserved.ok) return;
+    if ('waitSec' in reserved.value) {
+      res.status(429).json({
+        detail: `Please wait ${reserved.value.waitSec}s before requesting another verification code.`,
+      });
+      return;
+    }
+
+    if (isEmailServiceConfigured()) {
+      try {
+        await sendContactVerificationEmail(targetEmail, user.name, otpCode);
+      } catch {
+        await persistOrFail(res, () => {
+          const row = store.emailVerificationOtps.find((o) => o.id === (reserved.value as { otpId: number }).otpId);
+          if (row) row.used = true;
+        });
+        if (!res.headersSent) {
+          res.status(502).json({ detail: 'Could not deliver verification email. Please try again shortly.' });
+        }
+        return;
+      }
+      res.json({ message: 'Verification code sent to your email address.', expires_in_minutes: 15 });
+      return;
+    }
+
+    if (process.env.NODE_ENV === 'production') {
+      await persistOrFail(res, () => {
+        const row = store.emailVerificationOtps.find((o) => o.id === (reserved.value as { otpId: number }).otpId);
+        if (row) row.used = true;
+      });
+      if (!res.headersSent) {
+        res.status(503).json({ detail: 'Email verification service is temporarily unavailable.' });
+      }
+      return;
+    }
+
+    res.json({
+      message: 'Verification code generated (email delivery is not configured in local dev).',
+      expires_in_minutes: 15,
+    });
+  });
+
+  router.post('/auth/verify-contact/confirm', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+    const userId = req.currentUser!.user_id;
+    const otp = String(req.body?.otp || '').trim();
+    if (!/^\d{6}$/.test(otp)) {
+      res.status(422).json({ detail: 'Verification code must be a 6-digit number' });
+      return;
+    }
+    const expectedHash = hashResetOtp(userId, otp);
+    const saved = await persistOrFail(res, () => {
+      const target = store.users.find((u) => u.user_id === userId);
+      if (!target) return { error: 'Account not found', status: 404 as const };
+      const row = store.emailVerificationOtps
+        .filter((o) => o.user_id === userId && !o.used)
+        .sort((a, b) => b.id - a.id)[0];
+      if (!row || Date.now() > new Date(row.expires_at).getTime() || row.attempts >= 5) {
+        if (row) row.used = true;
+        return { error: 'Invalid or expired verification code.', status: 400 as const };
+      }
+      const match =
+        expectedHash.length === row.otp_hash.length &&
+        crypto.timingSafeEqual(Buffer.from(expectedHash), Buffer.from(row.otp_hash));
+      if (!match) {
+        row.attempts += 1;
+        if (row.attempts >= 5) row.used = true;
+        return { error: 'Invalid or expired verification code.', status: 400 as const };
+      }
+      if (target.pending_email && target.pending_email === row.email) {
+        if (store.users.some((u) => u.email === target.pending_email && u.user_id !== target.user_id)) {
+          return { error: 'Unable to verify this email address.', status: 409 as const };
+        }
+        target.email = target.pending_email;
+        target.pending_email = null;
+      }
+      target.email_verified = true;
+      row.used = true;
+      return { user: target };
+    });
+    if (!saved.ok) return;
+    if ('error' in saved.value) {
+      res.status(saved.value.status).json({ detail: saved.value.error });
+      return;
+    }
+    res.json({
+      message: 'Email verified successfully.',
+      user: toPublicUser(saved.value.user),
+    });
+  });
+
+  router.put('/auth/profile', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
     const user = store.users.find((u) => u.user_id === req.currentUser?.user_id);
     if (!user) {
       res.status(404).json({ detail: 'Account not found' });
@@ -364,16 +637,9 @@ export function createApiRouter(): Router {
       return;
     }
 
-    if (store.users.some((u) => u.email === email && u.user_id !== user.user_id)) {
-      res.status(400).json({ detail: 'Email is already registered to another account' });
-      return;
-    }
-    if (store.users.some((u) => phoneEquals(u.phone, phoneNorm.value) && u.user_id !== user.user_id)) {
-      res.status(400).json({ detail: 'Phone number is already registered to another account' });
-      return;
-    }
-
-    const contactChanging = user.email !== email || !phoneEquals(user.phone, phoneNorm.value);
+    const emailChanging = user.email !== email;
+    const phoneChanging = !phoneEquals(user.phone, phoneNorm.value);
+    const contactChanging = emailChanging || phoneChanging;
     if (contactChanging) {
       const currentPassword = String(body.current_password || '');
       if (!currentPassword) {
@@ -392,14 +658,18 @@ export function createApiRouter(): Router {
       const target = store.users.find((u) => u.user_id === req.currentUser?.user_id);
       if (!target) return { notFound: true as const };
       if (store.users.some((u) => u.email === email && u.user_id !== target.user_id)) {
-        return { conflict: 'Email is already registered to another account' as const };
+        return { conflict: 'Unable to update contact details with those values.' as const };
       }
       if (store.users.some((u) => phoneEquals(u.phone, phoneNorm.value) && u.user_id !== target.user_id)) {
-        return { conflict: 'Phone number is already registered to another account' as const };
+        return { conflict: 'Unable to update contact details with those values.' as const };
       }
       target.name = name;
       target.email = email;
       target.phone = phoneNorm.value;
+      if (emailChanging) {
+        target.email_verified = false;
+        target.pending_email = null;
+      }
       if (contactChanging) {
         target.token_version = (target.token_version ?? 1) + 1;
       }
@@ -411,22 +681,27 @@ export function createApiRouter(): Router {
       return;
     }
     if ('conflict' in saved.value) {
-      res.status(400).json({ detail: saved.value.conflict });
+      res.status(409).json({ detail: saved.value.conflict });
       return;
     }
 
     const updatedUser = saved.value.user;
     if (contactChanging) {
-      const expiresMinutes = body.remember_me === false ? undefined : 60 * 24 * 30;
-      const freshToken = createAccessToken(
-        {
-          sub: updatedUser.user_id,
-          email: updatedUser.email,
-          phone: updatedUser.phone,
-          tv: updatedUser.token_version ?? 1,
-        },
-        expiresMinutes,
-      );
+      // Preserve caller's original remember-me preference; never silently escalate to 30d
+      const rememberMe = req.currentUser?.rm === true;
+      const freshToken = createAccessToken({
+        sub: updatedUser.user_id,
+        email: updatedUser.email,
+        phone: updatedUser.phone,
+        tv: updatedUser.token_version ?? 1,
+        rm: rememberMe,
+      });
+      const freshRefresh = createRefreshToken({
+        sub: updatedUser.user_id,
+        tv: updatedUser.token_version ?? 1,
+        rm: rememberMe,
+      });
+      setRefreshCookie(req, res, freshRefresh, rememberMe);
       res.json({ ...toPublicUser(updatedUser), access_token: freshToken });
       return;
     }
@@ -434,10 +709,6 @@ export function createApiRouter(): Router {
   });
 
   router.put('/auth/password', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
-    if (req.currentUser?.is_demo) {
-      res.status(401).json({ detail: 'Authentication required' });
-      return;
-    }
     const user = store.users.find((u) => u.user_id === req.currentUser?.user_id);
     if (!user) {
       res.status(404).json({ detail: 'Account not found' });
@@ -467,24 +738,25 @@ export function createApiRouter(): Router {
       res.status(404).json({ detail: 'Account not found' });
       return;
     }
-    const expiresMinutes = req.body?.remember_me === false ? undefined : 60 * 24 * 30;
-    const freshToken = createAccessToken(
-      {
-        sub: saved.value.user_id,
-        email: saved.value.email,
-        phone: saved.value.phone,
-        tv: saved.value.token_version,
-      },
-      expiresMinutes,
-    );
+    // Preserve caller's existing remember-me preference; never silently escalate to 30d
+    const rememberMe = req.currentUser?.rm === true;
+    const freshToken = createAccessToken({
+      sub: saved.value.user_id,
+      email: saved.value.email,
+      phone: saved.value.phone,
+      tv: saved.value.token_version,
+      rm: rememberMe,
+    });
+    const freshRefresh = createRefreshToken({
+      sub: saved.value.user_id,
+      tv: saved.value.token_version,
+      rm: rememberMe,
+    });
+    setRefreshCookie(req, res, freshRefresh, rememberMe);
     res.json({ message: 'Password updated successfully', access_token: freshToken });
   });
 
   router.put('/auth/profile-photo', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
-    if (req.currentUser?.is_demo) {
-      res.status(401).json({ detail: 'Authentication required' });
-      return;
-    }
     const user = store.users.find((u) => u.user_id === req.currentUser?.user_id);
     if (!user) {
       res.status(404).json({ detail: 'Account not found' });
@@ -514,14 +786,10 @@ export function createApiRouter(): Router {
       res.status(404).json({ detail: 'Account not found' });
       return;
     }
-    res.json(toPublicUser(saved.value));
+    res.json(toPublicUser(saved.value, { includePhoto: true }));
   });
 
   router.delete('/auth/profile-photo', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
-    if (req.currentUser?.is_demo) {
-      res.status(401).json({ detail: 'Authentication required' });
-      return;
-    }
     const saved = await persistOrFail(res, () => {
       const target = store.users.find((u) => u.user_id === req.currentUser?.user_id);
       if (!target) return null;
@@ -537,39 +805,54 @@ export function createApiRouter(): Router {
   });
 
   router.post('/auth/forgot-password', async (req: Request, res: Response) => {
+    const startedAt = Date.now();
     if (!isEmailServiceConfigured()) {
       res.status(503).json({
         detail: 'Password reset email service is temporarily unavailable.',
       });
       return;
     }
-    const found = findUserByIdentifier(String(req.body?.identifier || ''));
+    const rawIdent = String(req.body?.identifier || '').trim();
+    const found = findUserByIdentifier(rawIdent);
     if (found.error) {
       res.status(400).json({ detail: found.error });
       return;
     }
-    const user = found.user;
-    if (!user || !user.email) {
-      res.json({
-        message: 'If an account matches that email or phone, a 6-digit reset code was sent.',
-        masked_email: 'your registered email',
-        expires_in_minutes: 10,
+
+    // Uniform identifier-hash cooldown regardless of whether the account exists
+    const identHash = hashIdentifierForRateLimit(rawIdent);
+    const nowMs = Date.now();
+    const lastSentMs = forgotCooldownMap.get(identHash) || 0;
+    if (nowMs - lastSentMs < 45_000) {
+      const waitSec = Math.max(1, Math.ceil((45_000 - (nowMs - lastSentMs)) / 1000));
+      await ensureMinimumElapsed(startedAt, 200);
+      res.status(429).json({
+        detail: `Please wait ${waitSec}s before requesting another reset code`,
       });
       return;
     }
+    if (forgotCooldownMap.size > 5000) {
+      for (const [k, ts] of forgotCooldownMap.entries()) {
+        if (nowMs - ts > 60_000) forgotCooldownMap.delete(k);
+      }
+    }
+    forgotCooldownMap.set(identHash, nowMs);
 
-    const nowMs = Date.now();
+    const uniformSuccess = {
+      message: 'If an account matches that email or phone, a 6-digit reset code was sent.',
+      masked_email: 'your registered email',
+      expires_in_minutes: 10,
+    };
+
+    const user = found.user;
+    if (!user || !user.email) {
+      await ensureMinimumElapsed(startedAt, 200);
+      res.json(uniformSuccess);
+      return;
+    }
+
     const otpCode = String(crypto.randomInt(100000, 1000000));
     const reserved = await persistOrFail(res, () => {
-      const latest = store.passwordResetOtps
-        .filter((o) => o.user_id === user.user_id && !o.used)
-        .sort((a, b) => b.id - a.id)[0];
-      if (latest) {
-        const elapsedSec = (nowMs - new Date(latest.created_at).getTime()) / 1000;
-        if (elapsedSec < 45) {
-          return { waitSec: Math.max(1, Math.floor(45 - elapsedSec)) };
-        }
-      }
       store.passwordResetOtps
         .filter((o) => o.user_id === user.user_id && !o.used)
         .forEach((o) => {
@@ -589,42 +872,27 @@ export function createApiRouter(): Router {
       return { otpId };
     });
     if (!reserved.ok) return;
-    if ('waitSec' in reserved.value) {
-      res.status(429).json({
-        detail: `Please wait ${reserved.value.waitSec}s before requesting another reset code`,
-      });
-      return;
-    }
 
     try {
       await sendPasswordResetEmail(user.email, user.name, otpCode);
     } catch (err) {
-      await persistOrFail(res, () => {
-        const row = store.passwordResetOtps.find((o) => o.id === (reserved.value as { otpId: number }).otpId);
+      // Suppress provider failure details to avoid account existence enumeration
+      console.error('[auth] Password reset email delivery failed:', err instanceof Error ? err.message : err);
+      await commitMutation(() => {
+        const row = store.passwordResetOtps.find((o) => o.id === reserved.value.otpId);
         if (row) row.used = true;
-      });
-      if (!res.headersSent) {
-        res.status(502).json({ detail: err instanceof Error ? err.message : 'Failed to send reset email' });
-      }
-      return;
+      }).catch(() => {});
     }
 
-    res.json({
-      message: 'If an account matches that email or phone, a 6-digit reset code was sent.',
-      masked_email: 'your registered email',
-      expires_in_minutes: 10,
-    });
+    await ensureMinimumElapsed(startedAt, 200);
+    res.json(uniformSuccess);
   });
 
   router.post('/auth/reset-password', async (req: Request, res: Response) => {
+    const startedAt = Date.now();
     const found = findUserByIdentifier(String(req.body?.identifier || ''));
     if (found.error) {
       res.status(400).json({ detail: found.error });
-      return;
-    }
-    const user = found.user;
-    if (!user) {
-      res.status(400).json({ detail: 'Invalid or expired reset code.' });
       return;
     }
     const otp = String(req.body?.otp || '').trim();
@@ -639,63 +907,65 @@ export function createApiRouter(): Router {
       return;
     }
 
-    const otpRow = store.passwordResetOtps
+    const uniformInvalid = 'Invalid or expired reset code.';
+    const user = found.user;
+    if (!user) {
+      await ensureMinimumElapsed(startedAt, 180);
+      res.status(400).json({ detail: uniformInvalid });
+      return;
+    }
+
+    const candidateRow = store.passwordResetOtps
       .filter((o) => o.user_id === user.user_id && !o.used)
       .sort((a, b) => b.id - a.id)[0];
 
-    if (!otpRow) {
-      res.status(400).json({ detail: 'No active reset code found. Please request a new code.' });
-      return;
-    }
-
-    if (Date.now() > new Date(otpRow.expires_at).getTime()) {
-      const saved = await persistOrFail(res, () => {
-        const row = store.passwordResetOtps.find((o) => o.id === otpRow.id);
-        if (row) row.used = true;
-      });
-      if (!saved.ok) return;
-      res.status(400).json({ detail: 'Reset code has expired. Please request a new one.' });
-      return;
-    }
-
-    if (otpRow.attempts >= 5) {
-      const saved = await persistOrFail(res, () => {
-        const row = store.passwordResetOtps.find((o) => o.id === otpRow.id);
-        if (row) row.used = true;
-      });
-      if (!saved.ok) return;
-      res.status(400).json({ detail: 'Too many incorrect attempts. Please request a new reset code.' });
+    if (!candidateRow) {
+      await ensureMinimumElapsed(startedAt, 180);
+      res.status(400).json({ detail: uniformInvalid });
       return;
     }
 
     const expectedHash = hashResetOtp(user.user_id, otp);
-    const match =
-      expectedHash.length === otpRow.otp_hash.length &&
-      crypto.timingSafeEqual(Buffer.from(expectedHash), Buffer.from(otpRow.otp_hash));
+    const isExpired = Date.now() > new Date(candidateRow.expires_at).getTime();
+    const isExhausted = candidateRow.attempts >= 5;
+    const isMatch =
+      !isExpired &&
+      !isExhausted &&
+      expectedHash.length === candidateRow.otp_hash.length &&
+      crypto.timingSafeEqual(Buffer.from(expectedHash), Buffer.from(candidateRow.otp_hash));
 
-    if (!match) {
-      let remaining = 0;
+    if (!isMatch) {
       const saved = await persistOrFail(res, () => {
-        const row = store.passwordResetOtps.find((o) => o.id === otpRow.id);
-        if (!row) return;
+        const row = store.passwordResetOtps.find((o) => o.id === candidateRow.id);
+        if (!row || row.used) return;
+        if (Date.now() > new Date(row.expires_at).getTime() || row.attempts >= 5) {
+          row.used = true;
+          return;
+        }
         row.attempts += 1;
         if (row.attempts >= 5) row.used = true;
-        remaining = Math.max(0, 5 - row.attempts);
       });
       if (!saved.ok) return;
-      res.status(400).json({
-        detail:
-          remaining === 0
-            ? 'Invalid reset code. Please request a new one.'
-            : `Invalid reset code (${remaining} attempts remaining)`,
-      });
+      await ensureMinimumElapsed(startedAt, 180);
+      res.status(400).json({ detail: uniformInvalid });
       return;
     }
 
+    // Hash password outside mutex, then atomically re-verify unused OTP inside serialized commitMutation
+    // to eliminate parallel OTP reuse race conditions.
     const nextHash = await hashPassword(newPassword);
     const saved = await persistOrFail(res, () => {
       const target = store.users.find((u) => u.user_id === user.user_id);
-      if (!target) return false;
+      if (!target) return { ok: false as const };
+      const row = store.passwordResetOtps.find((o) => o.id === candidateRow.id);
+      if (!row || row.used || row.attempts >= 5 || Date.now() > new Date(row.expires_at).getTime()) {
+        return { ok: false as const };
+      }
+      const stillMatches =
+        expectedHash.length === row.otp_hash.length &&
+        crypto.timingSafeEqual(Buffer.from(expectedHash), Buffer.from(row.otp_hash));
+      if (!stillMatches) return { ok: false as const };
+
       target.password_hash = nextHash;
       target.token_version = (target.token_version ?? 1) + 1;
       store.passwordResetOtps
@@ -703,11 +973,12 @@ export function createApiRouter(): Router {
         .forEach((o) => {
           o.used = true;
         });
-      return true;
+      return { ok: true as const };
     });
     if (!saved.ok) return;
-    if (!saved.value) {
-      res.status(404).json({ detail: 'Account not found' });
+    if (!saved.value.ok) {
+      await ensureMinimumElapsed(startedAt, 180);
+      res.status(400).json({ detail: uniformInvalid });
       return;
     }
 
@@ -715,18 +986,127 @@ export function createApiRouter(): Router {
   });
 
   // =========================================================
+  // BUDGETS & CUSTOM CATEGORIES (server-synced per user)
+  // =========================================================
+  router.get(['/budgets', '/budgets/'], requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    const userId = req.currentUser!.user_id;
+    const existing = store.budgets.find((b) => b.user_id === userId);
+    if (!existing) {
+      res.json({
+        overall_limit: null,
+        category_limits: {},
+        custom_categories: [],
+        updated_at: null,
+      });
+      return;
+    }
+    res.json({
+      overall_limit: existing.overall_limit,
+      category_limits: existing.category_limits,
+      custom_categories: existing.custom_categories,
+      updated_at: existing.updated_at,
+    });
+  });
+
+  router.put(['/budgets', '/budgets/'], requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+    const userId = req.currentUser!.user_id;
+    const body = req.body || {};
+
+    const overallParsed = safeNonNegativeBudget(body.overall_limit);
+    if (!overallParsed.ok) {
+      res.status(422).json({ detail: 'Overall budget limit must be 0 or greater' });
+      return;
+    }
+
+    const nextCategoryLimits: Record<string, number | null> = {};
+    if (body.category_limits && typeof body.category_limits === 'object' && !Array.isArray(body.category_limits)) {
+      const entries = Object.entries(body.category_limits as Record<string, unknown>).slice(0, 60);
+      for (const [rawKey, rawVal] of entries) {
+        const key = String(rawKey || '').trim().toLowerCase().slice(0, 40);
+        if (!key) continue;
+        const parsed = safeNonNegativeBudget(rawVal);
+        if (!parsed.ok) {
+          res.status(422).json({ detail: `Budget limit for "${key}" must be 0 or greater` });
+          return;
+        }
+        nextCategoryLimits[key] = parsed.value;
+      }
+    }
+
+    const nextCustomCategories: string[] = [];
+    if (Array.isArray(body.custom_categories)) {
+      const seen = new Set<string>();
+      for (const item of body.custom_categories.slice(0, 30)) {
+        const cleaned = String(item || '').trim().toLowerCase().replace(/[^a-z0-9 &_-]/g, '').slice(0, 40);
+        if (cleaned && !seen.has(cleaned)) {
+          seen.add(cleaned);
+          nextCustomCategories.push(cleaned);
+        }
+      }
+    }
+
+    const nowIso = new Date().toISOString();
+    const saved = await persistOrFail(res, () => {
+      let existing = store.budgets.find((b) => b.user_id === userId);
+      if (!existing) {
+        existing = {
+          id: store.nextId('budget'),
+          user_id: userId,
+          overall_limit: overallParsed.value,
+          category_limits: nextCategoryLimits,
+          custom_categories: nextCustomCategories,
+          updated_at: nowIso,
+        } satisfies UserBudgetRecord;
+        store.budgets.push(existing);
+      } else {
+        existing.overall_limit = overallParsed.value;
+        existing.category_limits = nextCategoryLimits;
+        existing.custom_categories = nextCustomCategories;
+        existing.updated_at = nowIso;
+      }
+      return existing;
+    });
+    if (!saved.ok) return;
+
+    res.json({
+      overall_limit: saved.value.overall_limit,
+      category_limits: saved.value.category_limits,
+      custom_categories: saved.value.custom_categories,
+      updated_at: saved.value.updated_at,
+    });
+  });
+
+  // =========================================================
   // INCOME ROUTES
   // =========================================================
   router.post(['/income', '/income/'], requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+    const idemScope = getIdempotencyScope(req, 'POST:/income');
+    if (idemScope) {
+      const cached = getIdempotentResponse(idemScope);
+      if (cached) {
+        res.setHeader('X-Idempotent-Replay', 'true');
+        res.status(cached.status).json(cached.body);
+        return;
+      }
+    }
+
     const amount = safePositiveNumber(req.body?.amount);
     if (!amount) {
       res.status(422).json({ detail: 'Amount must be greater than 0 and within valid bounds' });
       return;
     }
+    const parsedDate = parseTransactionDateInput(req.body?.date);
+    if (!parsedDate.ok) {
+      res.status(422).json({ detail: 'Invalid transaction date' });
+      return;
+    }
+
     const source = String(req.body?.source || 'Salary').trim().slice(0, 100) || 'Salary';
     const rawNote = req.body?.note;
     const note = rawNote ? String(rawNote).trim().slice(0, 255) || null : null;
     const userId = req.currentUser!.user_id;
+    const createdAt = parsedDate.iso || new Date().toISOString();
+
     const saved = await persistOrFail(res, () => {
       const record = {
         id: store.nextId('income'),
@@ -734,12 +1114,13 @@ export function createApiRouter(): Router {
         amount: Math.round(amount * 100) / 100,
         source,
         note,
-        created_at: new Date().toISOString(),
+        created_at: createdAt,
       };
       store.incomes.push(record);
       return record;
     });
     if (!saved.ok) return;
+    if (idemScope) saveIdempotentResponse(idemScope, 200, saved.value);
     res.json(saved.value);
   });
 
@@ -763,17 +1144,23 @@ export function createApiRouter(): Router {
       }
       nextAmount = Math.round(amount * 100) / 100;
     }
+    const parsedDate = parseTransactionDateInput(req.body?.date);
+    if (!parsedDate.ok) {
+      res.status(422).json({ detail: 'Invalid transaction date' });
+      return;
+    }
     const hasNote = req.body?.note !== undefined;
     const nextNote = hasNote ? (req.body.note ? String(req.body.note).trim().slice(0, 255) || null : null) : undefined;
 
     const saved = await persistOrFail(res, () => {
       const inc = store.incomes.find(
-        (i) => i.id === id && i.user_id === req.currentUser!.user_id
+        (i) => i.id === id && i.user_id === req.currentUser!.user_id,
       );
       if (!inc) return null;
       if (nextSource !== undefined) inc.source = nextSource;
       if (nextAmount !== undefined) inc.amount = nextAmount;
       if (hasNote) inc.note = nextNote ?? null;
+      if (parsedDate.iso) inc.created_at = parsedDate.iso;
       return inc;
     });
     if (!saved.ok) return;
@@ -789,14 +1176,14 @@ export function createApiRouter(): Router {
     const items = store.incomes
       .filter((i) => i.user_id === req.currentUser!.user_id && isInDateRange(i.created_at, range))
       .sort((a, b) => b.created_at.localeCompare(a.created_at));
-    res.json(paginateItems(items, req).slice);
+    sendPaginatedList(req, res, items);
   });
 
   router.delete('/income/:id', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
     const id = Number(req.params.id);
     const saved = await persistOrFail(res, () => {
       const idx = store.incomes.findIndex(
-        (i) => i.id === id && i.user_id === req.currentUser!.user_id
+        (i) => i.id === id && i.user_id === req.currentUser!.user_id,
       );
       if (idx < 0) return false;
       store.incomes.splice(idx, 1);
@@ -814,6 +1201,16 @@ export function createApiRouter(): Router {
   // EXPENSE ROUTES
   // =========================================================
   router.post(['/expenses', '/expenses/'], requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+    const idemScope = getIdempotencyScope(req, 'POST:/expenses');
+    if (idemScope) {
+      const cached = getIdempotentResponse(idemScope);
+      if (cached) {
+        res.setHeader('X-Idempotent-Replay', 'true');
+        res.status(cached.status).json(cached.body);
+        return;
+      }
+    }
+
     const amount = safePositiveNumber(req.body?.amount);
     if (!amount) {
       res.status(422).json({ detail: 'Amount must be greater than 0' });
@@ -824,9 +1221,15 @@ export function createApiRouter(): Router {
       res.status(400).json({ detail: 'Category is required' });
       return;
     }
+    const parsedDate = parseTransactionDateInput(req.body?.date);
+    if (!parsedDate.ok) {
+      res.status(422).json({ detail: 'Invalid transaction date' });
+      return;
+    }
     const rawDesc = req.body?.description;
     const description = rawDesc ? String(rawDesc).trim().slice(0, 255) || null : null;
     const userId = req.currentUser!.user_id;
+    const createdAt = parsedDate.iso || new Date().toISOString();
 
     const saved = await persistOrFail(res, () => {
       const record = {
@@ -835,12 +1238,13 @@ export function createApiRouter(): Router {
         amount: Math.round(amount * 100) / 100,
         category,
         description,
-        created_at: new Date().toISOString(),
+        created_at: createdAt,
       };
       store.expenses.push(record);
       return record;
     });
     if (!saved.ok) return;
+    if (idemScope) saveIdempotentResponse(idemScope, 200, saved.value);
     res.json(saved.value);
   });
 
@@ -849,7 +1253,7 @@ export function createApiRouter(): Router {
     const items = store.expenses
       .filter((e) => e.user_id === req.currentUser!.user_id && isInDateRange(e.created_at, range))
       .sort((a, b) => b.created_at.localeCompare(a.created_at));
-    res.json(paginateItems(items, req).slice);
+    sendPaginatedList(req, res, items);
   });
 
   router.put('/expenses/:id', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
@@ -872,6 +1276,11 @@ export function createApiRouter(): Router {
       }
       nextAmount = Math.round(amount * 100) / 100;
     }
+    const parsedDate = parseTransactionDateInput(req.body?.date);
+    if (!parsedDate.ok) {
+      res.status(422).json({ detail: 'Invalid transaction date' });
+      return;
+    }
     const hasDesc = req.body?.description !== undefined;
     const nextDesc = hasDesc
       ? (req.body.description ? String(req.body.description).trim().slice(0, 255) || null : null)
@@ -879,12 +1288,13 @@ export function createApiRouter(): Router {
 
     const saved = await persistOrFail(res, () => {
       const expense = store.expenses.find(
-        (e) => e.id === id && e.user_id === req.currentUser!.user_id
+        (e) => e.id === id && e.user_id === req.currentUser!.user_id,
       );
       if (!expense) return null;
       if (nextCategory !== undefined) expense.category = nextCategory;
       if (nextAmount !== undefined) expense.amount = nextAmount;
       if (hasDesc) expense.description = nextDesc ?? null;
+      if (parsedDate.iso) expense.created_at = parsedDate.iso;
       return expense;
     });
     if (!saved.ok) return;
@@ -899,7 +1309,7 @@ export function createApiRouter(): Router {
     const id = Number(req.params.id);
     const saved = await persistOrFail(res, () => {
       const idx = store.expenses.findIndex(
-        (e) => e.id === id && e.user_id === req.currentUser!.user_id
+        (e) => e.id === id && e.user_id === req.currentUser!.user_id,
       );
       if (idx < 0) return false;
       store.expenses.splice(idx, 1);
@@ -914,8 +1324,53 @@ export function createApiRouter(): Router {
   });
 
   // =========================================================
-  // TRANSACTIONS (UNIFIED LEDGER)
+  // TRANSACTIONS (UNIFIED LEDGER + FULL CSV EXPORT)
   // =========================================================
+  router.get('/transactions/export.csv', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    const userId = req.currentUser!.user_id;
+    const month = typeof req.query.month === 'string' ? req.query.month : null;
+    const range = parseMonthRange(month);
+    const incomes = store.incomes.filter((i) => i.user_id === userId && isInDateRange(i.created_at, range));
+    const expenses = store.expenses.filter((e) => e.user_id === userId && isInDateRange(e.created_at, range));
+
+    const allRows = [
+      ...incomes.map((inc) => ({
+        date: inc.created_at.slice(0, 10),
+        type: 'Income',
+        category: inc.source || 'Income',
+        description: inc.note || '',
+        amount: inc.amount.toFixed(2),
+        created_at: inc.created_at,
+      })),
+      ...expenses.map((exp) => ({
+        date: exp.created_at.slice(0, 10),
+        type: 'Expense',
+        category: exp.category,
+        description: exp.description || '',
+        amount: exp.amount.toFixed(2),
+        created_at: exp.created_at,
+      })),
+    ].sort((a, b) => b.created_at.localeCompare(a.created_at));
+
+    const lines = [
+      'Date,Type,Category/Source,Description,Amount (INR)',
+      ...allRows.map((r) =>
+        [
+          escapeCsvCell(r.date),
+          escapeCsvCell(r.type),
+          escapeCsvCell(r.category),
+          escapeCsvCell(r.description),
+          escapeCsvCell(r.amount),
+        ].join(','),
+      ),
+    ];
+
+    const safeMonth = month && /^\d{4}-\d{2}$/.test(month) ? `-${month}` : '-all';
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="kuberix-transactions${safeMonth}.csv"`);
+    res.send(`\uFEFF${lines.join('\r\n')}\r\n`);
+  });
+
   router.get(['/transactions', '/transactions/'], requireAuth, (req: AuthenticatedRequest, res: Response) => {
     const userId = req.currentUser!.user_id;
     const range = parseMonthRange(typeof req.query.month === 'string' ? req.query.month : null);
@@ -1127,7 +1582,11 @@ export function createApiRouter(): Router {
     let totalExpenses = Number(clientCtx.total_expenses ?? body.total_expenses ?? 0);
     let topCat = String(clientCtx.top_category || 'discretionary');
     let topCatAmount = Number(clientCtx.top_category_amount || 0);
-    const overallLimit = Number(clientCtx.overall_budget_limit || 35000);
+    const userBudget = store.budgets.find((b) => b.user_id === userId);
+    const overallLimit =
+      userBudget && userBudget.overall_limit !== null
+        ? userBudget.overall_limit
+        : Number(clientCtx.overall_budget_limit ?? 0);
     let categoriesBreakdown: Record<string, number> = clientCtx.categories_breakdown || {};
 
     if (!isDemo && userId) {
@@ -1163,15 +1622,21 @@ export function createApiRouter(): Router {
       : [];
     const queryText = String(body.message || body.question || '').trim() || 'How can I improve my financial health?';
 
-    const result = await queryGeminiAdvisor(queryText, history, {
-      total_income: totalIncome,
-      total_expenses: totalExpenses,
-      top_category: topCat,
-      top_category_amount: topCatAmount,
-      overall_budget_limit: overallLimit,
-      categories_breakdown: categoriesBreakdown,
-    });
-
+    const abort = attachClientAbort(res);
+    const result = await queryGeminiAdvisor(
+      queryText,
+      history,
+      {
+        total_income: totalIncome,
+        total_expenses: totalExpenses,
+        top_category: topCat,
+        top_category_amount: topCatAmount,
+        overall_budget_limit: overallLimit,
+        categories_breakdown: categoriesBreakdown,
+      },
+      abort.signal,
+    );
+    if (abort.signal.aborted || res.writableEnded) return;
     res.json(result);
   };
 
@@ -1182,19 +1647,18 @@ export function createApiRouter(): Router {
   // IMPORTS (RECEIPT OCR & BANK STATEMENTS)
   // =========================================================
   router.post('/imports/scan-receipt', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
-    if (req.currentUser?.is_demo) {
-      res.status(401).json({ detail: 'Authentication required' });
-      return;
-    }
     const imageData = String(req.body?.image_data || '');
     if (imageData.length < 32 || imageData.length > 8_000_000) {
       res.status(400).json({ detail: 'Invalid receipt image payload' });
       return;
     }
+    const abort = attachClientAbort(res);
     try {
-      const result = await extractUpiOrReceipt(imageData);
+      const result = await extractUpiOrReceipt(imageData, abort.signal);
+      if (abort.signal.aborted || res.writableEnded) return;
       res.json(result);
     } catch (err) {
+      if (abort.signal.aborted || res.writableEnded) return;
       const msg = err instanceof Error ? err.message : 'Receipt scan failed';
       const statusCode = msg.includes('Invalid') || msg.includes('must be an image') ? 400 : 502;
       res.status(statusCode).json({ detail: statusCode === 502 ? `AI scanner unavailable: ${msg}` : msg });
@@ -1202,18 +1666,16 @@ export function createApiRouter(): Router {
   });
 
   router.post('/imports/parse-statement', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
-    if (req.currentUser?.is_demo) {
-      res.status(401).json({ detail: 'Authentication required' });
-      return;
-    }
     const fileName = String(req.body?.file_name || '').trim();
     const fileData = String(req.body?.file_data || '');
     if (!fileName || fileData.length < 20 || fileData.length > 14_000_000) {
       res.status(400).json({ detail: 'Invalid statement file payload' });
       return;
     }
+    const abort = attachClientAbort(res);
     try {
-      const result = await parseBankStatement(fileName, fileData);
+      const result = await parseBankStatement(fileName, fileData, abort.signal);
+      if (abort.signal.aborted || res.writableEnded) return;
       if (result.transactions.length === 0) {
         res.status(422).json({
           detail: 'No transactions could be extracted from this statement. Check the file format and try again.',
@@ -1222,6 +1684,7 @@ export function createApiRouter(): Router {
       }
       res.json(result);
     } catch (err) {
+      if (abort.signal.aborted || res.writableEnded) return;
       const msg = err instanceof Error ? err.message : 'Statement parse failed';
       const statusCode = msg.includes('Unsupported') || msg.includes('Invalid') ? 400 : 502;
       res.status(statusCode).json({ detail: statusCode === 502 ? `Statement parser failed: ${msg}` : msg });
@@ -1229,10 +1692,16 @@ export function createApiRouter(): Router {
   });
 
   router.post('/imports/commit', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
-    if (req.currentUser?.is_demo) {
-      res.status(401).json({ detail: 'Authentication required' });
-      return;
+    const idemScope = getIdempotencyScope(req, 'POST:/imports/commit');
+    if (idemScope) {
+      const cached = getIdempotentResponse(idemScope);
+      if (cached) {
+        res.setHeader('X-Idempotent-Replay', 'true');
+        res.status(cached.status).json(cached.body);
+        return;
+      }
     }
+
     const items = Array.isArray(req.body?.transactions) ? req.body.transactions : [];
     if (items.length === 0 || items.length > 200) {
       res.status(400).json({ detail: 'Provide between 1 and 200 transactions to import' });
@@ -1274,7 +1743,7 @@ export function createApiRouter(): Router {
           continue;
         }
 
-        const createdAt = normDate ? new Date(`${normDate}T00:00:00.000Z`).toISOString() : new Date().toISOString();
+        const createdAt = normDate ? new Date(`${normDate}T12:00:00.000Z`).toISOString() : new Date().toISOString();
         const dateKey = createdAt.slice(0, 10);
         const roundedAmt = Math.round(amount * 100) / 100;
         const amtCents = Math.round(roundedAmt * 100);
@@ -1318,7 +1787,7 @@ export function createApiRouter(): Router {
     });
     if (!saved.ok) return;
 
-    res.json({
+    const payload = {
       imported_count: saved.value.incomeCount + saved.value.expenseCount,
       income_count: saved.value.incomeCount,
       expense_count: saved.value.expenseCount,
@@ -1327,43 +1796,50 @@ export function createApiRouter(): Router {
       message: `Imported ${saved.value.incomeCount + saved.value.expenseCount} transactions${
         saved.value.skippedDuplicates ? ` (${saved.value.skippedDuplicates} duplicates skipped)` : ' successfully'
       }`,
-    });
+    };
+    if (idemScope) saveIdempotentResponse(idemScope, 200, payload);
+    res.json(payload);
   });
 
   // =========================================================
   // AUTO-TRACK NOTIFICATIONS
   // =========================================================
   router.post('/notifications/ingest', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
-    if (req.currentUser?.is_demo) {
-      res.status(401).json({ detail: 'Please sign in to your account to use Auto-Track Notifications' });
-      return;
-    }
     const text = String(req.body?.text || '').trim();
     if (text.length < 3 || text.length > 2500) {
       res.status(422).json({ detail: 'Notification text must be between 3 and 2500 characters' });
       return;
     }
     const rawTs = Number(req.body?.timestamp_ms);
-    const saved = await persistOrFail(res, () =>
-      processAndIngestNotification(
+    const dryRun = parseStrictBoolean(req.body?.dry_run);
+    const pkg = String(req.body?.package_name || 'unknown').slice(0, 150);
+    const appName = String(req.body?.app_name || '').slice(0, 100);
+    const title = String(req.body?.title || '').slice(0, 255);
+    const eventTs = Number.isFinite(rawTs) ? rawTs : Date.now();
+
+    if (dryRun) {
+      const preview = processAndIngestNotification(
         store,
         req.currentUser!.user_id,
-        String(req.body?.package_name || 'unknown').slice(0, 150),
-        String(req.body?.app_name || '').slice(0, 100),
-        String(req.body?.title || '').slice(0, 255),
+        pkg,
+        appName,
+        title,
         text,
-        Number.isFinite(rawTs) ? rawTs : Date.now(),
-      ),
+        eventTs,
+        { dryRun: true },
+      );
+      res.json(preview);
+      return;
+    }
+
+    const saved = await persistOrFail(res, () =>
+      processAndIngestNotification(store, req.currentUser!.user_id, pkg, appName, title, text, eventTs),
     );
     if (!saved.ok) return;
     res.json(saved.value);
   });
 
   router.get('/notifications/logs', requireAuth, (req: AuthenticatedRequest, res: Response) => {
-    if (req.currentUser?.is_demo) {
-      res.status(401).json({ detail: 'Please sign in to your account to use Auto-Track Notifications' });
-      return;
-    }
     const userId = req.currentUser!.user_id;
     const rawLimit = Number(req.query.limit || 30);
     const safeLimit = Math.max(1, Math.min(Number.isFinite(rawLimit) ? rawLimit : 30, 100));
@@ -1381,7 +1857,7 @@ export function createApiRouter(): Router {
         source_kind: row.source_kind,
         title: row.title,
         raw_text: row.raw_text,
-        utr_ref: row.utr_ref,
+        utr_ref: maskUtrForDisplay(row.utr_ref),
         tx_type: row.tx_type,
         amount: row.amount,
         category: row.category,
@@ -1400,10 +1876,6 @@ export function createApiRouter(): Router {
   });
 
   router.delete('/notifications/logs/:captureId', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
-    if (req.currentUser?.is_demo) {
-      res.status(401).json({ detail: 'Please sign in to your account to use Auto-Track Notifications' });
-      return;
-    }
     const userId = req.currentUser!.user_id;
     const captureId = Number(req.params.captureId);
     const saved = await persistOrFail(res, () => {
@@ -1427,7 +1899,7 @@ export function createApiRouter(): Router {
           }
         }
         store.notifications = store.notifications.filter(
-          (n) => !(n.user_id === userId && n.linked_capture_id === row.id)
+          (n) => !(n.user_id === userId && n.linked_capture_id === row.id),
         );
       }
 
@@ -1454,10 +1926,20 @@ export function createApiRouter(): Router {
     const items = store.holdings
       .filter((h) => h.user_id === req.currentUser!.user_id)
       .sort((a, b) => b.created_at.localeCompare(a.created_at));
-    res.json(paginateItems(items, req).slice);
+    sendPaginatedList(req, res, items);
   });
 
   router.post(['/holdings', '/holdings/'], requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+    const idemScope = getIdempotencyScope(req, 'POST:/holdings');
+    if (idemScope) {
+      const cached = getIdempotentResponse(idemScope);
+      if (cached) {
+        res.setHeader('X-Idempotent-Replay', 'true');
+        res.status(cached.status).json(cached.body);
+        return;
+      }
+    }
+
     const userId = req.currentUser!.user_id;
     const symbol = String(req.body?.asset_symbol || '').trim().toUpperCase().slice(0, 50);
     const name = String(req.body?.asset_name || '').trim().slice(0, 150);
@@ -1503,6 +1985,7 @@ export function createApiRouter(): Router {
       res.status(409).json({ detail: saved.value.conflict });
       return;
     }
+    if (idemScope) saveIdempotentResponse(idemScope, 201, saved.value.record);
     res.status(201).json(saved.value.record);
   });
 
@@ -1531,7 +2014,7 @@ export function createApiRouter(): Router {
 
     const saved = await persistOrFail(res, () => {
       const existing = store.holdings.find(
-        (h) => h.id === id && h.user_id === req.currentUser!.user_id
+        (h) => h.id === id && h.user_id === req.currentUser!.user_id,
       );
       if (!existing) return null;
       if (nextQ !== undefined) existing.quantity = nextQ;
@@ -1551,7 +2034,7 @@ export function createApiRouter(): Router {
     const id = Number(req.params.id);
     const saved = await persistOrFail(res, () => {
       const idx = store.holdings.findIndex(
-        (h) => h.id === id && h.user_id === req.currentUser!.user_id
+        (h) => h.id === id && h.user_id === req.currentUser!.user_id,
       );
       if (idx < 0) return false;
       store.holdings.splice(idx, 1);
@@ -1569,14 +2052,26 @@ export function createApiRouter(): Router {
     const items = store.watchlist
       .filter((w) => w.user_id === req.currentUser!.user_id)
       .sort((a, b) => b.created_at.localeCompare(a.created_at));
-    res.json(paginateItems(items, req).slice);
+    sendPaginatedList(req, res, items);
   });
 
   router.post(['/watchlist', '/watchlist/'], requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+    const idemScope = getIdempotencyScope(req, 'POST:/watchlist');
+    if (idemScope) {
+      const cached = getIdempotentResponse(idemScope);
+      if (cached) {
+        res.setHeader('X-Idempotent-Replay', 'true');
+        res.status(cached.status).json(cached.body);
+        return;
+      }
+    }
+
     const userId = req.currentUser!.user_id;
     const assetName = String(req.body?.asset_name || '').trim().slice(0, 100);
     const assetType = String(req.body?.asset_type || '').trim().slice(0, 50);
-    const assetSymbol = req.body?.asset_symbol ? String(req.body.asset_symbol).trim().slice(0, 50) || null : null;
+    const assetSymbol = req.body?.asset_symbol
+      ? String(req.body.asset_symbol).trim().toUpperCase().slice(0, 50) || null
+      : null;
     if (!assetName) {
       res.status(400).json({ detail: 'Asset name is required' });
       return;
@@ -1605,14 +2100,16 @@ export function createApiRouter(): Router {
       res.status(400).json({ detail: saved.value.conflict });
       return;
     }
-    res.json({ message: 'Asset added to watchlist', item: saved.value.item });
+    const payload = { message: 'Asset added to watchlist', item: saved.value.item };
+    if (idemScope) saveIdempotentResponse(idemScope, 200, payload);
+    res.json(payload);
   });
 
   router.delete('/watchlist/:id', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
     const id = Number(req.params.id);
     const saved = await persistOrFail(res, () => {
       const idx = store.watchlist.findIndex(
-        (w) => w.id === id && w.user_id === req.currentUser!.user_id
+        (w) => w.id === id && w.user_id === req.currentUser!.user_id,
       );
       if (idx < 0) return false;
       store.watchlist.splice(idx, 1);
@@ -1635,7 +2132,7 @@ export function createApiRouter(): Router {
       res.json([]);
       return;
     }
-    const controller = new AbortController();
+    const controller = attachClientAbort(res);
     const timer = setTimeout(() => controller.abort(), 8000);
     try {
       const url = `https://query1.finance.yahoo.com/v1/finance/search?q=${encodeURIComponent(q)}&quotesCount=20&newsCount=0`;
@@ -1647,7 +2144,9 @@ export function createApiRouter(): Router {
         signal: controller.signal,
       });
       if (!resp.ok) {
-        res.status(502).json({ detail: `Live market search temporarily unavailable (HTTP ${resp.status})` });
+        if (!res.writableEnded) {
+          res.status(502).json({ detail: `Live market search temporarily unavailable (HTTP ${resp.status})` });
+        }
         return;
       }
       const data = (await resp.json()) as {
@@ -1656,19 +2155,22 @@ export function createApiRouter(): Router {
       const results = (data.quotes || [])
         .filter((item) => item.symbol)
         .map((item) => ({
-          symbol: item.symbol!,
+          symbol: item.symbol!.trim().toUpperCase(),
           name: item.longname || item.shortname || item.symbol!,
           type: item.quoteType || '',
           exchange: item.exchange || '',
         }));
       const indian = results.filter(
         (r) =>
-          r.symbol.toUpperCase().endsWith('.NS') ||
-          r.symbol.toUpperCase().endsWith('.BO') ||
-          ['NSI', 'NSE', 'BSE', 'BOM'].includes(r.exchange.toUpperCase())
+          r.symbol.endsWith('.NS') ||
+          r.symbol.endsWith('.BO') ||
+          ['NSI', 'NSE', 'BSE', 'BOM'].includes(r.exchange.toUpperCase()),
       );
-      res.json((indian.length > 0 ? indian : results).slice(0, 10));
+      if (!res.writableEnded) {
+        res.json((indian.length > 0 ? indian : results).slice(0, 10));
+      }
     } catch (err) {
+      if (res.writableEnded) return;
       const timedOut = err instanceof Error && err.name === 'AbortError';
       res.status(timedOut ? 504 : 502).json({
         detail: timedOut ? 'Market search timed out. Please try again.' : 'Unable to reach market search provider',
@@ -1684,7 +2186,7 @@ export function createApiRouter(): Router {
       res.status(400).json({ detail: 'Valid ticker symbol is required' });
       return;
     }
-    const controller = new AbortController();
+    const controller = attachClientAbort(res);
     const timer = setTimeout(() => controller.abort(), 8000);
     try {
       const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}?range=5d&interval=1d`;
@@ -1696,20 +2198,24 @@ export function createApiRouter(): Router {
         signal: controller.signal,
       });
       if (!resp.ok) {
-        if (resp.status === 404) {
-          res.status(404).json({ detail: `Symbol "${symbol}" not found` });
-          return;
+        if (!res.writableEnded) {
+          if (resp.status === 404) {
+            res.status(404).json({ detail: `Symbol "${symbol}" not found` });
+          } else {
+            res.status(502).json({
+              detail: `Live market quote service temporarily unavailable (HTTP ${resp.status})`,
+            });
+          }
         }
-        res.status(502).json({
-          detail: `Live market quote service temporarily unavailable (HTTP ${resp.status})`,
-        });
         return;
       }
       const json = (await resp.json()) as {
         chart?: {
           result?: Array<{
             meta?: {
+              symbol?: string;
               regularMarketPrice?: number;
+              regularMarketTime?: number;
               chartPreviousClose?: number;
               regularMarketDayHigh?: number;
               regularMarketDayLow?: number;
@@ -1726,40 +2232,51 @@ export function createApiRouter(): Router {
       };
       const meta = json.chart?.result?.[0]?.meta;
       if (!meta || typeof meta.regularMarketPrice !== 'number') {
-        res.status(404).json({ detail: `No quote returned for "${symbol}"` });
+        if (!res.writableEnded) {
+          res.status(404).json({ detail: `No quote returned for "${symbol}"` });
+        }
         return;
       }
       const price = Math.round(meta.regularMarketPrice * 100) / 100;
       const prev = typeof meta.chartPreviousClose === 'number' ? Math.round(meta.chartPreviousClose * 100) / 100 : price;
       const change = Math.round((price - prev) * 100) / 100;
       const changePct = prev !== 0 ? Math.round((change / prev) * 10000) / 100 : 0;
+      const marketTimeIso =
+        typeof meta.regularMarketTime === 'number' && Number.isFinite(meta.regularMarketTime) && meta.regularMarketTime > 0
+          ? new Date(meta.regularMarketTime * 1000).toISOString()
+          : null;
 
-      res.json({
-        symbol,
-        name: meta.longName || meta.shortName || symbol,
-        price,
-        previous_close: prev,
-        change,
-        change_percent: changePct,
-        open: meta.regularMarketOpen ?? null,
-        high: meta.regularMarketDayHigh ?? null,
-        low: meta.regularMarketDayLow ?? null,
-        fifty_two_week_high: meta.fiftyTwoWeekHigh ?? null,
-        fifty_two_week_low: meta.fiftyTwoWeekLow ?? null,
-        market_cap: null,
-        pe_ratio: null,
-        sector: null,
-        industry: null,
-        website: null,
-        business_summary: null,
-        employees: null,
-        country: null,
-        city: null,
-        currency: meta.currency || 'INR',
-        exchange: meta.exchangeName || '',
-        fetched_at: new Date().toISOString(),
-      });
+      if (!res.writableEnded) {
+        res.json({
+          symbol: (meta.symbol || symbol).trim().toUpperCase(),
+          requested_symbol: symbol,
+          name: meta.longName || meta.shortName || symbol,
+          price,
+          previous_close: prev,
+          change,
+          change_percent: changePct,
+          open: meta.regularMarketOpen ?? null,
+          high: meta.regularMarketDayHigh ?? null,
+          low: meta.regularMarketDayLow ?? null,
+          fifty_two_week_high: meta.fiftyTwoWeekHigh ?? null,
+          fifty_two_week_low: meta.fiftyTwoWeekLow ?? null,
+          market_cap: null,
+          pe_ratio: null,
+          sector: null,
+          industry: null,
+          website: null,
+          business_summary: null,
+          employees: null,
+          country: null,
+          city: null,
+          currency: meta.currency || 'INR',
+          exchange: meta.exchangeName || '',
+          market_time: marketTimeIso,
+          fetched_at: new Date().toISOString(),
+        });
+      }
     } catch (err) {
+      if (res.writableEnded) return;
       const timedOut = err instanceof Error && err.name === 'AbortError';
       res.status(timedOut ? 504 : 502).json({
         detail: timedOut ? 'Live market provider timed out' : 'Unable to reach live market provider',

@@ -10,29 +10,30 @@
     <meta name="apple-mobile-web-app-title" content="Kuberix" />
     <link rel="manifest" href="/manifest.json" />
     <link rel="icon" type="image/svg+xml" href="/logo.svg" />
-    <link rel="apple-touch-icon" href="/logo.svg" />
-    <link rel="preconnect" href="https://fonts.googleapis.com">
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+    <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png" />
+    <link rel="apple-touch-icon" sizes="192x192" href="/icon-192.png" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500&display=swap"
+      rel="stylesheet"
+    />
     <link rel="canonical" href="https://smartbudget-ai-c8sf.onrender.com/" />
     <title>Kuberix — SmartBudget AI</title>
-    <meta name="description" content="Intelligent personal finance, automated UPI ledger, receipt scanner, and AI financial advisor." />
+    <meta
+      name="description"
+      content="Intelligent personal finance, automated UPI ledger, receipt scanner, and AI financial advisor."
+    />
     <meta property="og:type" content="website" />
     <meta property="og:url" content="https://smartbudget-ai-c8sf.onrender.com/" />
     <meta property="og:title" content="Kuberix — SmartBudget AI" />
-    <meta property="og:description" content="Intelligent personal finance, automated UPI ledger, receipt scanner, and AI financial advisor." />
+    <meta
+      property="og:description"
+      content="Intelligent personal finance, automated UPI ledger, receipt scanner, and AI financial advisor."
+    />
   </head>
   <body>
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
-    <script>
-      if ('serviceWorker' in navigator) {
-        window.addEventListener('load', () => {
-          navigator.serviceWorker.register('/sw.js').catch((err) => {
-            console.log('ServiceWorker registration failed: ', err);
-          });
-        });
-      }
-    </script>
   </body>
 </html>

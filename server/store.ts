@@ -9,6 +9,8 @@ export interface UserRecord {
   name: string;
   email: string | null;
   phone: string | null;
+  email_verified?: boolean;
+  pending_email?: string | null;
   password_hash: string;
   profile_photo: string | null;
   token_version?: number;
@@ -86,6 +88,26 @@ export interface PasswordResetOtpRecord {
   created_at: string;
 }
 
+export interface EmailVerificationOtpRecord {
+  id: number;
+  user_id: string;
+  email: string;
+  otp_hash: string;
+  attempts: number;
+  used: boolean;
+  expires_at: string;
+  created_at: string;
+}
+
+export interface UserBudgetRecord {
+  id: number;
+  user_id: string;
+  overall_limit: number | null;
+  category_limits: Record<string, number | null>;
+  custom_categories: string[];
+  updated_at: string;
+}
+
 export interface StoreSnapshot {
   users: UserRecord[];
   incomes: IncomeRecord[];
@@ -94,6 +116,8 @@ export interface StoreSnapshot {
   holdings: HoldingRecord[];
   notifications: CapturedNotificationRecord[];
   passwordResetOtps: PasswordResetOtpRecord[];
+  emailVerificationOtps: EmailVerificationOtpRecord[];
+  budgets: UserBudgetRecord[];
   nextIds: {
     user: number;
     income: number;
@@ -102,7 +126,42 @@ export interface StoreSnapshot {
     holding: number;
     notification: number;
     otp: number;
+    emailOtp: number;
+    budget: number;
   };
+}
+
+interface IdempotencyEntry {
+  status: number;
+  body: unknown;
+  expiresAt: number;
+}
+
+const idempotencyCache = new Map<string, IdempotencyEntry>();
+
+export function getIdempotentResponse(scopeKey: string): { status: number; body: unknown } | null {
+  const entry = idempotencyCache.get(scopeKey);
+  if (!entry) return null;
+  if (Date.now() > entry.expiresAt) {
+    idempotencyCache.delete(scopeKey);
+    return null;
+  }
+  return { status: entry.status, body: entry.body };
+}
+
+export function saveIdempotentResponse(
+  scopeKey: string,
+  status: number,
+  body: unknown,
+  ttlMs = 24 * 60 * 60 * 1000,
+): void {
+  if (idempotencyCache.size > 5000) {
+    const now = Date.now();
+    for (const [k, v] of idempotencyCache.entries()) {
+      if (now > v.expiresAt) idempotencyCache.delete(k);
+    }
+  }
+  idempotencyCache.set(scopeKey, { status, body, expiresAt: Date.now() + ttlMs });
 }
 
 export class InMemoryStore {
@@ -113,6 +172,8 @@ export class InMemoryStore {
   holdings: HoldingRecord[] = [];
   notifications: CapturedNotificationRecord[] = [];
   passwordResetOtps: PasswordResetOtpRecord[] = [];
+  emailVerificationOtps: EmailVerificationOtpRecord[] = [];
+  budgets: UserBudgetRecord[] = [];
 
   private nextIds = {
     user: 1,
@@ -122,6 +183,8 @@ export class InMemoryStore {
     holding: 1,
     notification: 1,
     otp: 1,
+    emailOtp: 1,
+    budget: 1,
   };
 
   nextId(kind: keyof InMemoryStore['nextIds']): number {
@@ -139,6 +202,8 @@ export class InMemoryStore {
       holdings: this.holdings,
       notifications: this.notifications,
       passwordResetOtps: this.passwordResetOtps,
+      emailVerificationOtps: this.emailVerificationOtps,
+      budgets: this.budgets,
       nextIds: { ...this.nextIds },
     };
   }
@@ -154,6 +219,8 @@ export class InMemoryStore {
       holding: Math.max(this.nextIds.holding, maxOf(this.holdings)),
       notification: Math.max(this.nextIds.notification, maxOf(this.notifications)),
       otp: Math.max(this.nextIds.otp, maxOf(this.passwordResetOtps)),
+      emailOtp: Math.max(this.nextIds.emailOtp, maxOf(this.emailVerificationOtps)),
+      budget: Math.max(this.nextIds.budget, maxOf(this.budgets)),
     };
   }
 
@@ -165,6 +232,8 @@ export class InMemoryStore {
     if (Array.isArray(data.holdings)) this.holdings = data.holdings;
     if (Array.isArray(data.notifications)) this.notifications = data.notifications;
     if (Array.isArray(data.passwordResetOtps)) this.passwordResetOtps = data.passwordResetOtps;
+    if (Array.isArray(data.emailVerificationOtps)) this.emailVerificationOtps = data.emailVerificationOtps;
+    if (Array.isArray(data.budgets)) this.budgets = data.budgets;
     if (data.nextIds && typeof data.nextIds === 'object') {
       (Object.keys(this.nextIds) as Array<keyof InMemoryStore['nextIds']>).forEach((key) => {
         const value = (data.nextIds as Record<string, unknown>)[key];
@@ -184,7 +253,10 @@ export class InMemoryStore {
     this.holdings = [];
     this.notifications = [];
     this.passwordResetOtps = [];
+    this.emailVerificationOtps = [];
+    this.budgets = [];
     lastSyncedRows.clear();
+    idempotencyCache.clear();
     this.nextIds = {
       user: 1,
       income: 1,
@@ -193,19 +265,24 @@ export class InMemoryStore {
       holding: 1,
       notification: 1,
       otp: 1,
+      emailOtp: 1,
+      budget: 1,
     };
   }
 }
 
 export const store = new InMemoryStore();
 
-export function toPublicUser(user: UserRecord) {
+export function toPublicUser(user: UserRecord, opts: { includePhoto?: boolean } = {}) {
   return {
     user_id: user.user_id,
     name: user.name,
     email: user.email,
     phone: user.phone,
-    profile_photo: user.profile_photo,
+    email_verified: Boolean(user.email_verified),
+    pending_email: user.pending_email ?? null,
+    has_profile_photo: Boolean(user.profile_photo),
+    ...(opts.includePhoto ? { profile_photo: user.profile_photo } : {}),
     created_at: user.created_at,
   };
 }
@@ -242,15 +319,22 @@ export interface StoreStatus {
   transactions: number;
 }
 
+interface RowSyncMeta {
+  digest: string;
+  photoRef?: string | null;
+}
+
 let dbPool: Pool | null = null;
 let dataFilePath: string | null = null;
+let lastKnownFileMtimeMs: number | null = null;
 let persistenceMode: 'tidb' | 'file' | 'memory' = 'memory';
 let persistenceReason = 'in-memory store';
 let lastSavedFileJson: string | null = null;
 let initialized = false;
+let initPromise: Promise<void> | null = null;
 let flushMutex: Promise<void> = Promise.resolve();
 let mutationMutex: Promise<void> = Promise.resolve();
-let lastSyncedRows = new Map<string, Map<number, string>>();
+let lastSyncedRows = new Map<string, Map<number, RowSyncMeta>>();
 
 function cloneStoreSnapshot(snap: StoreSnapshot = store.snapshot()): StoreSnapshot {
   return {
@@ -261,6 +345,12 @@ function cloneStoreSnapshot(snap: StoreSnapshot = store.snapshot()): StoreSnapsh
     holdings: snap.holdings.map((h) => ({ ...h })),
     notifications: snap.notifications.map((n) => ({ ...n })),
     passwordResetOtps: snap.passwordResetOtps.map((o) => ({ ...o })),
+    emailVerificationOtps: snap.emailVerificationOtps.map((o) => ({ ...o })),
+    budgets: snap.budgets.map((b) => ({
+      ...b,
+      category_limits: { ...b.category_limits },
+      custom_categories: [...b.custom_categories],
+    })),
     nextIds: { ...snap.nextIds },
   };
 }
@@ -271,14 +361,22 @@ function pruneStaleStoreRecords(): void {
     const expMs = new Date(o.expires_at).getTime();
     return (!o.used && expMs > cutoffOtpMs) || new Date(o.created_at).getTime() > cutoffOtpMs;
   });
+  store.emailVerificationOtps = store.emailVerificationOtps.filter((o) => {
+    const expMs = new Date(o.expires_at).getTime();
+    return (!o.used && expMs > cutoffOtpMs) || new Date(o.created_at).getTime() > cutoffOtpMs;
+  });
 
+  const cutoffIgnoredMs = Date.now() - 7 * 24 * 60 * 60 * 1000;
   const cutoffNotifMs = Date.now() - 90 * 24 * 60 * 60 * 1000;
   const perUserCounts = new Map<string, number>();
   const kept: CapturedNotificationRecord[] = [];
   const desc = [...store.notifications].sort((a, b) => b.id - a.id);
   for (const row of desc) {
     const recMs = new Date(row.received_at).getTime();
-    if (!Number.isNaN(recMs) && recMs < cutoffNotifMs) continue;
+    if (!Number.isNaN(recMs)) {
+      if (row.status === 'ignored' && recMs < cutoffIgnoredMs) continue;
+      if (recMs < cutoffNotifMs) continue;
+    }
     const count = perUserCounts.get(row.user_id) || 0;
     if (count >= 300) continue;
     perUserCounts.set(row.user_id, count + 1);
@@ -297,6 +395,8 @@ export function deleteUserRecords(userId: string): void {
   store.holdings = store.holdings.filter((h) => h.user_id !== userId);
   store.notifications = store.notifications.filter((n) => n.user_id !== userId);
   store.passwordResetOtps = store.passwordResetOtps.filter((o) => o.user_id !== userId);
+  store.emailVerificationOtps = store.emailVerificationOtps.filter((o) => o.user_id !== userId);
+  store.budgets = store.budgets.filter((b) => b.user_id !== userId);
 }
 
 function toMysqlDatetime(iso: string | null | undefined): string {
@@ -314,7 +414,7 @@ function fromMysqlDatetime(val: unknown): string {
   return Number.isNaN(parsed.getTime()) ? new Date().toISOString() : parsed.toISOString();
 }
 
-function parseMysqlUrl(rawUrl: string): {
+export function parseMysqlUrl(rawUrl: string): {
   host: string;
   port: number;
   user: string;
@@ -335,7 +435,12 @@ function parseMysqlUrl(rawUrl: string): {
   const sslMode = (parsed.searchParams.get('ssl-mode') || parsed.searchParams.get('ssl_mode') || '').toLowerCase();
   const qCa = (parsed.searchParams.get('ssl_ca') || '').trim();
   if (qCa && fs.existsSync(qCa)) caPath = qCa;
-  if (sslMode && ['disabled', 'false', '0', 'no'].includes(sslMode)) needsTls = false;
+  if (sslMode && ['disabled', 'false', '0', 'no'].includes(sslMode)) {
+    if (process.env.NODE_ENV === 'production' && process.env.ALLOW_INSECURE_DB_TLS !== '1') {
+      throw new Error('Refusing disabled MySQL/TiDB TLS (ssl-mode=disabled) in production.');
+    }
+    needsTls = false;
+  }
 
   let ssl: mysql.SslOptions | undefined;
   if (needsTls || caPath) {
@@ -366,6 +471,8 @@ const CREATE_TABLE_STATEMENTS = [
     name VARCHAR(100) NOT NULL,
     email VARCHAR(150) UNIQUE NULL,
     phone VARCHAR(20) UNIQUE NULL,
+    email_verified TINYINT(1) NOT NULL DEFAULT 0,
+    pending_email VARCHAR(150) NULL,
     password_hash VARCHAR(255) NOT NULL,
     profile_photo MEDIUMTEXT NULL,
     token_version INT NOT NULL DEFAULT 1,
@@ -442,9 +549,61 @@ const CREATE_TABLE_STATEMENTS = [
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
     INDEX idx_otp_user (user_id)
   )`,
+  `CREATE TABLE IF NOT EXISTS email_verification_otps (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    user_id VARCHAR(20) NOT NULL,
+    email VARCHAR(150) NOT NULL,
+    otp_hash VARCHAR(64) NOT NULL,
+    attempts INT NOT NULL DEFAULT 0,
+    used TINYINT(1) NOT NULL DEFAULT 0,
+    expires_at DATETIME NOT NULL,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    INDEX idx_email_otp_user (user_id)
+  )`,
+  `CREATE TABLE IF NOT EXISTS user_budgets (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    user_id VARCHAR(20) NOT NULL UNIQUE,
+    overall_limit DOUBLE NULL,
+    category_limits_json TEXT NOT NULL,
+    custom_categories_json TEXT NOT NULL,
+    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+  )`,
 ];
 
-function buildSnapshotHashes(snap: Pick<StoreSnapshot, 'users' | 'incomes' | 'expenses' | 'watchlist' | 'holdings' | 'notifications' | 'passwordResetOtps'>): Map<string, Map<number, string>> {
+function computeRowSyncMeta(tableName: string, row: Record<string, unknown>): RowSyncMeta {
+  if (tableName === 'users') {
+    const u = row as unknown as UserRecord;
+    const metaDigest = JSON.stringify({
+      id: u.id,
+      user_id: u.user_id,
+      name: u.name,
+      email: u.email,
+      phone: u.phone,
+      email_verified: Boolean(u.email_verified),
+      pending_email: u.pending_email ?? null,
+      password_hash: u.password_hash,
+      token_version: u.token_version ?? 1,
+      created_at: u.created_at,
+    });
+    return { digest: metaDigest, photoRef: u.profile_photo };
+  }
+  return { digest: JSON.stringify(row) };
+}
+
+function buildSnapshotHashes(
+  snap: Pick<
+    StoreSnapshot,
+    | 'users'
+    | 'incomes'
+    | 'expenses'
+    | 'watchlist'
+    | 'holdings'
+    | 'notifications'
+    | 'passwordResetOtps'
+    | 'emailVerificationOtps'
+    | 'budgets'
+  >,
+): Map<string, Map<number, RowSyncMeta>> {
   const tables: Array<[string, Array<{ id: number }>]> = [
     ['users', snap.users],
     ['incomes', snap.incomes],
@@ -453,19 +612,34 @@ function buildSnapshotHashes(snap: Pick<StoreSnapshot, 'users' | 'incomes' | 'ex
     ['holdings', snap.holdings],
     ['captured_notifications', snap.notifications],
     ['password_reset_otps', snap.passwordResetOtps],
+    ['email_verification_otps', snap.emailVerificationOtps],
+    ['user_budgets', snap.budgets],
   ];
-  const next = new Map<string, Map<number, string>>();
+  const next = new Map<string, Map<number, RowSyncMeta>>();
   for (const [name, rows] of tables) {
-    const map = new Map<number, string>();
+    const map = new Map<number, RowSyncMeta>();
     for (const r of rows) {
-      map.set(r.id, JSON.stringify(r));
+      map.set(r.id, computeRowSyncMeta(name, r as unknown as Record<string, unknown>));
     }
     next.set(name, map);
   }
   return next;
 }
 
-function recordSnapshotHashes(snap: Pick<StoreSnapshot, 'users' | 'incomes' | 'expenses' | 'watchlist' | 'holdings' | 'notifications' | 'passwordResetOtps'> = store): void {
+function recordSnapshotHashes(
+  snap: Pick<
+    StoreSnapshot,
+    | 'users'
+    | 'incomes'
+    | 'expenses'
+    | 'watchlist'
+    | 'holdings'
+    | 'notifications'
+    | 'passwordResetOtps'
+    | 'emailVerificationOtps'
+    | 'budgets'
+  > = store,
+): void {
   lastSyncedRows = buildSnapshotHashes(snap);
 }
 
@@ -477,6 +651,8 @@ async function loadFromMysql(pool: Pool): Promise<void> {
   const [holdRows] = await pool.query<RowDataPacket[]>('SELECT * FROM holdings ORDER BY id ASC');
   const [notifRows] = await pool.query<RowDataPacket[]>('SELECT * FROM captured_notifications ORDER BY id ASC');
   const [otpRows] = await pool.query<RowDataPacket[]>('SELECT * FROM password_reset_otps ORDER BY id ASC');
+  const [emailOtpRows] = await pool.query<RowDataPacket[]>('SELECT * FROM email_verification_otps ORDER BY id ASC');
+  const [budgetRows] = await pool.query<RowDataPacket[]>('SELECT * FROM user_budgets ORDER BY id ASC');
 
   store.restore({
     users: userRows.map((r) => ({
@@ -485,6 +661,8 @@ async function loadFromMysql(pool: Pool): Promise<void> {
       name: String(r.name),
       email: r.email ? String(r.email) : null,
       phone: r.phone ? String(r.phone) : null,
+      email_verified: Boolean(r.email_verified),
+      pending_email: r.pending_email ? String(r.pending_email) : null,
       password_hash: String(r.password_hash),
       profile_photo: r.profile_photo ? String(r.profile_photo) : null,
       token_version: r.token_version !== undefined && r.token_version !== null ? Number(r.token_version) : 1,
@@ -556,6 +734,39 @@ async function loadFromMysql(pool: Pool): Promise<void> {
       expires_at: fromMysqlDatetime(r.expires_at),
       created_at: fromMysqlDatetime(r.created_at),
     })),
+    emailVerificationOtps: emailOtpRows.map((r) => ({
+      id: Number(r.id),
+      user_id: String(r.user_id),
+      email: String(r.email),
+      otp_hash: String(r.otp_hash),
+      attempts: Number(r.attempts || 0),
+      used: Boolean(r.used),
+      expires_at: fromMysqlDatetime(r.expires_at),
+      created_at: fromMysqlDatetime(r.created_at),
+    })),
+    budgets: budgetRows.map((r) => {
+      let categoryLimits: Record<string, number | null> = {};
+      let customCategories: string[] = [];
+      try {
+        categoryLimits = JSON.parse(String(r.category_limits_json || '{}')) as Record<string, number | null>;
+      } catch {
+        categoryLimits = {};
+      }
+      try {
+        const parsedCats = JSON.parse(String(r.custom_categories_json || '[]'));
+        if (Array.isArray(parsedCats)) customCategories = parsedCats.map((c) => String(c));
+      } catch {
+        customCategories = [];
+      }
+      return {
+        id: Number(r.id),
+        user_id: String(r.user_id),
+        overall_limit: r.overall_limit === null || r.overall_limit === undefined ? null : Number(r.overall_limit),
+        category_limits: categoryLimits,
+        custom_categories: customCategories,
+        updated_at: fromMysqlDatetime(r.updated_at),
+      };
+    }),
   });
   recordSnapshotHashes();
 }
@@ -564,10 +775,16 @@ async function syncTableDiff<T extends { id: number }>(
   conn: mysql.PoolConnection,
   tableName: string,
   rows: T[],
-  upsertSql: string,
-  toParams: (row: T) => unknown[],
+  ops: {
+    insertSql: string;
+    insertParams: (row: T) => unknown[];
+    updateSql: string;
+    updateParams: (row: T) => unknown[];
+    updateWithPhotoSql?: string;
+    updateWithPhotoParams?: (row: T) => unknown[];
+  },
 ): Promise<boolean> {
-  const prev = lastSyncedRows.get(tableName) || new Map<number, string>();
+  const prev = lastSyncedRows.get(tableName) || new Map<number, RowSyncMeta>();
   const currentIds = new Set(rows.map((r) => r.id));
   const deletedIds: number[] = [];
   for (const prevId of prev.keys()) {
@@ -582,10 +799,22 @@ async function syncTableDiff<T extends { id: number }>(
   }
 
   for (const row of rows) {
-    const serialized = JSON.stringify(row);
-    if (prev.get(row.id) !== serialized) {
-      await conn.query(upsertSql, toParams(row));
+    const nextMeta = computeRowSyncMeta(tableName, row as unknown as Record<string, unknown>);
+    const prevMeta = prev.get(row.id);
+    if (!prevMeta) {
+      // Explicit INSERT (never ON DUPLICATE KEY UPDATE) prevents silently overwriting another instance's row on ID collision
+      await conn.query(ops.insertSql, ops.insertParams(row));
       changed = true;
+    } else {
+      const metaChanged = prevMeta.digest !== nextMeta.digest;
+      const photoChanged = tableName === 'users' && prevMeta.photoRef !== nextMeta.photoRef;
+      if (photoChanged && ops.updateWithPhotoSql && ops.updateWithPhotoParams) {
+        await conn.query(ops.updateWithPhotoSql, ops.updateWithPhotoParams(row));
+        changed = true;
+      } else if (metaChanged) {
+        await conn.query(ops.updateSql, ops.updateParams(row));
+        changed = true;
+      }
     }
   }
   return changed;
@@ -594,67 +823,77 @@ async function syncTableDiff<T extends { id: number }>(
 async function syncStoreToMysql(frozen: StoreSnapshot): Promise<boolean> {
   if (!dbPool) return false;
   const conn = await dbPool.getConnection();
+  let commitStarted = false;
   try {
     await conn.beginTransaction();
-    await syncTableDiff(
-      conn,
-      'users',
-      frozen.users,
-      `INSERT INTO users (id, user_id, name, email, phone, password_hash, profile_photo, token_version, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-       ON DUPLICATE KEY UPDATE
-         name=VALUES(name), email=VALUES(email), phone=VALUES(phone),
-         password_hash=VALUES(password_hash), profile_photo=VALUES(profile_photo),
-         token_version=VALUES(token_version)`,
-      (u) => [
+    await syncTableDiff(conn, 'users', frozen.users, {
+      insertSql: `INSERT INTO users (id, user_id, name, email, phone, email_verified, pending_email, password_hash, profile_photo, token_version, created_at)
+                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      insertParams: (u) => [
         u.id,
         u.user_id,
         u.name,
         u.email,
         u.phone,
+        u.email_verified ? 1 : 0,
+        u.pending_email ?? null,
         u.password_hash,
         u.profile_photo,
         u.token_version ?? 1,
         toMysqlDatetime(u.created_at),
       ],
-    );
-    await syncTableDiff(
-      conn,
-      'incomes',
-      frozen.incomes,
-      `INSERT INTO incomes (id, user_id, amount, source, note, created_at)
-       VALUES (?, ?, ?, ?, ?, ?)
-       ON DUPLICATE KEY UPDATE amount=VALUES(amount), source=VALUES(source), note=VALUES(note)`,
-      (i) => [i.id, i.user_id, i.amount, i.source, i.note ?? null, toMysqlDatetime(i.created_at)],
-    );
-    await syncTableDiff(
-      conn,
-      'expenses',
-      frozen.expenses,
-      `INSERT INTO expenses (id, user_id, amount, category, description, created_at)
-       VALUES (?, ?, ?, ?, ?, ?)
-       ON DUPLICATE KEY UPDATE amount=VALUES(amount), category=VALUES(category), description=VALUES(description)`,
-      (e) => [e.id, e.user_id, e.amount, e.category, e.description, toMysqlDatetime(e.created_at)],
-    );
-    await syncTableDiff(
-      conn,
-      'watchlist_items',
-      frozen.watchlist,
-      `INSERT INTO watchlist_items (id, user_id, asset_name, asset_type, asset_symbol, created_at)
-       VALUES (?, ?, ?, ?, ?, ?)
-       ON DUPLICATE KEY UPDATE asset_name=VALUES(asset_name), asset_type=VALUES(asset_type), asset_symbol=VALUES(asset_symbol)`,
-      (w) => [w.id, w.user_id, w.asset_name, w.asset_type, w.asset_symbol, toMysqlDatetime(w.created_at)],
-    );
-    await syncTableDiff(
-      conn,
-      'holdings',
-      frozen.holdings,
-      `INSERT INTO holdings (id, user_id, asset_name, asset_symbol, asset_type, asset_currency, quantity, average_buy_price, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-       ON DUPLICATE KEY UPDATE
-         asset_name=VALUES(asset_name), asset_type=VALUES(asset_type), asset_currency=VALUES(asset_currency),
-         quantity=VALUES(quantity), average_buy_price=VALUES(average_buy_price)`,
-      (h) => [
+      updateSql: `UPDATE users
+                  SET name = ?, email = ?, phone = ?, email_verified = ?, pending_email = ?, password_hash = ?, token_version = ?
+                  WHERE id = ? AND user_id = ?`,
+      updateParams: (u) => [
+        u.name,
+        u.email,
+        u.phone,
+        u.email_verified ? 1 : 0,
+        u.pending_email ?? null,
+        u.password_hash,
+        u.token_version ?? 1,
+        u.id,
+        u.user_id,
+      ],
+      updateWithPhotoSql: `UPDATE users
+                           SET name = ?, email = ?, phone = ?, email_verified = ?, pending_email = ?, password_hash = ?, profile_photo = ?, token_version = ?
+                           WHERE id = ? AND user_id = ?`,
+      updateWithPhotoParams: (u) => [
+        u.name,
+        u.email,
+        u.phone,
+        u.email_verified ? 1 : 0,
+        u.pending_email ?? null,
+        u.password_hash,
+        u.profile_photo,
+        u.token_version ?? 1,
+        u.id,
+        u.user_id,
+      ],
+    });
+    await syncTableDiff(conn, 'incomes', frozen.incomes, {
+      insertSql: `INSERT INTO incomes (id, user_id, amount, source, note, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
+      insertParams: (i) => [i.id, i.user_id, i.amount, i.source, i.note ?? null, toMysqlDatetime(i.created_at)],
+      updateSql: `UPDATE incomes SET amount = ?, source = ?, note = ?, created_at = ? WHERE id = ? AND user_id = ?`,
+      updateParams: (i) => [i.amount, i.source, i.note ?? null, toMysqlDatetime(i.created_at), i.id, i.user_id],
+    });
+    await syncTableDiff(conn, 'expenses', frozen.expenses, {
+      insertSql: `INSERT INTO expenses (id, user_id, amount, category, description, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
+      insertParams: (e) => [e.id, e.user_id, e.amount, e.category, e.description, toMysqlDatetime(e.created_at)],
+      updateSql: `UPDATE expenses SET amount = ?, category = ?, description = ?, created_at = ? WHERE id = ? AND user_id = ?`,
+      updateParams: (e) => [e.amount, e.category, e.description, toMysqlDatetime(e.created_at), e.id, e.user_id],
+    });
+    await syncTableDiff(conn, 'watchlist_items', frozen.watchlist, {
+      insertSql: `INSERT INTO watchlist_items (id, user_id, asset_name, asset_type, asset_symbol, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
+      insertParams: (w) => [w.id, w.user_id, w.asset_name, w.asset_type, w.asset_symbol, toMysqlDatetime(w.created_at)],
+      updateSql: `UPDATE watchlist_items SET asset_name = ?, asset_type = ?, asset_symbol = ? WHERE id = ? AND user_id = ?`,
+      updateParams: (w) => [w.asset_name, w.asset_type, w.asset_symbol, w.id, w.user_id],
+    });
+    await syncTableDiff(conn, 'holdings', frozen.holdings, {
+      insertSql: `INSERT INTO holdings (id, user_id, asset_name, asset_symbol, asset_type, asset_currency, quantity, average_buy_price, created_at)
+                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      insertParams: (h) => [
         h.id,
         h.user_id,
         h.asset_name,
@@ -665,36 +904,87 @@ async function syncStoreToMysql(frozen: StoreSnapshot): Promise<boolean> {
         h.average_buy_price,
         toMysqlDatetime(h.created_at),
       ],
-    );
-    await syncTableDiff(
-      conn,
-      'captured_notifications',
-      frozen.notifications,
-      `INSERT INTO captured_notifications (
-         id, user_id, package_name, app_name, source_kind, title, raw_text, fingerprint,
-         utr_ref, tx_type, amount, category, counterparty, status, dedup_reason, linked_tx_id, linked_capture_id, received_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-       ON DUPLICATE KEY UPDATE status=VALUES(status), dedup_reason=VALUES(dedup_reason), linked_tx_id=VALUES(linked_tx_id), counterparty=VALUES(counterparty)`,
-      (n) => [
+      updateSql: `UPDATE holdings
+                  SET asset_name = ?, asset_type = ?, asset_currency = ?, quantity = ?, average_buy_price = ?
+                  WHERE id = ? AND user_id = ?`,
+      updateParams: (h) => [
+        h.asset_name,
+        h.asset_type,
+        h.asset_currency || 'INR',
+        h.quantity,
+        h.average_buy_price,
+        h.id,
+        h.user_id,
+      ],
+    });
+    await syncTableDiff(conn, 'captured_notifications', frozen.notifications, {
+      insertSql: `INSERT INTO captured_notifications (
+                    id, user_id, package_name, app_name, source_kind, title, raw_text, fingerprint,
+                    utr_ref, tx_type, amount, category, counterparty, status, dedup_reason, linked_tx_id, linked_capture_id, received_at
+                  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      insertParams: (n) => [
         n.id, n.user_id, n.package_name, n.app_name, n.source_kind, n.title, n.raw_text, n.fingerprint,
         n.utr_ref, n.tx_type, n.amount, n.category, n.counterparty, n.status, n.dedup_reason,
         n.linked_tx_id, n.linked_capture_id, toMysqlDatetime(n.received_at),
       ],
-    );
-    await syncTableDiff(
-      conn,
-      'password_reset_otps',
-      frozen.passwordResetOtps,
-      `INSERT INTO password_reset_otps (id, user_id, email, otp_hash, attempts, used, expires_at, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-       ON DUPLICATE KEY UPDATE attempts=VALUES(attempts), used=VALUES(used)`,
-      (o) => [o.id, o.user_id, o.email, o.otp_hash, o.attempts, o.used ? 1 : 0, toMysqlDatetime(o.expires_at), toMysqlDatetime(o.created_at)],
-    );
+      updateSql: `UPDATE captured_notifications
+                  SET status = ?, dedup_reason = ?, linked_tx_id = ?, counterparty = ?
+                  WHERE id = ? AND user_id = ?`,
+      updateParams: (n) => [n.status, n.dedup_reason, n.linked_tx_id, n.counterparty, n.id, n.user_id],
+    });
+    await syncTableDiff(conn, 'password_reset_otps', frozen.passwordResetOtps, {
+      insertSql: `INSERT INTO password_reset_otps (id, user_id, email, otp_hash, attempts, used, expires_at, created_at)
+                  VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      insertParams: (o) => [
+        o.id, o.user_id, o.email, o.otp_hash, o.attempts, o.used ? 1 : 0, toMysqlDatetime(o.expires_at), toMysqlDatetime(o.created_at),
+      ],
+      updateSql: `UPDATE password_reset_otps SET attempts = ?, used = ? WHERE id = ? AND user_id = ?`,
+      updateParams: (o) => [o.attempts, o.used ? 1 : 0, o.id, o.user_id],
+    });
+    await syncTableDiff(conn, 'email_verification_otps', frozen.emailVerificationOtps, {
+      insertSql: `INSERT INTO email_verification_otps (id, user_id, email, otp_hash, attempts, used, expires_at, created_at)
+                  VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      insertParams: (o) => [
+        o.id, o.user_id, o.email, o.otp_hash, o.attempts, o.used ? 1 : 0, toMysqlDatetime(o.expires_at), toMysqlDatetime(o.created_at),
+      ],
+      updateSql: `UPDATE email_verification_otps SET attempts = ?, used = ? WHERE id = ? AND user_id = ?`,
+      updateParams: (o) => [o.attempts, o.used ? 1 : 0, o.id, o.user_id],
+    });
+    await syncTableDiff(conn, 'user_budgets', frozen.budgets, {
+      insertSql: `INSERT INTO user_budgets (id, user_id, overall_limit, category_limits_json, custom_categories_json, updated_at)
+                  VALUES (?, ?, ?, ?, ?, ?)`,
+      insertParams: (b) => [
+        b.id,
+        b.user_id,
+        b.overall_limit,
+        JSON.stringify(b.category_limits || {}),
+        JSON.stringify(b.custom_categories || []),
+        toMysqlDatetime(b.updated_at),
+      ],
+      updateSql: `UPDATE user_budgets
+                  SET overall_limit = ?, category_limits_json = ?, custom_categories_json = ?, updated_at = ?
+                  WHERE id = ? AND user_id = ?`,
+      updateParams: (b) => [
+        b.overall_limit,
+        JSON.stringify(b.category_limits || {}),
+        JSON.stringify(b.custom_categories || []),
+        toMysqlDatetime(b.updated_at),
+        b.id,
+        b.user_id,
+      ],
+    });
+
+    commitStarted = true;
     await conn.commit();
     recordSnapshotHashes(frozen);
     return true;
   } catch (err) {
-    await conn.rollback().catch(() => {});
+    if (!commitStarted) {
+      await conn.rollback().catch(() => {});
+    } else if (dbPool) {
+      // Reconcile state from TiDB if commit acknowledgement was ambiguous
+      await loadFromMysql(dbPool).catch(() => {});
+    }
     console.error('[store] TiDB/MySQL sync error:', err instanceof Error ? err.message : err);
     return false;
   } finally {
@@ -704,6 +994,7 @@ async function syncStoreToMysql(frozen: StoreSnapshot): Promise<boolean> {
 
 function loadFromDataFile(file: string): void {
   try {
+    const stat = fs.statSync(file);
     const raw = fs.readFileSync(file, 'utf8');
     const parsed = JSON.parse(raw) as Partial<StoreSnapshot> & { version?: number };
     if (!parsed || typeof parsed !== 'object' || parsed.version !== 1) {
@@ -717,6 +1008,7 @@ function loadFromDataFile(file: string): void {
       return;
     }
     store.restore(parsed);
+    lastKnownFileMtimeMs = stat.mtimeMs;
     console.log(`[store] Loaded ${store.users.length} users and ${store.incomes.length + store.expenses.length} transactions from ${file}`);
   } catch (err) {
     const code = (err as { code?: unknown } | null)?.code;
@@ -738,10 +1030,17 @@ function loadFromDataFile(file: string): void {
 function saveToDataFileNow(frozen: StoreSnapshot = store.snapshot()): boolean {
   if (!dataFilePath) return false;
   try {
+    if (lastKnownFileMtimeMs !== null && fs.existsSync(dataFilePath)) {
+      const currentMtime = fs.statSync(dataFilePath).mtimeMs;
+      if (Math.abs(currentMtime - lastKnownFileMtimeMs) > 5) {
+        console.error('[store] Detected concurrent external modification of data file; refusing silent overwrite.');
+        return false;
+      }
+    }
     const json = JSON.stringify({ version: 1, ...frozen });
     if (json === lastSavedFileJson) return true;
     fs.mkdirSync(path.dirname(dataFilePath), { recursive: true });
-    const tmpFile = `${dataFilePath}.tmp-${process.pid}`;
+    const tmpFile = `${dataFilePath}.tmp-${process.pid}-${Date.now()}`;
     const fd = fs.openSync(tmpFile, 'w');
     try {
       fs.writeFileSync(fd, json, 'utf8');
@@ -750,6 +1049,7 @@ function saveToDataFileNow(frozen: StoreSnapshot = store.snapshot()): boolean {
       fs.closeSync(fd);
     }
     fs.renameSync(tmpFile, dataFilePath);
+    lastKnownFileMtimeMs = fs.statSync(dataFilePath).mtimeMs;
     lastSavedFileJson = json;
     return true;
   } catch (err) {
@@ -758,125 +1058,145 @@ function saveToDataFileNow(frozen: StoreSnapshot = store.snapshot()): boolean {
   }
 }
 
+export function resetStorePersistenceForTests(): void {
+  initialized = false;
+  initPromise = null;
+  persistenceMode = 'memory';
+  persistenceReason = 'in-memory store';
+  dataFilePath = null;
+  lastKnownFileMtimeMs = null;
+  lastSavedFileJson = null;
+  lastSyncedRows.clear();
+}
+
 export async function initStorePersistence(): Promise<void> {
   if (initialized) return;
-  initialized = true;
+  if (initPromise) return initPromise;
 
-  const isProd = process.env.NODE_ENV === 'production';
-  const allowFallback = process.env.ALLOW_DB_FALLBACK === '1';
+  const runInit = async (): Promise<void> => {
+    const isProd = process.env.NODE_ENV === 'production';
+    const allowFallback = process.env.ALLOW_DB_FALLBACK === '1';
 
-  const persistFlag = (process.env.KUBERIX_PERSIST || '').trim().toLowerCase();
-  if (persistFlag === '0' || persistFlag === 'false' || persistFlag === 'off') {
-    if (isProd && !allowFallback) {
-      throw new Error('Refusing KUBERIX_PERSIST=0 in production without ALLOW_DB_FALLBACK=1.');
+    const persistFlag = (process.env.KUBERIX_PERSIST || '').trim().toLowerCase();
+    if (persistFlag === '0' || persistFlag === 'false' || persistFlag === 'off') {
+      if (isProd && !allowFallback) {
+        throw new Error('Refusing KUBERIX_PERSIST=0 in production without ALLOW_DB_FALLBACK=1.');
+      }
+      persistenceMode = 'memory';
+      persistenceReason = 'persistence disabled via KUBERIX_PERSIST=0';
+      initialized = true;
+      return;
     }
-    persistenceMode = 'memory';
-    persistenceReason = 'persistence disabled via KUBERIX_PERSIST=0';
-    return;
-  }
 
-  const rawDbUrl = (process.env.DATABASE_URL || '').trim();
-  if (isProd && !/^mysql(?:\+pymysql)?:\/\//i.test(rawDbUrl) && !allowFallback) {
-    throw new Error(
-      'DATABASE_URL must be configured to a MySQL/TiDB URL in production (set ALLOW_DB_FALLBACK=1 only for single-instance ephemeral testing).',
-    );
-  }
-  if (/^mysql(?:\+pymysql)?:\/\//i.test(rawDbUrl)) {
-    let lastDbErr: unknown = null;
-    for (let attempt = 1; attempt <= 3; attempt += 1) {
-      try {
-        const cfg = parseMysqlUrl(rawDbUrl);
-        if (cfg.database && /^[A-Za-z0-9_-]+$/.test(cfg.database)) {
-          const bootConn = await mysql.createConnection({
+    const rawDbUrl = (process.env.DATABASE_URL || '').trim();
+    if (isProd && !/^mysql(?:\+pymysql)?:\/\//i.test(rawDbUrl) && !allowFallback) {
+      throw new Error(
+        'DATABASE_URL must be configured to a MySQL/TiDB URL in production (set ALLOW_DB_FALLBACK=1 only for single-instance ephemeral testing).',
+      );
+    }
+    if (/^mysql(?:\+pymysql)?:\/\//i.test(rawDbUrl)) {
+      let lastDbErr: unknown = null;
+      for (let attempt = 1; attempt <= 3; attempt += 1) {
+        try {
+          const cfg = parseMysqlUrl(rawDbUrl);
+          if (cfg.database && /^[A-Za-z0-9_-]+$/.test(cfg.database)) {
+            const bootConn = await mysql.createConnection({
+              host: cfg.host,
+              port: cfg.port,
+              user: cfg.user,
+              password: cfg.password,
+              ssl: cfg.ssl,
+              connectTimeout: 10_000,
+            });
+            try {
+              await bootConn.query(`CREATE DATABASE IF NOT EXISTS \`${cfg.database}\``);
+            } finally {
+              await bootConn.end();
+            }
+          }
+
+          dbPool = mysql.createPool({
             host: cfg.host,
             port: cfg.port,
             user: cfg.user,
             password: cfg.password,
+            database: cfg.database || undefined,
             ssl: cfg.ssl,
+            connectTimeout: 10_000,
+            waitForConnections: true,
+            connectionLimit: 5,
           });
-          try {
-            await bootConn.query(`CREATE DATABASE IF NOT EXISTS \`${cfg.database}\``);
-          } finally {
-            await bootConn.end();
+
+          for (const ddl of CREATE_TABLE_STATEMENTS) {
+            await dbPool.query(ddl);
+          }
+          const ensureColumn = async (table: string, col: string, ddl: string) => {
+            const [cols] = await dbPool!.query<RowDataPacket[]>(`SHOW COLUMNS FROM ${table} LIKE ?`, [col]);
+            if (!Array.isArray(cols) || cols.length === 0) {
+              await dbPool!.query(`ALTER TABLE ${table} ADD COLUMN ${ddl}`);
+            }
+          };
+          await ensureColumn('users', 'token_version', 'token_version INT NOT NULL DEFAULT 1');
+          await ensureColumn('users', 'email_verified', 'email_verified TINYINT(1) NOT NULL DEFAULT 0');
+          await ensureColumn('users', 'pending_email', 'pending_email VARCHAR(150) NULL');
+          await ensureColumn('incomes', 'note', 'note VARCHAR(255) NULL');
+          await ensureColumn('holdings', 'asset_currency', "asset_currency VARCHAR(10) NOT NULL DEFAULT 'INR'");
+
+          await loadFromMysql(dbPool);
+          persistenceMode = 'tidb';
+          persistenceReason = `MySQL/TiDB connected (${cfg.host}:${cfg.port}/${cfg.database})`;
+          initialized = true;
+          console.log(`[store] ${persistenceReason} — ${store.users.length} users, ${store.incomes.length + store.expenses.length} transactions loaded`);
+          return;
+        } catch (err) {
+          lastDbErr = err;
+          console.error(
+            `[store] TiDB/MySQL connection attempt ${attempt}/3 failed:`,
+            err instanceof Error ? err.message : err,
+          );
+          if (dbPool) {
+            await dbPool.end().catch(() => {});
+            dbPool = null;
+          }
+          if (attempt < 3) {
+            await new Promise((resolve) => setTimeout(resolve, attempt * 1000));
           }
         }
-
-        dbPool = mysql.createPool({
-          host: cfg.host,
-          port: cfg.port,
-          user: cfg.user,
-          password: cfg.password,
-          database: cfg.database || undefined,
-          ssl: cfg.ssl,
-          waitForConnections: true,
-          connectionLimit: 5,
-        });
-
-        for (const ddl of CREATE_TABLE_STATEMENTS) {
-          await dbPool.query(ddl);
-        }
-        const [tvCols] = await dbPool.query<RowDataPacket[]>(
-          "SHOW COLUMNS FROM users LIKE 'token_version'",
-        );
-        if (!Array.isArray(tvCols) || tvCols.length === 0) {
-          await dbPool.query('ALTER TABLE users ADD COLUMN token_version INT NOT NULL DEFAULT 1');
-        }
-        const [incNoteCols] = await dbPool.query<RowDataPacket[]>(
-          "SHOW COLUMNS FROM incomes LIKE 'note'",
-        );
-        if (!Array.isArray(incNoteCols) || incNoteCols.length === 0) {
-          await dbPool.query('ALTER TABLE incomes ADD COLUMN note VARCHAR(255) NULL');
-        }
-        const [currCols] = await dbPool.query<RowDataPacket[]>(
-          "SHOW COLUMNS FROM holdings LIKE 'asset_currency'",
-        );
-        if (!Array.isArray(currCols) || currCols.length === 0) {
-          await dbPool.query("ALTER TABLE holdings ADD COLUMN asset_currency VARCHAR(10) NOT NULL DEFAULT 'INR'");
-        }
-        await loadFromMysql(dbPool);
-        persistenceMode = 'tidb';
-        persistenceReason = `MySQL/TiDB connected (${cfg.host}:${cfg.port}/${cfg.database})`;
-        console.log(`[store] ${persistenceReason} — ${store.users.length} users, ${store.incomes.length + store.expenses.length} transactions loaded`);
-        return;
-      } catch (err) {
-        lastDbErr = err;
-        console.error(
-          `[store] TiDB/MySQL connection attempt ${attempt}/3 failed:`,
-          err instanceof Error ? err.message : err,
-        );
-        if (dbPool) {
-          await dbPool.end().catch(() => {});
-          dbPool = null;
-        }
-        if (attempt < 3) {
-          await new Promise((resolve) => setTimeout(resolve, attempt * 1000));
-        }
       }
+
+      if (isProd && !allowFallback) {
+        throw new Error(
+          `Refusing silent JSON fallback in production because configured DATABASE_URL failed: ${
+            lastDbErr instanceof Error ? lastDbErr.message : String(lastDbErr)
+          }`,
+        );
+      }
+      console.warn('[store] Non-production DB connection failure; falling back to local file/memory.');
     }
 
-    if (isProd && !allowFallback) {
-      throw new Error(
-        `Refusing silent JSON fallback in production because configured DATABASE_URL failed: ${
-          lastDbErr instanceof Error ? lastDbErr.message : String(lastDbErr)
-        }`,
-      );
+    const explicitFile = (process.env.KUBERIX_DATA_FILE || process.env.DATA_FILE || '').trim();
+    const targetFile = explicitFile
+      ? path.resolve(explicitFile)
+      : process.env.NODE_ENV === 'production'
+        ? path.resolve(process.cwd(), 'data', 'kuberix-data.json')
+        : null;
+
+    if (targetFile) {
+      dataFilePath = targetFile;
+      loadFromDataFile(dataFilePath);
+      persistenceMode = 'file';
+      persistenceReason = explicitFile ? 'KUBERIX_DATA_FILE is set' : 'default production JSON file';
     }
-    console.warn('[store] Non-production DB connection failure; falling back to local file/memory.');
-  }
+    initialized = true;
+  };
 
-  const explicitFile = (process.env.KUBERIX_DATA_FILE || process.env.DATA_FILE || '').trim();
-  const targetFile = explicitFile
-    ? path.resolve(explicitFile)
-    : process.env.NODE_ENV === 'production'
-      ? path.resolve(process.cwd(), 'data', 'kuberix-data.json')
-      : null;
+  initPromise = runInit().catch((err) => {
+    initialized = false;
+    initPromise = null;
+    throw err;
+  });
 
-  if (targetFile) {
-    dataFilePath = targetFile;
-    loadFromDataFile(dataFilePath);
-    persistenceMode = 'file';
-    persistenceReason = explicitFile ? 'KUBERIX_DATA_FILE is set' : 'default production JSON file';
-  }
+  return initPromise;
 }
 
 async function flushFrozenSnapshot(frozen: StoreSnapshot): Promise<boolean> {
@@ -909,17 +1229,19 @@ export async function commitMutation<T>(
 ): Promise<{ ok: true; value: T } | { ok: false; error?: unknown }> {
   let outcome: { ok: true; value: T } | { ok: false; error?: unknown } = { ok: false };
   const run = mutationMutex.then(async () => {
+    const needsPersistence = persistenceMode !== 'memory';
     const rollbackPoint = cloneStoreSnapshot(store.snapshot());
     try {
       const value = mutator();
       pruneStaleStoreRecords();
-      if (persistenceMode === 'memory') {
+      if (!needsPersistence) {
         outcome = { ok: true, value };
         return;
       }
       const syncPoint = cloneStoreSnapshot(store.snapshot());
       const persisted = await flushFrozenSnapshot(syncPoint);
       if (!persisted) {
+        // Only rollback if MySQL reconciliation did not already refresh the store
         store.restore(rollbackPoint);
         outcome = { ok: false };
         return;

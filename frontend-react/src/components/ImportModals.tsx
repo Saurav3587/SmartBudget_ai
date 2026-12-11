@@ -1,0 +1,446 @@
+import React, { useEffect, useRef, useState } from 'react';
+import { Camera, Check, FileSpreadsheet, Upload } from 'lucide-react';
+import { ModalDialog } from './ModalDialog';
+import { authFetch } from '../services/authSession';
+import {
+  DEFAULT_EXPENSE_CATEGORIES,
+  INCOME_SOURCES,
+  formatApiError,
+  maskCurrency,
+  todayYmd,
+  type ExtractedReceipt,
+  type ParsedStatementTx,
+} from '../utils/format';
+
+interface ImportModalsProps {
+  mode: 'receipt' | 'statement' | null;
+  onClose: () => void;
+  isBalanceHidden: boolean;
+  customCategories: string[];
+  onImported: () => void;
+  onShowToast: (msg: string) => void;
+}
+
+function readFileAsDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(new Error('Could not read file'));
+    reader.readAsDataURL(file);
+  });
+}
+
+export const ImportModals: React.FC<ImportModalsProps> = ({
+  mode,
+  onClose,
+  isBalanceHidden,
+  customCategories,
+  onImported,
+  onShowToast,
+}) => {
+  const abortRef = useRef<AbortController | null>(null);
+
+  // Receipt state
+  const [scanning, setScanning] = useState(false);
+  const [receipt, setReceipt] = useState<ExtractedReceipt | null>(null);
+  const [rType, setRType] = useState<'income' | 'expense'>('expense');
+  const [rAmount, setRAmount] = useState('');
+  const [rCategory, setRCategory] = useState('Food');
+  const [rDesc, setRDesc] = useState('');
+  const [rDate, setRDate] = useState(() => todayYmd());
+  const [savingReceipt, setSavingReceipt] = useState(false);
+
+  // Statement state
+  const [parsingStmt, setParsingStmt] = useState(false);
+  const [stmtRows, setStmtRows] = useState<ParsedStatementTx[]>([]);
+  const [committingStmt, setCommittingStmt] = useState(false);
+
+  useEffect(() => {
+    if (!mode && abortRef.current) {
+      abortRef.current.abort();
+      abortRef.current = null;
+      setScanning(false);
+      setParsingStmt(false);
+    }
+    if (mode === 'receipt') {
+      setReceipt(null);
+      setRDate(todayYmd());
+    }
+    if (mode === 'statement') {
+      setStmtRows([]);
+    }
+    return () => {
+      if (abortRef.current) {
+        abortRef.current.abort();
+        abortRef.current = null;
+      }
+    };
+  }, [mode]);
+
+  const expenseCategories = Array.from(
+    new Set([...DEFAULT_EXPENSE_CATEGORIES, ...customCategories.map((c) => c.charAt(0).toUpperCase() + c.slice(1))]),
+  );
+
+  const handleReceiptFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    if (file.size > 5 * 1024 * 1024) {
+      onShowToast('Please choose a receipt image smaller than 5 MB');
+      return;
+    }
+    setScanning(true);
+    setReceipt(null);
+    const controller = new AbortController();
+    abortRef.current = controller;
+
+    try {
+      const dataUrl = await readFileAsDataUrl(file);
+      const res = await authFetch('/api/imports/scan-receipt', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ image_data: dataUrl }),
+        signal: controller.signal,
+      });
+      if (!res) return;
+      const body = (await res.json().catch(() => ({}))) as ExtractedReceipt & { detail?: string };
+      if (!res.ok) {
+        onShowToast(formatApiError(body, 'Receipt scan failed'));
+        return;
+      }
+      setReceipt(body);
+      setRType(body.type === 'income' ? 'income' : 'expense');
+      setRAmount(body.amount ? String(body.amount) : '');
+      setRCategory(body.category || (body.type === 'income' ? 'Other' : 'General'));
+      setRDesc([body.merchant, body.notes].filter(Boolean).join(' — ').slice(0, 180));
+      setRDate(body.date && /^\d{4}-\d{2}-\d{2}$/.test(body.date) ? body.date : todayYmd());
+      onShowToast('Receipt scanned — review and save below');
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') return;
+      onShowToast('Unable to scan receipt right now');
+    } finally {
+      if (abortRef.current === controller) abortRef.current = null;
+      setScanning(false);
+    }
+  };
+
+  const handleSaveReceipt = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const amount = Number(rAmount);
+    if (!Number.isFinite(amount) || amount <= 0) {
+      onShowToast('Enter a valid amount greater than 0');
+      return;
+    }
+    setSavingReceipt(true);
+    try {
+      const url = rType === 'income' ? '/api/income/' : '/api/expenses/';
+      const payload =
+        rType === 'income'
+          ? { amount, source: rCategory, note: rDesc.trim() || 'Scanned receipt', date: rDate }
+          : { amount, category: rCategory, description: rDesc.trim() || 'Scanned receipt', date: rDate };
+      const res = await authFetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      if (!res) return;
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        onShowToast(formatApiError(err, 'Could not save scanned transaction'));
+        return;
+      }
+      onImported();
+      onShowToast(
+        isBalanceHidden
+          ? `Saved scanned ${rType}`
+          : `Saved scanned ${rType} (${maskCurrency(amount, false)})`,
+      );
+      onClose();
+    } catch {
+      onShowToast('Unable to save scanned transaction');
+    } finally {
+      setSavingReceipt(false);
+    }
+  };
+
+  const handleStatementFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    if (file.size > 10 * 1024 * 1024) {
+      onShowToast('Please select a statement file under 10 MB');
+      return;
+    }
+    setParsingStmt(true);
+    setStmtRows([]);
+    const controller = new AbortController();
+    abortRef.current = controller;
+
+    try {
+      const dataUrl = await readFileAsDataUrl(file);
+      const res = await authFetch('/api/imports/parse-statement', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ file_name: file.name, file_data: dataUrl }),
+        signal: controller.signal,
+      });
+      if (!res) return;
+      const body = (await res.json().catch(() => ({}))) as {
+        transactions?: Array<{
+          date?: string;
+          type?: string;
+          amount?: number;
+          category?: string;
+          description?: string;
+        }>;
+        detail?: string;
+      };
+      if (!res.ok) {
+        onShowToast(formatApiError(body, 'Could not parse statement'));
+        return;
+      }
+      const parsed: ParsedStatementTx[] = (body.transactions || []).map((tx, idx) => ({
+        id: `st_${idx}`,
+        selected: true,
+        date: tx.date && /^\d{4}-\d{2}-\d{2}$/.test(tx.date) ? tx.date : todayYmd(),
+        type: tx.type === 'income' ? 'income' : 'expense',
+        amount: Number(tx.amount || 0),
+        category: tx.category || (tx.type === 'income' ? 'Other' : 'General'),
+        description: tx.description || '',
+      }));
+      setStmtRows(parsed);
+      onShowToast(`Extracted ${parsed.length} transactions — review before importing`);
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') return;
+      onShowToast('Unable to parse statement right now');
+    } finally {
+      if (abortRef.current === controller) abortRef.current = null;
+      setParsingStmt(false);
+    }
+  };
+
+  const handleCommitStatement = async () => {
+    const selected = stmtRows.filter((r) => r.selected && r.amount > 0);
+    if (selected.length === 0) {
+      onShowToast('Select at least one transaction to import');
+      return;
+    }
+    setCommittingStmt(true);
+    try {
+      const res = await authFetch('/api/imports/commit', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          transactions: selected.map((r) => ({
+            type: r.type,
+            amount: r.amount,
+            category: r.category,
+            description: r.description,
+            date: r.date,
+          })),
+        }),
+      });
+      if (!res) return;
+      const body = (await res.json().catch(() => ({}))) as { message?: string; detail?: string };
+      if (!res.ok) {
+        onShowToast(formatApiError(body, 'Could not import transactions'));
+        return;
+      }
+      onImported();
+      onShowToast(body.message || `Imported ${selected.length} transactions`);
+      onClose();
+    } catch {
+      onShowToast('Unable to commit statement import');
+    } finally {
+      setCommittingStmt(false);
+    }
+  };
+
+  return (
+    <>
+      <ModalDialog
+        open={mode === 'receipt'}
+        onClose={onClose}
+        title="Scan Receipt / UPI Screenshot"
+        badge={<span className="sheet-badge">OCR</span>}
+      >
+        <div className="modal-body-stack">
+          <label className="upload-dropzone">
+            <Camera size={22} />
+            <span>{scanning ? 'Scanning receipt...' : 'Choose receipt image (PNG/JPG/WebP)'}</span>
+            <input
+              type="file"
+              accept="image/*"
+              disabled={scanning}
+              onChange={(e) => void handleReceiptFile(e)}
+              hidden
+            />
+          </label>
+
+          {receipt && (
+            <form className="modal-body-stack" onSubmit={(e) => void handleSaveReceipt(e)}>
+              <div className="segmented-toggle">
+                <button
+                  type="button"
+                  className={rType === 'expense' ? 'active' : ''}
+                  onClick={() => {
+                    setRType('expense');
+                    setRCategory('General');
+                  }}
+                >
+                  Expense
+                </button>
+                <button
+                  type="button"
+                  className={rType === 'income' ? 'active' : ''}
+                  onClick={() => {
+                    setRType('income');
+                    setRCategory('Other');
+                  }}
+                >
+                  Income
+                </button>
+              </div>
+
+              <div className="form-grid-2">
+                <label className="field-label">
+                  <span>Amount (INR)</span>
+                  <input
+                    type="number"
+                    step="0.01"
+                    min="0.01"
+                    className="ledger-input"
+                    value={rAmount}
+                    onChange={(e) => setRAmount(e.target.value)}
+                    required
+                  />
+                </label>
+                <label className="field-label">
+                  <span>Date</span>
+                  <input
+                    type="date"
+                    className="ledger-input"
+                    value={rDate}
+                    max={todayYmd()}
+                    onChange={(e) => setRDate(e.target.value)}
+                    required
+                  />
+                </label>
+              </div>
+
+              <label className="field-label">
+                <span>{rType === 'income' ? 'Source' : 'Category'}</span>
+                <select
+                  className="ledger-input"
+                  value={rCategory}
+                  onChange={(e) => setRCategory(e.target.value)}
+                >
+                  {(rType === 'income' ? INCOME_SOURCES : expenseCategories).map((opt) => (
+                    <option key={opt} value={opt}>
+                      {opt}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <label className="field-label">
+                <span>Note / Merchant</span>
+                <input
+                  type="text"
+                  className="ledger-input"
+                  value={rDesc}
+                  onChange={(e) => setRDesc(e.target.value)}
+                  maxLength={255}
+                />
+              </label>
+
+              <button type="submit" className="primary-action-btn" disabled={savingReceipt}>
+                {savingReceipt ? 'Saving...' : 'Save to Ledger'}
+              </button>
+            </form>
+          )}
+        </div>
+      </ModalDialog>
+
+      <ModalDialog
+        open={mode === 'statement'}
+        onClose={onClose}
+        title="Import Bank Statement"
+        badge={<span className="sheet-badge">CSV / PDF</span>}
+      >
+        <div className="modal-body-stack">
+          <label className="upload-dropzone">
+            <FileSpreadsheet size={22} />
+            <span>
+              {parsingStmt
+                ? 'Parsing statement...'
+                : 'Choose CSV or PDF bank statement (up to 10 MB)'}
+            </span>
+            <input
+              type="file"
+              accept=".csv,.pdf,text/csv,application/pdf"
+              disabled={parsingStmt}
+              onChange={(e) => void handleStatementFile(e)}
+              hidden
+            />
+          </label>
+
+          {stmtRows.length > 0 && (
+            <>
+              <div className="stmt-review-list">
+                {stmtRows.map((row) => (
+                  <label key={row.id} className="stmt-review-row">
+                    <input
+                      type="checkbox"
+                      checked={row.selected}
+                      onChange={(e) =>
+                        setStmtRows((prev) =>
+                          prev.map((r) => (r.id === row.id ? { ...r, selected: e.target.checked } : r)),
+                        )
+                      }
+                    />
+                    <div className="stmt-review-main">
+                      <strong>
+                        {row.category} · {row.date}
+                      </strong>
+                      <span>{row.description || 'Statement entry'}</span>
+                    </div>
+                    <strong className={row.type === 'income' ? 'amt-in' : 'amt-out'}>
+                      {row.type === 'income' ? '+' : '−'}
+                      {maskCurrency(row.amount, isBalanceHidden)}
+                    </strong>
+                  </label>
+                ))}
+              </div>
+
+              <button
+                type="button"
+                className="primary-action-btn"
+                disabled={committingStmt}
+                onClick={() => void handleCommitStatement()}
+              >
+                {committingStmt ? (
+                  'Importing...'
+                ) : (
+                  <>
+                    <Check size={15} />
+                    <span>
+                      Import {stmtRows.filter((r) => r.selected).length} Selected Transactions
+                    </span>
+                  </>
+                )}
+              </button>
+            </>
+          )}
+
+          {!parsingStmt && stmtRows.length === 0 && (
+            <p className="empty-state-note">
+              <Upload size={14} style={{ verticalAlign: 'middle', marginRight: 6 }} />
+              Duplicates matching date, amount, and description are automatically skipped.
+            </p>
+          )}
+        </div>
+      </ModalDialog>
+    </>
+  );
+};
+
+export default ImportModals;

@@ -10,7 +10,7 @@ React + TypeScript + Vite frontend for **Kuberix (SmartBudget AI)**, paired with
 
 ## Commands
 
-Run from the repository root (`d:\SmartBudget_ai`) unless running Android tasks:
+Run from the repository root unless running Android tasks:
 
 ```bash
 # Development (Vite dev server at http://localhost:5173 proxying /api -> http://127.0.0.1:3000)

@@ -2,6 +2,6 @@
 <resources>
     <string name="app_name">Kuberix</string>
     <string name="title_activity_main">Kuberix</string>
-    <string name="package_name">com.saurav.kuberix</string>
-    <string name="custom_url_scheme">com.saurav.kuberix</string>
+    <string name="package_name">com.saurav.smartbudgetai</string>
+    <string name="custom_url_scheme">com.saurav.smartbudgetai</string>
 </resources>

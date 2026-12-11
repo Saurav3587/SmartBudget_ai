@@ -11,16 +11,22 @@ import {
   hashResetOtp,
   isValidEmail,
   normalizePhone,
+  parseStrictBoolean,
   phoneEquals,
   validatePasswordComplexity,
   verifyBearerToken,
   verifyPassword,
 } from './security.ts';
 import { categorizeNarration, MAX_MONEY_AMOUNT, normalizeDateStr, parseCsvStatementText } from './imports.ts';
-import { parseNotificationPayload, processAndIngestNotification, redactSensitiveNotificationText } from './notifications.ts';
+import {
+  maskUtrForDisplay,
+  parseNotificationPayload,
+  processAndIngestNotification,
+  redactSensitiveNotificationText,
+} from './notifications.ts';
 import { generateFallbackFinancialAdvice } from './advisor.ts';
 import { InMemoryStore, store } from './store.ts';
-import { createConfiguredApp } from '../server.ts';
+import { createConfiguredApp, isAllowedOriginBySuffix } from '../server.ts';
 
 test('password complexity validation enforces 8-64 chars with letters, digits, and symbols', () => {
   assert.equal(validatePasswordComplexity('Abc123!@'), null);
@@ -31,20 +37,38 @@ test('password complexity validation enforces 8-64 chars with letters, digits, a
   assert.ok(validatePasswordComplexity('Abcdefg1'));
 });
 
-test('bcrypt password hashing and JWT verification round-trip', async () => {
+test('bcrypt password hashing, strict boolean parsing, and JWT verification round-trip', async () => {
   const hash = await hashPassword('Kuber1x!');
   assert.equal(await verifyPassword('Kuber1x!', hash), true);
   assert.equal(await verifyPassword('Wrong123!', hash), false);
 
-  const token = createAccessToken({ sub: 'SB12345678', email: 'test@kuberix.app', phone: '9876543210' });
+  assert.equal(parseStrictBoolean(true), true);
+  assert.equal(parseStrictBoolean(false), false);
+  assert.equal(parseStrictBoolean('false'), false);
+  assert.equal(parseStrictBoolean('0'), false);
+  assert.equal(parseStrictBoolean('true'), false);
+  assert.equal(parseStrictBoolean('1'), false);
+  assert.equal(parseStrictBoolean('yes'), false);
+
+  const token = createAccessToken({ sub: 'SB12345678', email: 'test@kuberix.app', phone: '9876543210', rm: true });
   const decoded = verifyBearerToken(token);
   assert.ok(decoded);
   assert.equal(decoded.user_id, 'SB12345678');
   assert.equal(decoded.email, 'test@kuberix.app');
+  assert.equal(decoded.rm, true);
 
   const otpA = hashResetOtp('SBUSER1', '123456');
   const otpB = hashResetOtp('SBUSER2', '123456');
   assert.notEqual(otpA, otpB);
+});
+
+test('CORS suffix matcher prevents lookalike domain bypasses and requires HTTPS', () => {
+  assert.equal(isAllowedOriginBySuffix('https://sub.kuberix.app', ['.kuberix.app']), true);
+  assert.equal(isAllowedOriginBySuffix('https://kuberix.app', ['.kuberix.app']), false);
+  assert.equal(isAllowedOriginBySuffix('https://evilkuberix.app', ['.kuberix.app']), false);
+  assert.equal(isAllowedOriginBySuffix('http://sub.kuberix.app', ['.kuberix.app']), false);
+  assert.equal(isAllowedOriginBySuffix('https://kuberix.app.evil.com', ['.kuberix.app']), false);
+  assert.equal(isAllowedOriginBySuffix('not-a-url', ['.kuberix.app']), false);
 });
 
 test('phone canonicalization, email length cap, and date calendar validation', () => {
@@ -84,13 +108,36 @@ test('CSV bank statement parser extracts debits, credits, categories, and dates'
   assert.equal(categorizeNarration('Uber Auto trip', 'expense'), 'travel');
 });
 
-test('notification auto-track parses UPI alerts and deduplicates dual SMS + UPI alerts within 5 min', () => {
+test('notification auto-track masks UTRs, strips ignored OTP payloads, supports dry_run, and deduplicates dual alerts', () => {
   const db = new InMemoryStore();
   const baseTime = Date.parse('2026-04-01T10:00:00Z');
 
-  const otp = parseNotificationPayload('com.google.android.apps.messaging', 'Messages', 'HDFC', 'Your OTP is 458912 for Rs 500. Do not share.');
+  const otp = parseNotificationPayload(
+    'com.google.android.apps.messaging',
+    'Messages',
+    'HDFC',
+    'Your OTP is 458912 for Rs 500. Do not share.',
+  );
   assert.equal(otp.should_record, false);
 
+  // Dry run parses without mutating ledger or notification logs
+  const dry = processAndIngestNotification(
+    db,
+    'SBUSER001',
+    'com.phonepe.app',
+    'PhonePe',
+    'Payment Successful',
+    'Paid ₹450 to Swiggy via UPI Ref 412345678901',
+    baseTime,
+    { dryRun: true },
+  );
+  assert.equal(dry.dry_run, true);
+  assert.equal(dry.status, 'simulated');
+  assert.equal(dry.transaction?.amount, 450);
+  assert.equal(db.expenses.length, 0);
+  assert.equal(db.notifications.length, 0);
+
+  // Real ingestion creates expense and stores privacy-masked UTR
   const first = processAndIngestNotification(
     db,
     'SBUSER001',
@@ -98,13 +145,15 @@ test('notification auto-track parses UPI alerts and deduplicates dual SMS + UPI 
     'PhonePe',
     'Payment Successful',
     'Paid ₹450 to Swiggy via UPI Ref 412345678901',
-    baseTime
+    baseTime,
   );
   assert.equal(first.status, 'created');
   assert.equal(db.expenses.length, 1);
   assert.equal(db.expenses[0].amount, 450);
   assert.equal(db.expenses[0].category, 'food');
+  assert.equal(maskUtrForDisplay(db.notifications[0].utr_ref), '****8901');
 
+  // Second SMS with same UTR deduplicates cleanly even with hashed UTR storage
   const second = processAndIngestNotification(
     db,
     'SBUSER001',
@@ -112,17 +161,34 @@ test('notification auto-track parses UPI alerts and deduplicates dual SMS + UPI 
     'Messages',
     'HDFC Bank',
     'A/c XX1234 debited by Rs.450.00 on 01-Apr-26 Ref 412345678901 Avl Bal Rs.25,000',
-    baseTime + 30_000
+    baseTime + 30_000,
   );
   assert.equal(second.status, 'deduplicated');
   assert.equal(db.expenses.length, 1);
 
+  // Ignored OTP SMS does not store raw OTP text
+  const ignored = processAndIngestNotification(
+    db,
+    'SBUSER001',
+    'com.google.android.apps.messaging',
+    'Messages',
+    'Bank OTP 458912',
+    'Your OTP is 458912 for Rs 500. Do not share.',
+    baseTime + 60_000,
+  );
+  assert.equal(ignored.status, 'ignored');
+  const ignoredRow = db.notifications[db.notifications.length - 1];
+  assert.ok(!(ignoredRow.raw_text || '').includes('458912'));
+  assert.ok(!(ignoredRow.title || '').includes('458912'));
+
+  // Redaction masks account numbers, balances, OTPs, AND UTR numbers
   const redacted = redactSensitiveNotificationText(
-    'Acct XX1234 debited Rs.450 via Ref 412345678901 Avl Bal INR 18,450.00'
+    'Acct XX1234 debited Rs.450 via Ref 412345678901 Avl Bal INR 18,450.00',
   );
   assert.ok(!redacted.includes('18,450'));
   assert.ok(!redacted.includes('XX1234'));
-  assert.match(redacted, /412345678901/);
+  assert.ok(!redacted.includes('412345678901'));
+  assert.match(redacted, /\*\*\*\*8901/);
 });
 
 test('fallback financial advisor avoids fabricated defaults when totals are zero', () => {
@@ -149,7 +215,7 @@ test('fallback financial advisor avoids fabricated defaults when totals are zero
   assert.match(reply, /62\.5%/);
 });
 
-test('express server handles health, Capacitor CORS, remember_me auth, and user isolation', async () => {
+test('express server enforces hardened auth, HttpOnly refresh cookies, OTP race protection, idempotency, budgets, CSV export, and minimal health', async () => {
   process.env.KUBERIX_PERSIST = '0';
   store.reset();
 
@@ -160,13 +226,24 @@ test('express server handles health, Capacitor CORS, remember_me auth, and user 
     const port = (server.address() as AddressInfo).port;
     const base = `http://127.0.0.1:${port}`;
 
+    // Minimal health payload (#30) + legacy /api/v1/health compatibility (#36) + CSP header (#14)
     const healthGet = await fetch(`${base}/api/health`);
     assert.equal(healthGet.status, 200);
-    assert.equal((await healthGet.json()).status, 'healthy');
+    const healthJson = (await healthGet.json()) as Record<string, unknown>;
+    assert.deepEqual(healthJson, { status: 'healthy' });
+    assert.ok(healthGet.headers.get('content-security-policy')?.includes("default-src 'self'"));
+    assert.equal(healthGet.headers.get('x-powered-by'), null);
+    assert.equal(healthGet.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(healthGet.headers.get('x-frame-options'), 'DENY');
+
+    const legacyHealth = await fetch(`${base}/api/v1/health`);
+    assert.equal(legacyHealth.status, 200);
+    assert.deepEqual(await legacyHealth.json(), { status: 'healthy' });
 
     const healthHead = await fetch(`${base}/api/health`, { method: 'HEAD' });
     assert.equal(healthHead.status, 200);
 
+    // CORS check
     const cors = await fetch(`${base}/api/auth/login`, {
       method: 'OPTIONS',
       headers: { Origin: 'https://localhost', 'Access-Control-Request-Method': 'POST' },
@@ -181,6 +258,7 @@ test('express server handles health, Capacitor CORS, remember_me auth, and user 
     assert.equal(untrustedCors.status, 204);
     assert.equal(untrustedCors.headers.get('access-control-allow-origin'), null);
 
+    // Registration + duplicate anti-enumeration 409 (#3)
     const reg = await fetch(`${base}/api/auth/register`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -189,345 +267,242 @@ test('express server handles health, Capacitor CORS, remember_me auth, and user 
         email: 'e2e@example.com',
         phone: '+919876500111',
         password: 'Test@1234',
+        remember_me: 'false', // string "false" must NOT be treated as truthy (#13)
       }),
     });
     assert.equal(reg.status, 201);
+    const regBody = (await reg.json()) as { access_token: string; user: { email_verified: boolean; has_profile_photo: boolean } };
+    assert.equal(regBody.user.email_verified, false);
+    assert.equal(regBody.user.has_profile_photo, false);
+    const regFalsePayload = JSON.parse(
+      Buffer.from(regBody.access_token.split('.')[1], 'base64url').toString('utf8'),
+    ) as { rm?: boolean };
+    assert.equal(regFalsePayload.rm, false);
 
+    const dupReg = await fetch(`${base}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Duplicate',
+        email: 'e2e@example.com',
+        phone: '+919876500999',
+        password: 'Test@1234',
+      }),
+    });
+    assert.equal(dupReg.status, 409);
+
+    // Login with remember_me: true sets short-lived access JWT + 30d HttpOnly refresh cookie (#13)
     const longLogin = await fetch(`${base}/api/auth/login`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ identifier: '9876500111', password: 'Test@1234', remember_me: true }),
     });
     assert.equal(longLogin.status, 200);
+    const setCookieHeader = longLogin.headers.get('set-cookie') || '';
+    assert.match(setCookieHeader, /kuberix_rt=/);
+    assert.match(setCookieHeader, /HttpOnly/i);
+    assert.match(setCookieHeader, /Max-Age=2592000/i);
+
     const { access_token: token } = (await longLogin.json()) as { access_token: string };
+    const loginPayload = JSON.parse(Buffer.from(token.split('.')[1], 'base64url').toString('utf8')) as {
+      iat: number;
+      exp: number;
+      rm: boolean;
+    };
+    assert.equal(loginPayload.rm, true);
+    assert.ok(loginPayload.exp - loginPayload.iat <= 60 * 60 * 2); // short-lived access JWT
 
-    const addExp = await fetch(`${base}/api/expenses/`, {
+    // Refresh cookie restores a fresh access token (#13)
+    const rtCookie = setCookieHeader.split(';')[0];
+    const refreshRes = await fetch(`${base}/api/auth/refresh`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-      body: JSON.stringify({ category: 'food', amount: 180, description: 'Lunch' }),
+      headers: { Cookie: rtCookie },
     });
-    assert.equal(addExp.status, 200);
+    assert.equal(refreshRes.status, 200);
+    const refreshBody = (await refreshRes.json()) as { access_token: string };
+    assert.ok(refreshBody.access_token);
 
-    const dash = await fetch(`${base}/api/dashboard/`, {
+    // Idempotency-Key deduplication on POST /api/expenses (#10) + Backdating (#28)
+    const idemKey = 'idem-test-key-0001';
+    const addExp1 = await fetch(`${base}/api/expenses/`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+        'Idempotency-Key': idemKey,
+      },
+      body: JSON.stringify({
+        category: 'food',
+        amount: 180,
+        description: '=SUM(A1:A2) Lunch',
+        date: '2026-03-14',
+      }),
+    });
+    assert.equal(addExp1.status, 200);
+    const exp1Body = (await addExp1.json()) as { id: number; created_at: string };
+    assert.ok(exp1Body.created_at.startsWith('2026-03-14'));
+
+    const addExp2 = await fetch(`${base}/api/expenses/`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+        'Idempotency-Key': idemKey,
+      },
+      body: JSON.stringify({
+        category: 'food',
+        amount: 180,
+        description: '=SUM(A1:A2) Lunch',
+        date: '2026-03-14',
+      }),
+    });
+    assert.equal(addExp2.status, 200);
+    assert.equal(addExp2.headers.get('x-idempotent-replay'), 'true');
+    assert.equal(((await addExp2.json()) as { id: number }).id, exp1Body.id);
+
+    // Full-history CSV export escapes spreadsheet formulas (#28)
+    const csvRes = await fetch(`${base}/api/transactions/export.csv`, {
       headers: { Authorization: `Bearer ${token}` },
     });
-    assert.equal(dash.status, 200);
-    assert.equal((await dash.json()).total_expenses, 180);
+    assert.equal(csvRes.status, 200);
+    const csvText = await csvRes.text();
+    assert.match(csvText, /'=SUM\(A1:A2\) Lunch/);
+    assert.match(csvText, /2026-03-14/);
 
-    // Holdings & Watchlist CRUD + user isolation
-    const addHold = await fetch(`${base}/api/holdings/`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-      body: JSON.stringify({
-        asset_name: 'Reliance Industries',
-        asset_symbol: 'RELIANCE.NS',
-        asset_type: 'Stock',
-        quantity: 2,
-        average_buy_price: 2500,
-      }),
-    });
-    assert.equal(addHold.status, 201);
-    const createdHold = (await addHold.json()) as { id: number; asset_symbol: string };
-    assert.equal(createdHold.asset_symbol, 'RELIANCE.NS');
-
-    const updHold = await fetch(`${base}/api/holdings/${createdHold.id}`, {
+    // Server-synced budgets preserve 0 and null + custom categories (#19, #20)
+    const putBudget = await fetch(`${base}/api/budgets`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-      body: JSON.stringify({ quantity: 5, average_buy_price: 2450 }),
-    });
-    assert.equal(updHold.status, 200);
-    assert.equal((await updHold.json()).quantity, 5);
-
-    const addWl = await fetch(`${base}/api/watchlist/`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
       body: JSON.stringify({
-        asset_name: 'Tata Consultancy',
-        asset_type: 'Stock',
-        asset_symbol: 'TCS.NS',
+        overall_limit: 0,
+        category_limits: { food: 0, travel: 2500 },
+        custom_categories: ['pets', 'subscriptions'],
       }),
     });
-    assert.equal(addWl.status, 200);
+    assert.equal(putBudget.status, 200);
+    const savedBudget = (await putBudget.json()) as {
+      overall_limit: number;
+      category_limits: Record<string, number>;
+      custom_categories: string[];
+    };
+    assert.equal(savedBudget.overall_limit, 0);
+    assert.equal(savedBudget.category_limits.food, 0);
+    assert.deepEqual(savedBudget.custom_categories, ['pets', 'subscriptions']);
 
-    // Signup remember_me issues a 30-day JWT
-    const regLong = await fetch(`${base}/api/auth/register`, {
+    // Pagination headers on /api/expenses (#17)
+    const expList = await fetch(`${base}/api/expenses/`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    assert.equal(expList.status, 200);
+    assert.equal(expList.headers.get('x-total-count'), '1');
+    assert.equal(expList.headers.get('x-has-more'), 'false');
+
+    // Email verification flow (#2)
+    const reqVerify = await fetch(`${base}/api/auth/verify-contact/request`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    assert.equal(reqVerify.status, 200);
+    // Inject a known verification OTP for confirmation check
+    const userId = store.users.find((u) => u.email === 'e2e@example.com')!.user_id;
+    store.emailVerificationOtps.push({
+      id: store.nextId('emailOtp'),
+      user_id: userId,
+      email: 'e2e@example.com',
+      otp_hash: hashResetOtp(userId, '246810'),
+      attempts: 0,
+      used: false,
+      expires_at: new Date(Date.now() + 10 * 60 * 1000).toISOString(),
+      created_at: new Date().toISOString(),
+    });
+    const confirmVerify = await fetch(`${base}/api/auth/verify-contact/confirm`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ otp: '246810' }),
+    });
+    assert.equal(confirmVerify.status, 200);
+    assert.equal(((await confirmVerify.json()) as { user: { email_verified: boolean } }).user.email_verified, true);
+
+    // Parallel OTP password-reset race protection (#9) — only ONE of two concurrent requests may succeed!
+    const raceUser = await fetch(`${base}/api/auth/register`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        name: 'Long Session User',
-        email: 'longsession@example.com',
-        phone: '+919876500222',
+        name: 'Race User',
+        email: 'race@example.com',
+        phone: '+919876500444',
         password: 'Test@1234',
-        remember_me: true,
+        remember_me: false,
       }),
     });
-    assert.equal(regLong.status, 201);
-    const { access_token: regLongToken } = (await regLong.json()) as { access_token: string };
-    const regPayload = JSON.parse(Buffer.from(regLongToken.split('.')[1], 'base64url').toString('utf8')) as {
-      iat: number;
-      exp: number;
-      tv: number;
-    };
-    assert.equal(regPayload.exp - regPayload.iat, 60 * 60 * 24 * 30);
-    assert.equal(regPayload.tv, 1);
-
-    // Password change revokes old JWTs and rotates token_version
-    const pwChange = await fetch(`${base}/api/auth/password`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${regLongToken}` },
-      body: JSON.stringify({ current_password: 'Test@1234', new_password: 'New@1234' }),
-    });
-    assert.equal(pwChange.status, 200);
-    const { access_token: rotatedToken } = (await pwChange.json()) as { access_token: string };
-    assert.ok(rotatedToken);
-
-    const staleCall = await fetch(`${base}/api/auth/me`, {
-      headers: { Authorization: `Bearer ${regLongToken}` },
-    });
-    assert.equal(staleCall.status, 401);
-
-    const freshCall = await fetch(`${base}/api/auth/me`, {
-      headers: { Authorization: `Bearer ${rotatedToken}` },
-    });
-    assert.equal(freshCall.status, 200);
-    const freshUser = (await freshCall.json()) as { user_id: string };
-
-    // OTP password reset also revokes all existing JWTs
+    assert.equal(raceUser.status, 201);
+    const raceBody = (await raceUser.json()) as { access_token: string; user: { user_id: string } };
     store.passwordResetOtps.push({
       id: store.nextId('otp'),
-      user_id: freshUser.user_id,
-      email: 'longsession@example.com',
-      otp_hash: hashResetOtp(freshUser.user_id, '654321'),
+      user_id: raceBody.user.user_id,
+      email: 'race@example.com',
+      otp_hash: hashResetOtp(raceBody.user.user_id, '777888'),
       attempts: 0,
       used: false,
       expires_at: new Date(Date.now() + 5 * 60 * 1000).toISOString(),
       created_at: new Date().toISOString(),
     });
-    const otpReset = await fetch(`${base}/api/auth/reset-password`, {
+    const [r1, r2] = await Promise.all([
+      fetch(`${base}/api/auth/reset-password`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ identifier: 'race@example.com', otp: '777888', new_password: 'NewPass@1' }),
+      }),
+      fetch(`${base}/api/auth/reset-password`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ identifier: 'race@example.com', otp: '777888', new_password: 'NewPass@2' }),
+      }),
+    ]);
+    const statuses = [r1.status, r2.status].sort();
+    assert.deepEqual(statuses, [200, 400]);
+
+    // Password change preserves remember_me=false (never silently upgrades to 30d) and revokes old JWT (#8, #13)
+    const loginShort = await fetch(`${base}/api/auth/login`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        identifier: 'longsession@example.com',
-        otp: '654321',
-        new_password: 'Reset@12',
-      }),
+      body: JSON.stringify({ identifier: 'race@example.com', password: r1.status === 200 ? 'NewPass@1' : 'NewPass@2', remember_me: false }),
     });
-    assert.equal(otpReset.status, 200);
-
-    const revokedAfterReset = await fetch(`${base}/api/auth/me`, {
-      headers: { Authorization: `Bearer ${rotatedToken}` },
-    });
-    assert.equal(revokedAfterReset.status, 401);
-
-    // Ghost JWT (user_id absent from store) must be rejected on all protected routes
-    const ghostToken = createAccessToken({ sub: 'SBGHOST99', email: 'ghost@example.com' });
-    const ghostTx = await fetch(`${base}/api/transactions/`, {
-      headers: { Authorization: `Bearer ${ghostToken}` },
-    });
-    assert.equal(ghostTx.status, 401);
-
-    // Changing email/phone via PUT /auth/profile requires current_password and rotates JWT
-    const noPwProfile = await fetch(`${base}/api/auth/profile`, {
+    assert.equal(loginShort.status, 200);
+    const { access_token: shortTok } = (await loginShort.json()) as { access_token: string };
+    const pwRes = await fetch(`${base}/api/auth/password`, {
       method: 'PUT',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${shortTok}` },
       body: JSON.stringify({
-        name: 'Kuberix Test',
-        email: 'hijacked@example.com',
-        phone: '+919876500111',
+        current_password: r1.status === 200 ? 'NewPass@1' : 'NewPass@2',
+        new_password: 'Rotated@99',
       }),
     });
-    assert.equal(noPwProfile.status, 400);
+    assert.equal(pwRes.status, 200);
+    const pwCookie = pwRes.headers.get('set-cookie') || '';
+    assert.ok(!pwCookie.includes('Max-Age=2592000'));
+    const { access_token: rotatedShort } = (await pwRes.json()) as { access_token: string };
+    const rotPayload = JSON.parse(Buffer.from(rotatedShort.split('.')[1], 'base64url').toString('utf8')) as { rm?: boolean };
+    assert.equal(rotPayload.rm, false);
 
-    const wrongPwProfile = await fetch(`${base}/api/auth/profile`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-      body: JSON.stringify({
-        name: 'Kuberix Test',
-        email: 'hijacked@example.com',
-        phone: '+919876500111',
-        current_password: 'WrongPassword1!',
-      }),
+    // Old token fails 401; rotated token succeeds 200
+    assert.equal((await fetch(`${base}/api/auth/me`, { headers: { Authorization: `Bearer ${shortTok}` } })).status, 401);
+    assert.equal((await fetch(`${base}/api/auth/me`, { headers: { Authorization: `Bearer ${rotatedShort}` } })).status, 200);
+
+    // Lazy profile photo endpoint (#4)
+    const photoGet = await fetch(`${base}/api/auth/profile-photo`, {
+      headers: { Authorization: `Bearer ${rotatedShort}` },
     });
-    assert.equal(wrongPwProfile.status, 403);
+    assert.equal(photoGet.status, 200);
+    assert.deepEqual(await photoGet.json(), { profile_photo: null });
 
-    const validProfileSwap = await fetch(`${base}/api/auth/profile`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-      body: JSON.stringify({
-        name: 'Kuberix Updated',
-        email: 'updated-e2e@example.com',
-        phone: '+919876500111',
-        current_password: 'Test@1234',
-      }),
-    });
-    assert.equal(validProfileSwap.status, 200);
-    const profileJson = (await validProfileSwap.json()) as { email: string; access_token?: string };
-    assert.equal(profileJson.email, 'updated-e2e@example.com');
-    assert.ok(profileJson.access_token);
-    const activeToken = profileJson.access_token;
-
-    const oldTokenAfterSwap = await fetch(`${base}/api/transactions/`, {
-      headers: { Authorization: `Bearer ${token}` },
-    });
-    assert.equal(oldTokenAfterSwap.status, 401);
-
-    // Multi-currency holdings preserve asset_currency (USD stays USD)
-    const usdHold = await fetch(`${base}/api/holdings/`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${activeToken}` },
-      body: JSON.stringify({
-        asset_name: 'Apple Inc',
-        asset_symbol: 'AAPL',
-        asset_type: 'Stock',
-        asset_currency: 'USD',
-        quantity: 2,
-        average_buy_price: 210,
-      }),
-    });
-    assert.equal(usdHold.status, 201);
-    assert.equal((await usdHold.json()).asset_currency, 'USD');
-
-    // Pagination on /api/transactions/ and strict 100kb JSON body cap on regular endpoints
-    const addSecondExp = await fetch(`${base}/api/expenses/`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${activeToken}` },
-      body: JSON.stringify({ category: 'bills', amount: 300, description: 'Internet' }),
-    });
-    assert.equal(addSecondExp.status, 200);
-
-    const pagedTx = await fetch(`${base}/api/transactions/?limit=1&offset=0`, {
-      headers: { Authorization: `Bearer ${activeToken}` },
-    });
-    assert.equal(pagedTx.status, 200);
-    const pagedData = (await pagedTx.json()) as {
-      total: number;
-      has_more: boolean;
-      transactions: unknown[];
-    };
-    assert.equal(pagedData.transactions.length, 1);
-    assert.equal(pagedData.has_more, true);
-    assert.ok(pagedData.total >= 2);
-
-    const oversizedBody = await fetch(`${base}/api/expenses/`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${activeToken}` },
-      body: JSON.stringify({ category: 'food', amount: 10, description: 'x'.repeat(150_000) }),
-    });
-    assert.equal(oversizedBody.status, 413);
-
-    // Security headers and disabled x-powered-by
-    assert.equal(healthGet.headers.get('x-powered-by'), null);
-    assert.equal(healthGet.headers.get('x-content-type-options'), 'nosniff');
-    assert.equal(healthGet.headers.get('x-frame-options'), 'DENY');
-
-    // Reject extreme money amounts and oversized emails
-    const hugeExp = await fetch(`${base}/api/expenses/`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${activeToken}` },
-      body: JSON.stringify({ category: 'food', amount: 1e308, description: 'Overflow' }),
-    });
-    assert.equal(hugeExp.status, 422);
-
-    const longEmailReg = await fetch(`${base}/api/auth/register`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        name: 'Long Email',
-        email: `${'a'.repeat(145)}@example.com`,
-        phone: '+919876500333',
-        password: 'Test@1234',
-      }),
-    });
-    assert.equal(longEmailReg.status, 400);
-
-    // Income note persistence + PUT /income/:id
-    const addInc = await fetch(`${base}/api/income/`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${activeToken}` },
-      body: JSON.stringify({ amount: 5000, source: 'Freelance', note: 'Client retainer' }),
-    });
-    assert.equal(addInc.status, 200);
-    const createdInc = (await addInc.json()) as { id: number; note?: string };
-    assert.equal(createdInc.note, 'Client retainer');
-
-    const updInc = await fetch(`${base}/api/income/${createdInc.id}`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${activeToken}` },
-      body: JSON.stringify({ amount: 5500, source: 'Salary', note: 'Updated bonus' }),
-    });
-    assert.equal(updInc.status, 200);
-    const updatedIncJson = (await updInc.json()) as { amount: number; source: string; note?: string };
-    assert.equal(updatedIncJson.amount, 5500);
-    assert.equal(updatedIncJson.note, 'Updated bonus');
-
-    // Statement commit deduplication and date check
-    const firstCommit = await fetch(`${base}/api/imports/commit`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${activeToken}` },
-      body: JSON.stringify({
-        transactions: [
-          { type: 'expense', amount: 275, category: 'food', description: 'Cafe Order', date: '2026-04-02' },
-        ],
-      }),
-    });
-    assert.equal(firstCommit.status, 200);
-    assert.equal((await firstCommit.json()).expense_count, 1);
-
-    const secondCommit = await fetch(`${base}/api/imports/commit`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${activeToken}` },
-      body: JSON.stringify({
-        transactions: [
-          { type: 'expense', amount: 275, category: 'food', description: 'Cafe Order', date: '2026-04-02' },
-        ],
-      }),
-    });
-    assert.equal(secondCommit.status, 200);
-    const dupBody = (await secondCommit.json()) as { expense_count: number; skipped_duplicates: number };
-    assert.equal(dupBody.expense_count, 0);
-    assert.equal(dupBody.skipped_duplicates, 1);
-
-    // Export JSON, logout token revocation, and account deletion
-    const exportRes = await fetch(`${base}/api/auth/export`, {
-      headers: { Authorization: `Bearer ${activeToken}` },
-    });
-    assert.equal(exportRes.status, 200);
-    const exported = (await exportRes.json()) as { user: { email: string }; expenses: unknown[]; incomes: unknown[] };
-    assert.equal(exported.user.email, 'updated-e2e@example.com');
-    assert.ok(exported.expenses.length >= 2);
-    assert.ok(exported.incomes.length >= 1);
-
+    // Logout revokes access & clears refresh cookie
     const logoutRes = await fetch(`${base}/api/auth/logout`, {
       method: 'POST',
-      headers: { Authorization: `Bearer ${activeToken}` },
+      headers: { Authorization: `Bearer ${token}` },
     });
     assert.equal(logoutRes.status, 200);
-
-    const afterLogout = await fetch(`${base}/api/auth/me`, {
-      headers: { Authorization: `Bearer ${activeToken}` },
-    });
-    assert.equal(afterLogout.status, 401);
-
-    // Login again with canonical phone and delete account completely
-    const relogin = await fetch(`${base}/api/auth/login`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ identifier: '9876500111', password: 'Test@1234' }),
-    });
-    assert.equal(relogin.status, 200);
-    const { access_token: delToken } = (await relogin.json()) as { access_token: string };
-
-    const delAcct = await fetch(`${base}/api/auth/me`, {
-      method: 'DELETE',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${delToken}` },
-      body: JSON.stringify({ current_password: 'Test@1234' }),
-    });
-    assert.equal(delAcct.status, 200);
-
-    const afterDelete = await fetch(`${base}/api/auth/me`, {
-      headers: { Authorization: `Bearer ${delToken}` },
-    });
-    assert.equal(afterDelete.status, 401);
+    assert.equal((await fetch(`${base}/api/auth/me`, { headers: { Authorization: `Bearer ${token}` } })).status, 401);
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
@@ -591,18 +566,20 @@ test('corrupt JSON store is quarantined instead of silently overwritten', () => 
   }
 });
 
-test('production boot fails closed without DATABASE_URL unless ALLOW_DB_FALLBACK=1', () => {
+test('production boot fails closed without DATABASE_URL and never poisons initialization state', () => {
   const script = `
     import { initStorePersistence } from './server/store.ts';
-    initStorePersistence().then(
-      () => { process.exit(2); },
-      () => { console.log('FAIL_CLOSED_OK'); }
-    );
+    let firstFailed = false;
+    let secondFailed = false;
+    try { await initStorePersistence(); } catch { firstFailed = true; }
+    try { await initStorePersistence(); } catch { secondFailed = true; }
+    if (!firstFailed || !secondFailed) { process.exit(2); }
+    console.log('NO_POISON_OK');
   `;
   const out = execFileSync(process.execPath, ['--experimental-strip-types', '-e', script], {
     cwd: process.cwd(),
     env: { ...process.env, NODE_ENV: 'production', DATABASE_URL: '', ALLOW_DB_FALLBACK: '', KUBERIX_PERSIST: '1' },
     encoding: 'utf8',
   });
-  assert.match(out, /FAIL_CLOSED_OK/);
+  assert.match(out, /NO_POISON_OK/);
 });

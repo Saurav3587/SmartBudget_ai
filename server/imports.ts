@@ -373,10 +373,16 @@ export function parseCsvStatementText(text: string): ParsedStatementTx[] {
   return parsed;
 }
 
-async function callGeminiMultimodal(prompt: string, mimeType: string, b64Data: string, maxTokens = 2048): Promise<unknown> {
+async function callGeminiMultimodal(
+  prompt: string,
+  mimeType: string,
+  b64Data: string,
+  maxTokens = 2048,
+  signal?: AbortSignal,
+): Promise<unknown> {
   const apiKey = (process.env.GEMINI_API_KEY || '').trim();
   if (!apiKey) {
-    throw new Error('GEMINI_API_KEY is not configured');
+    throw new Error('AI document scanning is not configured on this server.');
   }
 
   const payload = {
@@ -396,11 +402,16 @@ async function callGeminiMultimodal(prompt: string, mimeType: string, b64Data: s
     },
   };
 
-  let lastError = 'Gemini extraction failed';
+  let lastError = 'AI extraction failed';
   for (const modelName of MULTIMODAL_MODELS) {
+    if (signal?.aborted) {
+      throw new Error('Request cancelled');
+    }
+    const controller = new AbortController();
+    const onAbort = () => controller.abort();
+    signal?.addEventListener('abort', onAbort, { once: true });
+    const timeout = setTimeout(() => controller.abort(), 25_000);
     try {
-      const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), 25000);
       const resp = await fetch(
         `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent`,
         {
@@ -410,7 +421,6 @@ async function callGeminiMultimodal(prompt: string, mimeType: string, b64Data: s
           signal: controller.signal,
         }
       );
-      clearTimeout(timeout);
       if (resp.ok) {
         const body = (await resp.json()) as {
           candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
@@ -421,11 +431,17 @@ async function callGeminiMultimodal(prompt: string, mimeType: string, b64Data: s
           return JSON.parse(cleaned);
         }
       } else {
-        lastError = `HTTP ${resp.status}`;
+        lastError = `Upstream HTTP ${resp.status}`;
         if (resp.status === 400 || resp.status === 401 || resp.status === 403) break;
       }
     } catch (err) {
-      lastError = err instanceof Error ? err.message : String(err);
+      if (signal?.aborted) {
+        throw new Error('Request cancelled');
+      }
+      lastError = err instanceof Error && err.name === 'AbortError' ? 'AI service timed out' : 'AI extraction failed';
+    } finally {
+      clearTimeout(timeout);
+      signal?.removeEventListener('abort', onAbort);
     }
   }
   throw new Error(lastError);
@@ -459,7 +475,7 @@ function normalizeAiStatementItems(raw: unknown): ParsedStatementTx[] {
   return result;
 }
 
-export async function extractUpiOrReceipt(imageData: string) {
+export async function extractUpiOrReceipt(imageData: string, signal?: AbortSignal) {
   const { mimeType, b64Data } = splitDataUrl(imageData);
   if (!mimeType.startsWith('image/')) {
     throw new Error('Uploaded file must be an image');
@@ -472,7 +488,7 @@ export async function extractUpiOrReceipt(imageData: string) {
     "category (expense: ['food','bills','travel','shopping','entertainment','health','education','other']; income: ['Salary','Freelance','Investment','Rental','Gift','Other']), " +
     "description (string), payment_app (string), transaction_date ('YYYY-MM-DD' or null), confidence ('high'|'medium'|'low'), warning (string or null).";
 
-  let raw = await callGeminiMultimodal(prompt, mimeType, b64Data, 512);
+  let raw = await callGeminiMultimodal(prompt, mimeType, b64Data, 512, signal);
   if (Array.isArray(raw) && raw.length > 0) raw = raw[0];
   if (!raw || typeof raw !== 'object') {
     throw new Error('Unexpected response format from AI scanner');
@@ -506,7 +522,7 @@ export async function extractUpiOrReceipt(imageData: string) {
   };
 }
 
-export async function parseBankStatement(fileName: string, fileData: string) {
+export async function parseBankStatement(fileName: string, fileData: string, signal?: AbortSignal) {
   const { mimeType, b64Data } = splitDataUrl(fileData);
   const extMatch = (fileName || '').toLowerCase().match(/(\.[^.]+)$/);
   const ext = extMatch ? extMatch[1] : '';
@@ -523,7 +539,7 @@ export async function parseBankStatement(fileName: string, fileData: string) {
         'Extract bank statement transactions from this text. Return a JSON array of objects with keys: ' +
         "date ('YYYY-MM-DD' or null), type ('income' or 'expense'), amount (positive number), category, description. Ignore opening/closing balances.";
       const b64Txt = Buffer.from(text.slice(0, 60000), 'utf8').toString('base64');
-      const aiItems = await callGeminiMultimodal(prompt, 'text/plain', b64Txt, 4096);
+      const aiItems = await callGeminiMultimodal(prompt, 'text/plain', b64Txt, 4096, signal);
       items = normalizeAiStatementItems(aiItems);
       source = 'gemini_statement';
     }
@@ -531,7 +547,7 @@ export async function parseBankStatement(fileName: string, fileData: string) {
     const prompt =
       'Extract all debit and credit transactions from this bank statement PDF. Return a JSON array of objects (up to 100 transactions) with keys: ' +
       "date ('YYYY-MM-DD' or null), type ('income' or 'expense'), amount (positive number), category, description. Skip summary rows.";
-    const aiItems = await callGeminiMultimodal(prompt, 'application/pdf', b64Data, 4096);
+    const aiItems = await callGeminiMultimodal(prompt, 'application/pdf', b64Data, 4096, signal);
     items = normalizeAiStatementItems(aiItems);
     source = 'gemini_pdf';
   } else {

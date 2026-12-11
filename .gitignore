@@ -1,10 +1,12 @@
 # Secrets, keys, and env
 .env
 .env.*
+!.env.example
 *.keystore
 *.jks
 *.pem
 *.p12
+*.apk
 android/**/app-debug.apk
 android/**/app-release*.apk
 frontend-react/android/**/app-debug.apk

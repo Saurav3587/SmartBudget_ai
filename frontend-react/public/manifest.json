@@ -1,18 +1,30 @@
 {
   "short_name": "Kuberix",
-  "name": "Kuberix — AI Financial Intelligence",
-  "description": "AI-powered personal wealth management and financial intelligence application",
+  "name": "Kuberix — SmartBudget AI",
+  "description": "Intelligent personal finance, automated UPI ledger, receipt scanner, and AI financial advisor.",
   "icons": [
+    {
+      "src": "/icon-192.png",
+      "type": "image/png",
+      "sizes": "192x192",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/icon-512.png",
+      "type": "image/png",
+      "sizes": "512x512",
+      "purpose": "any maskable"
+    },
     {
       "src": "/logo.svg",
       "type": "image/svg+xml",
-      "sizes": "192x192 512x512",
-      "purpose": "any maskable"
+      "sizes": "any",
+      "purpose": "any"
     }
   ],
   "start_url": "/",
-  "background_color": "#080c14",
-  "theme_color": "#b87b20",
+  "background_color": "#FFF6EE",
+  "theme_color": "#D9481C",
   "display": "standalone",
   "orientation": "portrait",
   "scope": "/"

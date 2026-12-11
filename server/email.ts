@@ -15,40 +15,19 @@ export function isEmailServiceConfigured(): boolean {
   return Boolean(apiKey && senderEmail);
 }
 
-export async function sendPasswordResetEmail(
+async function sendBrevoEmail(
   recipientEmail: string,
   recipientName: string,
-  otpCode: string
+  subject: string,
+  htmlBody: string,
 ): Promise<void> {
   const apiKey = (process.env.BREVO_API_KEY || '').trim();
   const senderEmail = (process.env.BREVO_SENDER_EMAIL || '').trim();
   const senderName = (process.env.BREVO_SENDER_NAME || 'Kuberix').trim() || 'Kuberix';
 
   if (!(apiKey && senderEmail)) {
-    throw new Error('Password reset email service is not configured.');
+    throw new Error('Email service is not configured.');
   }
-
-  const safeName = escapeHtml(recipientName || 'there');
-  const safeOtp = escapeHtml(otpCode);
-  const subject = 'Your Kuberix password reset code';
-
-  const htmlBody = `
-    <div style="font-family: 'Segoe UI', Arial, sans-serif; max-width: 480px; margin: 0 auto; background: #faf8f5; padding: 24px; border-radius: 16px; border: 1px solid #e5e0d8; color: #1c1917;">
-      <div style="text-align: center; margin-bottom: 18px;">
-        <h2 style="margin: 0; font-size: 20px; color: #1c1917;">Kuberix Password Reset</h2>
-      </div>
-      <p style="font-size: 14px; line-height: 1.5; margin: 0 0 14px;">Hi ${safeName},</p>
-      <p style="font-size: 14px; line-height: 1.5; margin: 0 0 18px;">
-        Use the 6-digit verification code below to set a new password for your Kuberix account:
-      </p>
-      <div style="background: #ffffff; border: 1px dashed #d4a017; border-radius: 12px; padding: 16px; text-align: center; margin-bottom: 18px;">
-        <span style="font-size: 28px; font-weight: 800; letter-spacing: 6px; color: #b45309;">${safeOtp}</span>
-      </div>
-      <p style="font-size: 12.5px; color: #57534e; line-height: 1.5; margin: 0;">
-        This code expires in <strong>10 minutes</strong>. If you did not request a password reset, you can safely ignore this email.
-      </p>
-    </div>
-  `;
 
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 10_000);
@@ -69,14 +48,68 @@ export async function sendPasswordResetEmail(
       signal: controller.signal,
     });
     if (!resp.ok) {
-      throw new Error('Password reset email delivery failed');
+      throw new Error('Email delivery failed');
     }
   } catch (err) {
     if (err instanceof Error && err.name === 'AbortError') {
-      throw new Error('Password reset email provider timed out. Please retry shortly.');
+      throw new Error('Email provider timed out. Please retry shortly.');
     }
     throw err;
   } finally {
     clearTimeout(timeout);
   }
+}
+
+export async function sendPasswordResetEmail(
+  recipientEmail: string,
+  recipientName: string,
+  otpCode: string,
+): Promise<void> {
+  const safeName = escapeHtml(recipientName || 'there');
+  const safeOtp = escapeHtml(otpCode);
+  const htmlBody = `
+    <div style="font-family: 'Segoe UI', Arial, sans-serif; max-width: 480px; margin: 0 auto; background: #faf8f5; padding: 24px; border-radius: 16px; border: 1px solid #e5e0d8; color: #1c1917;">
+      <div style="text-align: center; margin-bottom: 18px;">
+        <h2 style="margin: 0; font-size: 20px; color: #1c1917;">Kuberix Password Reset</h2>
+      </div>
+      <p style="font-size: 14px; line-height: 1.5; margin: 0 0 14px;">Hi ${safeName},</p>
+      <p style="font-size: 14px; line-height: 1.5; margin: 0 0 18px;">
+        Use the 6-digit verification code below to set a new password for your Kuberix account:
+      </p>
+      <div style="background: #ffffff; border: 1px dashed #d4a017; border-radius: 12px; padding: 16px; text-align: center; margin-bottom: 18px;">
+        <span style="font-size: 28px; font-weight: 800; letter-spacing: 6px; color: #b45309;">${safeOtp}</span>
+      </div>
+      <p style="font-size: 12.5px; color: #57534e; line-height: 1.5; margin: 0;">
+        This code expires in <strong>10 minutes</strong>. If you did not request a password reset, you can safely ignore this email.
+      </p>
+    </div>
+  `;
+  await sendBrevoEmail(recipientEmail, recipientName, 'Your Kuberix password reset code', htmlBody);
+}
+
+export async function sendContactVerificationEmail(
+  recipientEmail: string,
+  recipientName: string,
+  otpCode: string,
+): Promise<void> {
+  const safeName = escapeHtml(recipientName || 'there');
+  const safeOtp = escapeHtml(otpCode);
+  const htmlBody = `
+    <div style="font-family: 'Segoe UI', Arial, sans-serif; max-width: 480px; margin: 0 auto; background: #faf8f5; padding: 24px; border-radius: 16px; border: 1px solid #e5e0d8; color: #1c1917;">
+      <div style="text-align: center; margin-bottom: 18px;">
+        <h2 style="margin: 0; font-size: 20px; color: #1c1917;">Verify Your Kuberix Email</h2>
+      </div>
+      <p style="font-size: 14px; line-height: 1.5; margin: 0 0 14px;">Hi ${safeName},</p>
+      <p style="font-size: 14px; line-height: 1.5; margin: 0 0 18px;">
+        Enter this 6-digit verification code in Kuberix to confirm ownership of this email address:
+      </p>
+      <div style="background: #ffffff; border: 1px dashed #d9481c; border-radius: 12px; padding: 16px; text-align: center; margin-bottom: 18px;">
+        <span style="font-size: 28px; font-weight: 800; letter-spacing: 6px; color: #b53a14;">${safeOtp}</span>
+      </div>
+      <p style="font-size: 12.5px; color: #57534e; line-height: 1.5; margin: 0;">
+        This code expires in <strong>15 minutes</strong>. If you did not request this verification, you can safely ignore this email.
+      </p>
+    </div>
+  `;
+  await sendBrevoEmail(recipientEmail, recipientName, 'Verify your Kuberix email address', htmlBody);
 }

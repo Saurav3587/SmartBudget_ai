@@ -3,6 +3,7 @@ services:
     name: smartbudget-ai
     env: node
     plan: free
+    numInstances: 1
     buildCommand: "npm ci --include=dev && npm run build"
     startCommand: "npm start"
     healthCheckPath: /api/health
@@ -19,6 +20,10 @@ services:
         value: "https://smartbudget-ai-c8sf.onrender.com"
       - key: ALLOW_DB_FALLBACK
         value: "0"
+      - key: AI_DAILY_USER_LIMIT
+        value: "40"
+      - key: AI_DAILY_GLOBAL_LIMIT
+        value: "500"
       - key: GEMINI_API_KEY
         sync: false
       - key: BREVO_API_KEY

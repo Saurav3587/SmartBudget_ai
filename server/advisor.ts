@@ -145,7 +145,8 @@ export function generateFallbackFinancialAdvice(query: string, metrics: AdvisorM
 export async function queryGeminiAdvisor(
   userMessage: string,
   conversationHistory: ChatTurn[],
-  metrics: AdvisorMetrics
+  metrics: AdvisorMetrics,
+  signal?: AbortSignal
 ): Promise<{
   reply: string;
   source: string;
@@ -214,9 +215,12 @@ export async function queryGeminiAdvisor(
   const modelsToTry = ['gemini-2.5-flash-lite', 'gemini-2.5-flash'];
 
   for (const modelName of modelsToTry) {
+    if (signal?.aborted) break;
+    const controller = new AbortController();
+    const onAbort = () => controller.abort();
+    signal?.addEventListener('abort', onAbort, { once: true });
+    const timeout = setTimeout(() => controller.abort(), 12_000);
     try {
-      const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), 8000);
       const resp = await fetch(
         `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent`,
         {
@@ -229,7 +233,6 @@ export async function queryGeminiAdvisor(
           signal: controller.signal,
         }
       );
-      clearTimeout(timeout);
       if (resp.ok) {
         const json = (await resp.json()) as {
           candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
@@ -246,7 +249,11 @@ export async function queryGeminiAdvisor(
         break;
       }
     } catch {
+      if (signal?.aborted) break;
       // Try next model or fall back to deterministic engine
+    } finally {
+      clearTimeout(timeout);
+      signal?.removeEventListener('abort', onAbort);
     }
   }
 

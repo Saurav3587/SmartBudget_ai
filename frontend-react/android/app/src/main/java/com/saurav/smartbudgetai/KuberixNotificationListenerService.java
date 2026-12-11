@@ -195,6 +195,10 @@ public class KuberixNotificationListenerService extends NotificationListenerServ
     ) {
         HttpURLConnection conn = null;
         try {
+            if (!AutoTrackPrefs.isTrustedApiBaseUrl(apiBase)) {
+                Log.w(TAG, "Refusing to send Auto-Track token to untrusted server origin");
+                return;
+            }
             URL url = new URL(apiBase + "/api/notifications/ingest");
             conn = (HttpURLConnection) url.openConnection();
             conn.setRequestMethod("POST");

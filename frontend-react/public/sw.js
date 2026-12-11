@@ -1,12 +1,24 @@
 // Kuberix Service Worker
-const CACHE_NAME = 'kuberix-cache-v4';
-const ASSETS_TO_CACHE = ['/', '/manifest.json', '/logo.svg', '/favicon.svg'];
+const CACHE_NAME = 'kuberix-cache-v5';
+const ASSETS_TO_CACHE = [
+  '/',
+  '/manifest.json',
+  '/logo.svg',
+  '/favicon.svg',
+  '/icon-192.png',
+  '/icon-512.png',
+];
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
     caches.open(CACHE_NAME).then((cache) => cache.addAll(ASSETS_TO_CACHE))
   );
-  self.skipWaiting();
+});
+
+self.addEventListener('message', (event) => {
+  if (event.data && event.data.type === 'SKIP_WAITING') {
+    self.skipWaiting();
+  }
 });
 
 self.addEventListener('activate', (event) => {
@@ -43,7 +55,7 @@ self.addEventListener('fetch', (event) => {
           const cached = await caches.match(event.request.mode === 'navigate' ? '/' : event.request);
           if (cached) return cached;
           return new Response(
-            '<!doctype html><html><body style="font-family:sans-serif;background:#f7f4ee;color:#1f1b16;padding:32px;text-align:center;"><h2>You appear to be offline</h2><p>Reconnect to the internet and reload Kuberix.</p></body></html>',
+            '<!doctype html><html><body style="font-family:sans-serif;background:#FFF6EE;color:#2E1C13;padding:32px;text-align:center;"><h2>You appear to be offline</h2><p>Reconnect to the internet and reload Kuberix.</p></body></html>',
             { status: 503, headers: { 'Content-Type': 'text/html; charset=utf-8' } }
           );
         })
@@ -56,7 +68,7 @@ self.addEventListener('fetch', (event) => {
     caches.match(event.request).then((cachedResponse) => {
       const fetchPromise = fetch(event.request)
         .then((networkResponse) => {
-          if (networkResponse.ok && url.pathname.startsWith('/assets/')) {
+          if (networkResponse.ok && (url.pathname.startsWith('/assets/') || url.pathname.endsWith('.png') || url.pathname.endsWith('.svg'))) {
             const copy = networkResponse.clone();
             void caches.open(CACHE_NAME).then((cache) => cache.put(event.request, copy));
           }

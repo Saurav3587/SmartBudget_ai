@@ -90,7 +90,7 @@ const AMOUNT_PATTERNS = [
 ];
 
 const UTR_PATTERNS = [
-  /(?:upi\s*ref(?:\s*no\.?|\s*id)?|utr(?:\s*no\.?)?|rrn|ref(?:erence)?\s*(?:no\.?|id)|txn\s*id)\s*[:#-]?\s*([A-Za-z0-9]{8,24})/i,
+  /(?:upi\s*ref(?:\s*no\.?|\s*id)?|utr(?:\s*no\.?)?|rrn|ref(?:erence)?(?:\s*(?:no\.?|id))?|txn\s*id)\s*[:#-]?\s*([A-Za-z0-9]{8,24})/i,
   /\bUPI\/(\d{9,16})\b/i,
 ];
 
@@ -166,6 +166,21 @@ export function extractUtr(fullText: string): string | null {
   return null;
 }
 
+/** Store a privacy-preserving UTR token (masked suffix + hash) so 24h dedup works without storing raw UTRs. */
+export function encodeStoredUtr(rawUtr: string | null): string | null {
+  if (!rawUtr) return null;
+  const digest = crypto.createHash('sha256').update(rawUtr).digest('hex').slice(0, 12);
+  const last4 = rawUtr.slice(-4);
+  return `****${last4}#${digest}`;
+}
+
+export function maskUtrForDisplay(storedUtr: string | null): string | null {
+  if (!storedUtr) return null;
+  const hashIdx = storedUtr.indexOf('#');
+  if (hashIdx > 0) return storedUtr.slice(0, hashIdx);
+  return storedUtr.length > 4 ? `****${storedUtr.slice(-4)}` : '****';
+}
+
 export function detectTxType(fullText: string): 'income' | 'expense' | null {
   const lowered = ` ${fullText.toLowerCase()} `;
   const primaryLowered = lowered.split(BALANCE_CLAUSE_RE)[0];
@@ -238,14 +253,15 @@ export function parseNotificationPayload(
   packageName: string,
   appName: string,
   title: string,
-  rawText: string
+  rawText: string,
 ) {
   const [sourceKind, resolvedApp] = classifySource(packageName, appName, title, rawText);
   const fullText = title ? `${title} — ${rawText}`.replace(/^[\s—]+|[\s—]+$/g, '') : rawText.trim();
   const lowered = fullText.toLowerCase();
 
   const fingerprint = computeFingerprint(packageName, title, rawText);
-  const utrRef = extractUtr(fullText);
+  const rawUtr = extractUtr(fullText);
+  const utrRef = encodeStoredUtr(rawUtr);
 
   for (const noise of IGNORE_ONLY_NOISE_PHRASES) {
     if (lowered.includes(noise)) {
@@ -255,7 +271,7 @@ export function parseNotificationPayload(
         source_kind: sourceKind,
         app_name: resolvedApp,
         fingerprint,
-        utr_ref: utrRef,
+        utr_ref: null as string | null,
         tx_type: 'ignored' as const,
         amount: null as number | null,
         category: null as string | null,
@@ -272,7 +288,7 @@ export function parseNotificationPayload(
       source_kind: sourceKind,
       app_name: resolvedApp,
       fingerprint,
-      utr_ref: utrRef,
+      utr_ref: null as string | null,
       tx_type: 'ignored' as const,
       amount: null as number | null,
       category: null as string | null,
@@ -288,9 +304,9 @@ export function parseNotificationPayload(
       source_kind: sourceKind,
       app_name: resolvedApp,
       fingerprint,
-      utr_ref: utrRef,
+      utr_ref: null as string | null,
       tx_type: 'ignored' as const,
-      amount,
+      amount: null as number | null,
       category: null as string | null,
       counterparty: null as string | null,
     };
@@ -325,16 +341,29 @@ export function parseNotificationPayload(
 
 export function redactSensitiveNotificationText(raw: string): string {
   return (raw || '')
+    .replace(/\b(otp|one[\s-]?time\s+password|verification\s+code|passcode|pin|cvv)\b([^0-9]{0,20})\d{4,8}\b/gi, '$1$2[redacted]')
+    .replace(/\b\d{4,8}\b(?=\s*(?:is\s+your\s+)?(?:otp|verification\s+code|one[\s-]?time\s+password))/gi, '[redacted]')
+    .replace(/\b(?:\d{4}[\s-]?){3}(\d{4})\b/g, '****-****-****-$1')
     .replace(/\b(a\/c|acct|account)\s*(?:no\.?|#|:)?\s*[Xx*]*(\d{4,16})/gi, (_, lbl, digits: string) => `${lbl} ****${digits.slice(-4)}`)
+    .replace(
+      /\b(upi\s*ref(?:\s*no\.?|\s*id)?|utr(?:\s*no\.?)?|rrn|ref(?:erence)?(?:\s*(?:no\.?|id))?|txn\s*id)\s*([:#-]?)\s*([A-Za-z0-9]{8,24})/gi,
+      (_, lbl, sep, token: string) => `${lbl}${sep ? ` ${sep}` : ''} ****${token.slice(-4)}`,
+    )
+    .replace(/\bUPI\/(\d{9,16})\b/gi, (_, digits: string) => `UPI/****${digits.slice(-4)}`)
     .replace(/\b(?:avl\.?\s*bal(?:ance)?|available\s+bal(?:ance)?|clear\s+bal(?:ance)?|closing\s+bal(?:ance)?)\s*(?:is|:)?\s*(?:₹|rs\.?|inr)?\s*[0-9,]+(?:\.[0-9]{1,2})?/gi, 'Avl Bal [redacted]')
-    .slice(0, 2000);
+    .slice(0, 600);
+}
+
+export function redactNotificationTitle(title: string): string | null {
+  const cleaned = redactSensitiveNotificationText(title || '').trim();
+  return cleaned ? cleaned.slice(0, 120) : null;
 }
 
 function enrichExistingTransaction(
   db: InMemoryStore,
   existingCapture: CapturedNotificationRecord,
   counterparty: string,
-  appName: string
+  appName: string,
 ): void {
   const newCp = counterparty.trim();
   const oldCp = (existingCapture.counterparty || '').trim();
@@ -368,14 +397,17 @@ export function processAndIngestNotification(
   appName: string,
   title: string,
   rawText: string,
-  nowMs = Date.now()
+  nowMs = Date.now(),
+  options: { dryRun?: boolean } = {},
 ) {
+  const dryRun = options.dryRun === true;
   const safeEventMs =
     Number.isFinite(nowMs) && Math.abs(Date.now() - nowMs) <= 24 * 60 * 60 * 1000
       ? nowMs
       : Date.now();
   const parsed = parseNotificationPayload(packageName, appName, title, rawText);
   const redactedRaw = redactSensitiveNotificationText(rawText);
+  const redactedTitle = redactNotificationTitle(title);
   const nowIso = new Date(safeEventMs).toISOString();
 
   const recentCandidates = db.notifications
@@ -390,6 +422,7 @@ export function processAndIngestNotification(
     if (prev.fingerprint === parsed.fingerprint && prevMs >= window10m) {
       return {
         status: 'deduplicated',
+        dry_run: dryRun,
         notification_title: 'Duplicate Notification Skipped',
         notification_body: `Already processed alert from ${parsed.app_name}.`,
         dedup_reason: 'Duplicate OS notification re-post within 10 min',
@@ -400,18 +433,29 @@ export function processAndIngestNotification(
   }
 
   if (!parsed.should_record) {
+    if (dryRun) {
+      return {
+        status: 'ignored',
+        dry_run: true,
+        notification_title: 'Simulation: Notification Ignored',
+        notification_body: parsed.ignore_reason || 'Not a financial transaction.',
+        dedup_reason: parsed.ignore_reason,
+        capture_id: null,
+        transaction: null,
+      };
+    }
     const capture: CapturedNotificationRecord = {
       id: db.nextId('notification'),
       user_id: userId,
       package_name: (packageName || 'unknown').slice(0, 150),
       app_name: parsed.app_name.slice(0, 100),
       source_kind: parsed.source_kind.slice(0, 30),
-      title: (title || '').slice(0, 255),
-      raw_text: redactedRaw,
+      title: null,
+      raw_text: '[Redacted non-transaction alert]',
       fingerprint: parsed.fingerprint,
-      utr_ref: parsed.utr_ref,
+      utr_ref: null,
       tx_type: 'ignored',
-      amount: parsed.amount,
+      amount: null,
       category: null,
       counterparty: null,
       status: 'ignored',
@@ -423,6 +467,7 @@ export function processAndIngestNotification(
     db.notifications.push(capture);
     return {
       status: 'ignored',
+      dry_run: false,
       notification_title: 'Notification Ignored',
       notification_body: parsed.ignore_reason || 'Not a financial transaction.',
       dedup_reason: parsed.ignore_reason,
@@ -443,7 +488,7 @@ export function processAndIngestNotification(
 
     if (parsed.utr_ref && prev.utr_ref && prev.utr_ref === parsed.utr_ref && prevMs >= window24h) {
       matchedPrimary = prev;
-      dedupReason = `Matched existing UTR/Ref ${parsed.utr_ref} (${prev.app_name})`;
+      dedupReason = `Matched existing UTR/Ref ${maskUtrForDisplay(parsed.utr_ref)} (${prev.app_name})`;
       break;
     }
 
@@ -461,13 +506,29 @@ export function processAndIngestNotification(
         prev.source_kind !== parsed.source_kind || prev.package_name !== (packageName || 'unknown');
       if (crossChannel) {
         matchedPrimary = prev;
-        dedupReason = `Merged dual notification (${prev.app_name} + ${parsed.app_name}) for ₹${Math.round(parsed.amount).toLocaleString('en-IN')}`;
+        dedupReason = `Merged dual notification (${prev.app_name} + ${parsed.app_name})`;
         break;
       }
     }
   }
 
   if (matchedPrimary) {
+    if (dryRun) {
+      return {
+        status: 'deduplicated',
+        dry_run: true,
+        notification_title: 'Simulation: Dual Notification Would Merge',
+        notification_body: dedupReason,
+        dedup_reason: dedupReason,
+        capture_id: matchedPrimary.id,
+        transaction: {
+          id: matchedPrimary.linked_tx_id,
+          type: matchedPrimary.tx_type,
+          amount: matchedPrimary.amount ?? parsed.amount,
+          category: matchedPrimary.category ?? parsed.category,
+        },
+      };
+    }
     enrichExistingTransaction(db, matchedPrimary, parsed.counterparty, parsed.app_name);
     const dedupLog: CapturedNotificationRecord = {
       id: db.nextId('notification'),
@@ -475,7 +536,7 @@ export function processAndIngestNotification(
       package_name: (packageName || 'unknown').slice(0, 150),
       app_name: parsed.app_name.slice(0, 100),
       source_kind: parsed.source_kind.slice(0, 30),
-      title: (title || '').slice(0, 255),
+      title: redactedTitle,
       raw_text: redactedRaw,
       fingerprint: parsed.fingerprint,
       utr_ref: parsed.utr_ref,
@@ -492,6 +553,7 @@ export function processAndIngestNotification(
     db.notifications.push(dedupLog);
     return {
       status: 'deduplicated',
+      dry_run: false,
       notification_title: 'Dual Notification Merged',
       notification_body: dedupReason,
       dedup_reason: dedupReason,
@@ -505,13 +567,32 @@ export function processAndIngestNotification(
     };
   }
 
-  // 3. Create Income or Expense record
+  // 3. Create Income or Expense record (or preview in dryRun mode)
   const amt = parsed.amount;
   const amtLabel =
     Math.abs(amt - Math.round(amt)) < 0.01
       ? `₹${Math.round(amt).toLocaleString('en-IN')}`
       : `₹${amt.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
   const cp = parsed.counterparty || parsed.app_name;
+
+  if (dryRun) {
+    return {
+      status: 'simulated',
+      dry_run: true,
+      notification_title: `Simulation: Would Add ${parsed.tx_type === 'income' ? 'Income' : 'Expense'}`,
+      notification_body: `Parsed ${parsed.tx_type} (${parsed.category} — ${cp} via ${parsed.app_name}). Nothing was added to your real ledger.`,
+      dedup_reason: null,
+      capture_id: null,
+      transaction: {
+        id: null,
+        type: parsed.tx_type,
+        amount: amt,
+        category: parsed.category,
+        description: parsed.tx_type === 'income' ? parsed.category : `${cp} (via ${parsed.app_name}) [Simulated]`,
+        date: nowIso,
+      },
+    };
+  }
 
   let createdTxId: number;
   let notifTitle: string;
@@ -524,6 +605,7 @@ export function processAndIngestNotification(
       user_id: userId,
       amount: amt,
       source: parsed.category.slice(0, 100),
+      note: `Auto-tracked via ${parsed.app_name}`.slice(0, 255),
       created_at: nowIso,
     };
     db.incomes.push(rec);
@@ -554,7 +636,7 @@ export function processAndIngestNotification(
     package_name: (packageName || 'unknown').slice(0, 150),
     app_name: parsed.app_name.slice(0, 100),
     source_kind: parsed.source_kind.slice(0, 30),
-    title: (title || '').slice(0, 255),
+    title: redactedTitle,
     raw_text: redactedRaw,
     fingerprint: parsed.fingerprint,
     utr_ref: parsed.utr_ref,
@@ -572,6 +654,7 @@ export function processAndIngestNotification(
 
   return {
     status: 'created',
+    dry_run: false,
     notification_title: notifTitle,
     notification_body: notifBody,
     dedup_reason: null,

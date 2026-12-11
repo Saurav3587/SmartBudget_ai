@@ -6,8 +6,8 @@ import express from 'express';
 import type { NextFunction, Request, Response, RequestHandler } from 'express';
 import { ipKeyGenerator, rateLimit } from 'express-rate-limit';
 import { createApiRouter } from './server/routes.ts';
-import { requireAuth, normalizePhone, phoneEquals } from './server/security.ts';
-import { closeStore, getStoreStatus, initStorePersistence, store } from './server/store.ts';
+import { hashIdentifierForRateLimit, requireAuth } from './server/security.ts';
+import { closeStore, getStoreStatus, initStorePersistence } from './server/store.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -15,6 +15,23 @@ const FRONTEND_ROOT = path.resolve(__dirname, 'frontend-react');
 const DIST_PATH = path.resolve(FRONTEND_ROOT, 'dist');
 const PORT = Number(process.env.PORT || 3000);
 const HOST = process.env.HOST || '0.0.0.0';
+
+export function isAllowedOriginBySuffix(origin: string, suffixes: string[]): boolean {
+  if (!origin || suffixes.length === 0) return false;
+  try {
+    const parsed = new URL(origin);
+    if (parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase();
+    return suffixes.some((rawSuffix) => {
+      const cleaned = rawSuffix.trim().toLowerCase().replace(/^https?:\/\//, '');
+      if (!cleaned) return false;
+      const dotSuffix = cleaned.startsWith('.') ? cleaned : `.${cleaned}`;
+      return host.length > dotSuffix.length && host.endsWith(dotSuffix);
+    });
+  } catch {
+    return false;
+  }
+}
 
 export async function createConfiguredApp(options: { skipFrontend?: boolean } = {}): Promise<express.Express> {
   const isProd = process.env.NODE_ENV === 'production';
@@ -30,11 +47,32 @@ export async function createConfiguredApp(options: { skipFrontend?: boolean } = 
   app.disable('x-powered-by');
   app.set('trust proxy', 1);
 
+  // Legacy API version path compatibility (/api/v1/* -> /api/*)
+  app.use((req: Request, _res: Response, next: NextFunction) => {
+    if (req.url === '/api/v1' || req.url.startsWith('/api/v1/')) {
+      req.url = req.url.replace(/^\/api\/v1\b/, '/api');
+    }
+    next();
+  });
+
+  const cspHeader = [
+    "default-src 'self'",
+    isProd ? "script-src 'self'" : "script-src 'self' 'unsafe-inline'",
+    "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+    "font-src 'self' https://fonts.gstatic.com data:",
+    "img-src 'self' data: blob:",
+    isProd ? "connect-src 'self' https://*.onrender.com" : "connect-src 'self' https://*.onrender.com ws: wss:",
+    "object-src 'none'",
+    "base-uri 'self'",
+    "form-action 'self'",
+  ].join('; ');
+
   app.use((_req: Request, res: Response, next: NextFunction) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('X-Frame-Options', 'DENY');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
     res.setHeader('Permissions-Policy', 'camera=(self), microphone=(self), geolocation=()');
+    res.setHeader('Content-Security-Policy', cspHeader);
     if (isProd) {
       res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
     }
@@ -53,6 +91,7 @@ export async function createConfiguredApp(options: { skipFrontend?: boolean } = 
   const devOrigins = isProd
     ? []
     : [
+        'http://localhost',
         'http://localhost:5173',
         'http://localhost:4173',
         'http://localhost:8080',
@@ -75,7 +114,6 @@ export async function createConfiguredApp(options: { skipFrontend?: boolean } = 
     ...devOrigins,
     'capacitor://localhost',
     'ionic://localhost',
-    'http://localhost',
     'https://localhost',
     'https://smartbudget-ai-c8sf.onrender.com',
   ]);
@@ -88,7 +126,7 @@ export async function createConfiguredApp(options: { skipFrontend?: boolean } = 
       const originTrimmed = origin.trim();
       if (allowedOrigins.has(originTrimmed)) {
         allowOrigin = originTrimmed;
-      } else if (allowedSuffixes.some((suffix) => originTrimmed.endsWith(suffix))) {
+      } else if (isAllowedOriginBySuffix(originTrimmed, allowedSuffixes)) {
         allowOrigin = originTrimmed;
       }
     }
@@ -100,8 +138,9 @@ export async function createConfiguredApp(options: { skipFrontend?: boolean } = 
     res.header('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS, HEAD');
     res.header(
       'Access-Control-Allow-Headers',
-      'Content-Type, Authorization, X-Requested-With, x-kuberix-client-id',
+      'Content-Type, Authorization, X-Requested-With, Idempotency-Key, x-kuberix-client-id',
     );
+    res.header('Access-Control-Expose-Headers', 'X-Total-Count, X-Limit, X-Offset, X-Has-More, X-Idempotent-Replay');
     if (req.method === 'OPTIONS') {
       res.status(204).send();
       return;
@@ -132,6 +171,14 @@ export async function createConfiguredApp(options: { skipFrontend?: boolean } = 
     return uid ? `user:${uid}` : ipKeyGenerator(req.ip || 'unknown');
   };
 
+  const ipAndIdentKey = (req: Request, field: 'identifier' | 'email'): string => {
+    const ip = ipKeyGenerator(req.ip || 'unknown');
+    const body = (req.body || {}) as Record<string, unknown>;
+    const raw = String(body[field] || body.identifier || body.email || body.phone || '').trim();
+    if (!raw) return ip;
+    return `${ip}:${hashIdentifierForRateLimit(raw)}`;
+  };
+
   const loginLimiter = rateLimit({
     windowMs: 15 * 60 * 1000,
     limit: 10,
@@ -147,12 +194,28 @@ export async function createConfiguredApp(options: { skipFrontend?: boolean } = 
     legacyHeaders: false,
     message: { detail: 'Too many accounts created from this address. Please try again in 15 minutes.' },
   });
+  const registerIdentLimiter = rateLimit({
+    windowMs: 60 * 60 * 1000,
+    limit: 6,
+    keyGenerator: (req) => ipAndIdentKey(req, 'email'),
+    standardHeaders: 'draft-7',
+    legacyHeaders: false,
+    message: { detail: 'Too many registration attempts. Please try again later.' },
+  });
   const forgotPasswordLimiter = rateLimit({
     windowMs: 15 * 60 * 1000,
     limit: 5,
     standardHeaders: 'draft-7',
     legacyHeaders: false,
     message: { detail: 'Too many reset-code requests. Please try again in 15 minutes.' },
+  });
+  const forgotIdentLimiter = rateLimit({
+    windowMs: 24 * 60 * 60 * 1000,
+    limit: 8,
+    keyGenerator: (req) => ipAndIdentKey(req, 'identifier'),
+    standardHeaders: 'draft-7',
+    legacyHeaders: false,
+    message: { detail: 'Too many reset-code requests from this device today. Please try again tomorrow.' },
   });
   const resetPasswordLimiter = rateLimit({
     windowMs: 15 * 60 * 1000,
@@ -161,12 +224,21 @@ export async function createConfiguredApp(options: { skipFrontend?: boolean } = 
     legacyHeaders: false,
     message: { detail: 'Too many reset attempts. Please try again in 15 minutes.' },
   });
+  const resetIdentLimiter = rateLimit({
+    windowMs: 60 * 60 * 1000,
+    limit: 10,
+    keyGenerator: (req) => ipAndIdentKey(req, 'identifier'),
+    standardHeaders: 'draft-7',
+    legacyHeaders: false,
+    message: { detail: 'Too many reset attempts from this device. Please try again later.' },
+  });
   const authLimiter = rateLimit({
     windowMs: 15 * 60 * 1000,
     limit: 60,
+    skipSuccessfulRequests: true,
     standardHeaders: 'draft-7',
     legacyHeaders: false,
-    message: { detail: 'Too many requests. Please try again in a few minutes.' },
+    message: { detail: 'Too many failed auth requests. Please try again in a few minutes.' },
   });
   const aiLimiter = rateLimit({
     windowMs: 15 * 60 * 1000,
@@ -187,71 +259,61 @@ export async function createConfiguredApp(options: { skipFrontend?: boolean } = 
   const writeLimiter = rateLimit({
     windowMs: 5 * 60 * 1000,
     limit: 120,
+    skip: (req) => req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS',
     keyGenerator: userOrIpKey,
     standardHeaders: 'draft-7',
     legacyHeaders: false,
     message: { detail: 'Too many write requests. Please slow down and try again shortly.' },
   });
 
-  function findUserIdByIdentifier(identifier: string): string | null {
-    const ident = (identifier || '').trim();
-    if (!ident) return null;
-    if (ident.includes('@')) {
-      return store.users.find((u) => u.email === ident.toLowerCase())?.user_id || null;
-    }
-    const norm = normalizePhone(ident);
-    if (norm.error || !norm.value) return null;
-    return store.users.find((u) => phoneEquals(u.phone, norm.value))?.user_id || null;
-  }
+  // Daily AI budget cap (per-user + global daily ceiling)
+  const dailyUserCap = Math.max(5, Number(process.env.AI_DAILY_USER_LIMIT || '40') || 40);
+  const dailyGlobalCap = Math.max(20, Number(process.env.AI_DAILY_GLOBAL_LIMIT || '500') || 500);
+  let aiBudgetDay = new Date().toISOString().slice(0, 10);
+  let aiGlobalCount = 0;
+  const aiUserCounts = new Map<string, number>();
 
-  const otpAttemptBudget: RequestHandler = (req, res, next) => {
-    const userId = findUserIdByIdentifier(String((req.body as { identifier?: unknown })?.identifier || ''));
-    if (!userId) {
-      next();
+  const dailyAiBudget: RequestHandler = (req, res, next) => {
+    const today = new Date().toISOString().slice(0, 10);
+    if (today !== aiBudgetDay) {
+      aiBudgetDay = today;
+      aiGlobalCount = 0;
+      aiUserCounts.clear();
+    }
+    const key = userOrIpKey(req);
+    const userCount = aiUserCounts.get(key) || 0;
+    if (userCount >= dailyUserCap) {
+      res.status(429).json({
+        detail: 'Daily AI assistant & scanning limit reached for your account. Resets at midnight UTC.',
+      });
       return;
     }
-    const oneHourAgo = Date.now() - 60 * 60 * 1000;
-    const failedLastHour = store.passwordResetOtps
-      .filter((o) => o.user_id === userId && new Date(o.created_at).getTime() > oneHourAgo)
-      .reduce((sum, o) => sum + o.attempts, 0);
-    if (failedLastHour >= 10) {
-      res.status(429).json({ detail: 'Too many incorrect reset attempts in the last hour. Please try again later.' });
+    if (aiGlobalCount >= dailyGlobalCap) {
+      res.status(429).json({
+        detail: 'Daily AI service capacity reached. Please try again tomorrow.',
+      });
       return;
     }
-    next();
-  };
-
-  const otpRequestBudget: RequestHandler = (req, res, next) => {
-    const userId = findUserIdByIdentifier(String((req.body as { identifier?: unknown })?.identifier || ''));
-    if (!userId) {
-      next();
-      return;
-    }
-    const oneDayAgo = Date.now() - 24 * 60 * 60 * 1000;
-    const requestedLastDay = store.passwordResetOtps.filter(
-      (o) => o.user_id === userId && new Date(o.created_at).getTime() > oneDayAgo,
-    ).length;
-    if (requestedLastDay >= 10) {
-      res.status(429).json({ detail: 'Too many reset-code requests for this account today. Please try again tomorrow.' });
-      return;
-    }
+    aiUserCounts.set(key, userCount + 1);
+    aiGlobalCount += 1;
     next();
   };
 
   app.use('/api/auth/login', loginLimiter);
-  app.use('/api/auth/register', registerLimiter);
-  app.use('/api/auth/forgot-password', forgotPasswordLimiter, otpRequestBudget);
-  app.use('/api/auth/reset-password', resetPasswordLimiter, otpAttemptBudget);
+  app.use('/api/auth/register', registerLimiter, registerIdentLimiter);
+  app.use('/api/auth/forgot-password', forgotPasswordLimiter, forgotIdentLimiter);
+  app.use('/api/auth/reset-password', resetPasswordLimiter, resetIdentLimiter);
   app.use('/api/auth', authLimiter);
 
-  app.use('/api/insights/advisor', requireAuth, aiLimiter);
-  app.use('/api/imports/scan-receipt', requireAuth, aiLimiter);
-  app.use('/api/imports/parse-statement', requireAuth, aiLimiter);
+  app.use('/api/insights/advisor', requireAuth, aiLimiter, dailyAiBudget);
+  app.use('/api/imports/scan-receipt', requireAuth, aiLimiter, dailyAiBudget);
+  app.use('/api/imports/parse-statement', requireAuth, aiLimiter, dailyAiBudget);
   app.use('/api/market', requireAuth, marketLimiter);
   app.use('/api/income', requireAuth, writeLimiter);
   app.use('/api/expenses', requireAuth, writeLimiter);
   app.use('/api/holdings', requireAuth, writeLimiter);
   app.use('/api/watchlist', requireAuth, writeLimiter);
+  app.use('/api/budgets', requireAuth, writeLimiter);
   app.use('/api/imports/commit', requireAuth, writeLimiter);
   app.use('/api/notifications/ingest', requireAuth, writeLimiter);
 

@@ -34,10 +34,22 @@ const STORAGE_SERVER_URL = 'kuberix_server_url';
 const STORAGE_AUTOTRACK_ENABLED = 'kuberix_autotrack_enabled';
 const ENV_API_BASE_URL = (import.meta.env.VITE_API_BASE_URL || '').trim().replace(/\/+$/, '');
 
+// Trusted production origins allowed for custom Android server URL configuration.
+// Matches AutoTrackPrefs.isTrustedApiBaseUrl on Android native.
+const TRUSTED_HTTPS_EXACT_HOSTS = new Set<string>([
+  'smartbudget-ai-c8sf.onrender.com',
+  'kuberix.app',
+]);
+const TRUSTED_HTTPS_HOST_SUFFIXES = ['.kuberix.app'];
+
 let fetchInterceptorInstalled = false;
 
 export function isAndroidNative(): boolean {
   return Capacitor.isNativePlatform() && Capacitor.getPlatform() === 'android';
+}
+
+export function hasEnvApiBaseUrl(): boolean {
+  return Boolean(ENV_API_BASE_URL);
 }
 
 export function isAllowedCustomServerUrl(raw: string): boolean {
@@ -45,15 +57,30 @@ export function isAllowedCustomServerUrl(raw: string): boolean {
   if (!trimmed) return false;
   try {
     const parsed = new URL(trimmed);
-    if (parsed.protocol === 'https:') return true;
+    const host = parsed.hostname.toLowerCase();
+    if (parsed.username || parsed.password) return false;
+    if (parsed.pathname && parsed.pathname !== '/') return false;
+    if (parsed.search || parsed.hash) return false;
+
+    if (parsed.protocol === 'https:') {
+      if (TRUSTED_HTTPS_EXACT_HOSTS.has(host)) return true;
+      if (TRUSTED_HTTPS_HOST_SUFFIXES.some((suffix) => host.endsWith(suffix) && host.length > suffix.length)) {
+        return true;
+      }
+      // Allow explicit build-time trusted host if configured via VITE_API_BASE_URL
+      if (ENV_API_BASE_URL) {
+        try {
+          const envHost = new URL(ENV_API_BASE_URL).hostname.toLowerCase();
+          if (host === envHost) return true;
+        } catch {
+          // ignore malformed env URL
+        }
+      }
+      return false;
+    }
+
     if (parsed.protocol === 'http:') {
-      const host = parsed.hostname.toLowerCase();
-      return (
-        host === 'localhost' ||
-        host === '127.0.0.1' ||
-        host === '10.0.2.2' ||
-        /^192\.168\.\d{1,3}\.\d{1,3}$/.test(host)
-      );
+      return host === 'localhost' || host === '127.0.0.1' || host === '10.0.2.2';
     }
     return false;
   } catch {
@@ -72,8 +99,14 @@ export function getSavedServerUrl(): string {
     return '';
   }
   if (ENV_API_BASE_URL) return ENV_API_BASE_URL;
-  const saved = (localStorage.getItem(STORAGE_SERVER_URL) || '').trim().replace(/\/+$/, '');
-  return isAllowedCustomServerUrl(saved) ? saved : '';
+  try {
+    const saved = (localStorage.getItem(STORAGE_SERVER_URL) || '').trim().replace(/\/+$/, '');
+    if (isAllowedCustomServerUrl(saved)) return saved;
+    if (saved) localStorage.removeItem(STORAGE_SERVER_URL);
+  } catch {
+    // Ignore storage access errors
+  }
+  return '';
 }
 
 export function setSavedServerUrl(url: string): string {
@@ -89,6 +122,15 @@ export function setSavedServerUrl(url: string): string {
     localStorage.removeItem(STORAGE_SERVER_URL);
   }
   return '';
+}
+
+export function clearSavedServerUrl(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    localStorage.removeItem(STORAGE_SERVER_URL);
+  } catch {
+    // Ignore storage access errors
+  }
 }
 
 export function getEffectiveApiOrigin(override?: string): string {
@@ -165,6 +207,7 @@ export async function syncNativeAutoTrack(
 ): Promise<NativeAutoTrackStatus | null> {
   if (!isAndroidNative()) return null;
   const apiBaseUrl = getEffectiveApiOrigin(serverUrlOverride);
+  if (!apiBaseUrl || !isAllowedCustomServerUrl(apiBaseUrl)) return null;
   try {
     return await KuberixAutoTrack.syncConfig({
       enabled,
@@ -231,11 +274,7 @@ export function getWebNotificationPermission(): NotificationPermission | 'unsupp
 }
 
 export function fireConfirmationNotification(title: string, body: string): void {
-  if (isAndroidNative()) {
-    // Native KuberixNotificationListenerService displays OS notifications for real incoming alerts;
-    // keep simulator feedback crisp via app toast/banner in Capacitor WebView.
-    return;
-  }
+  if (isAndroidNative()) return;
   if (typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'granted') {
     try {
       new Notification(title, { body });
