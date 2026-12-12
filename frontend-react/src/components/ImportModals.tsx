@@ -329,7 +329,7 @@ export const ImportModals: React.FC<ImportModalsProps> = ({
             <form className="modal-body-stack" onSubmit={(e) => void handleSaveReceipt(e)}>
               {receipt.warning && (
                 <div className="inline-error-banner" role="alert">
-                  {receipt.warning}
+                  {isBalanceHidden ? maskAmountsInText(receipt.warning) : receipt.warning}
                 </div>
               )}
               <div className="segmented-toggle">
@@ -399,7 +399,7 @@ export const ImportModals: React.FC<ImportModalsProps> = ({
                     ]),
                   ).map((opt) => (
                     <option key={opt} value={opt}>
-                      {opt}
+                      {isBalanceHidden ? maskAmountsInText(opt) : opt}
                     </option>
                   ))}
                 </select>

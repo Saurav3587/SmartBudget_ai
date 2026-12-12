@@ -69,6 +69,7 @@ export function parseCliArgs(argv: string[]): CliOptions {
 
 function totalReportUpdates(r: OtpScrubReport): number {
   return (
+    r.usersUpdated +
     r.notificationsUpdated +
     r.expensesUpdated +
     r.incomesUpdated +
@@ -80,7 +81,7 @@ function totalReportUpdates(r: OtpScrubReport): number {
 
 function formatReportSummary(r: OtpScrubReport): string {
   return (
-    `${r.notificationsUpdated} notifications, ` +
+    `${r.usersUpdated} users, ${r.notificationsUpdated} notifications, ` +
     `${r.expensesUpdated} expenses (categories=${r.expenseCategoriesUpdated}, descriptions=${r.expenseDescriptionsUpdated}), ` +
     `${r.incomesUpdated} incomes, ` +
     `${r.budgetsUpdated} budgets (custom_categories=${r.budgetCategoriesCleaned}, category_limits=${r.budgetLimitsCleaned}), ` +

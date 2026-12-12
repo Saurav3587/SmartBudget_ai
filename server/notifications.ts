@@ -218,19 +218,19 @@ const OTP_DIGITS_4_TO_9 = '(?:\\d(?:[\\s-]\\d){3,8}|\\d{2,4}(?:[\\s-]\\d{2,4}){1
 // "Paid Rs 123456" is safe.
 const OTP_KEYWORD_HINDI = '(?:ओटीपी|पासकोड|सत्यापन(?:\\s*कोड)?|कोड)';
 const OTP_KEYWORD_MIXED = `(?:${OTP_KEYWORD_HINDI}|verification(?:\\s*(?:code|number))?|code(?:\\s*number)?)`;
-const OTP_FILLER_WORD = '(?:है|हैं|था|नंबर|number|no\\.?|is|was|your|my|the|आपका|आपकी|मेरा|मेरी|यह|ये)';
-const OTP_KEYWORD_PREFIX = `(?<![A-Za-z])(?:(?:आपका|आपकी|मेरा|मेरी|your|my|the)\\s+)?${OTP_KEYWORD_MIXED}(?:\\s+${OTP_FILLER_WORD}){0,3}[\\s:=#_-]*`;
-const OTP_KEYWORD_SUFFIX = `(?:\\s+${OTP_FILLER_WORD}){0,3}\\s+${OTP_KEYWORD_MIXED}(?:\\s+(?:है|हैं|is|was))?`;
+const OTP_FILLER_WORD = '(?:है|हैं|था|निम्नलिखित|निम्न|नीचे|दिया|गया|गयी|नंबर|number|no\\.?|is|was|your|my|the|आपका|आपकी|मेरा|मेरी|यह|ये|hai|hain|tha|aapka|apka|mera|meri|yeh|ye|following|below|given)';
+const OTP_KEYWORD_PREFIX = `(?<![A-Za-z])(?:(?:आपका|आपकी|मेरा|मेरी|aapka|apka|mera|meri|your|my|the)\\s+)?${OTP_KEYWORD_MIXED}(?:\\s+${OTP_FILLER_WORD}){0,4}[\\s:=#_-]*`;
+const OTP_KEYWORD_SUFFIX = `(?:\\s+${OTP_FILLER_WORD}){0,4}\\s+${OTP_KEYWORD_MIXED}(?:\\s+(?:है|हैं|hai|hain|is|was))?`;
 const HINDI_OTP_SIGNAL_RE = new RegExp(
-  `${OTP_KEYWORD_PREFIX}${OTP_DIGITS_4_TO_9}(?!\\d)|(?<!\\d)${OTP_DIGITS_4_TO_9}${OTP_KEYWORD_SUFFIX}`,
+  `${OTP_KEYWORD_PREFIX}${OTP_DIGITS_3_TO_9}(?!\\d)|(?<!\\d)${OTP_DIGITS_3_TO_9}${OTP_KEYWORD_SUFFIX}`,
   'i',
 );
 const HINDI_OTP_REDACT_RE = new RegExp(
-  `(${OTP_KEYWORD_PREFIX})${OTP_DIGITS_4_TO_9}(?!\\d)|(?<!\\d)${OTP_DIGITS_4_TO_9}(?=${OTP_KEYWORD_SUFFIX})`,
+  `(${OTP_KEYWORD_PREFIX})${OTP_DIGITS_3_TO_9}(?!\\d)|(?<!\\d)${OTP_DIGITS_3_TO_9}(?=${OTP_KEYWORD_SUFFIX})`,
   'gi',
 );
 const HINDI_OTP_STRIP_RE = new RegExp(
-  `${OTP_KEYWORD_PREFIX}${OTP_DIGITS_4_TO_9}(?!\\d)[^.\\n;]*|(?<!\\d)${OTP_DIGITS_4_TO_9}${OTP_KEYWORD_SUFFIX}[^.\\n;]*`,
+  `${OTP_KEYWORD_PREFIX}${OTP_DIGITS_3_TO_9}(?!\\d)[^.\\n;]*|(?<!\\d)${OTP_DIGITS_3_TO_9}${OTP_KEYWORD_SUFFIX}[^.\\n;]*`,
   'gi',
 );
 
@@ -681,6 +681,7 @@ export function sanitizeStoredOtpText(raw: string | null | undefined, fallback =
 }
 
 export interface OtpScrubReport {
+  usersUpdated: number;
   notificationsUpdated: number;
   expensesUpdated: number;
   expenseCategoriesUpdated: number;
@@ -702,8 +703,9 @@ export interface OtpScrubReport {
  */
 export function scrubOtpLeaksInStore(
   db: Pick<InMemoryStore, 'notifications' | 'expenses' | 'incomes' | 'budgets'> &
-    Partial<Pick<InMemoryStore, 'holdings' | 'watchlist'>>,
+    Partial<Pick<InMemoryStore, 'holdings' | 'watchlist' | 'users'>>,
 ): OtpScrubReport {
+  let usersUpdated = 0;
   let notificationsUpdated = 0;
   let expensesUpdated = 0;
   let expenseCategoriesUpdated = 0;
@@ -715,8 +717,26 @@ export function scrubOtpLeaksInStore(
   let holdingsUpdated = 0;
   let watchlistUpdated = 0;
 
+  for (const u of db.users || []) {
+    if (u.name && hasOtpLeak(u.name)) {
+      u.name = sanitizeStoredOtpText(u.name, 'User').slice(0, 100) || 'User';
+      usersUpdated += 1;
+    }
+  }
+
   for (const n of db.notifications) {
     let changed = false;
+    if (n.app_name && hasOtpLeak(n.app_name)) {
+      n.app_name = sanitizeStoredOtpText(n.app_name, 'Notification').slice(0, 100) || 'Notification';
+      changed = true;
+    }
+    if (n.package_name && hasOtpLeak(n.package_name)) {
+      const cleanedPkg = sanitizeStoredOtpText(n.package_name, '')
+        .replace(/[^A-Za-z0-9._-]/g, '')
+        .slice(0, 150);
+      n.package_name = cleanedPkg && !hasOtpLeak(cleanedPkg) ? cleanedPkg : 'unknown';
+      changed = true;
+    }
     const safeRaw =
       n.status === 'ignored'
         ? '[Redacted non-transaction alert]'
@@ -859,6 +879,7 @@ export function scrubOtpLeaksInStore(
   }
 
   return {
+    usersUpdated,
     notificationsUpdated,
     expensesUpdated,
     expenseCategoriesUpdated,
@@ -873,7 +894,7 @@ export function scrubOtpLeaksInStore(
 }
 
 export interface ExportOtpFinding {
-  table: 'expenses' | 'incomes' | 'budgets' | 'notifications' | 'holdings' | 'watchlist';
+  table: 'users' | 'expenses' | 'incomes' | 'budgets' | 'notifications' | 'holdings' | 'watchlist';
   field: string;
   id: string;
 }
@@ -883,10 +904,14 @@ export interface ExportOtpFinding {
  * remaining OTP/code/"do not share" leaks without printing sensitive data.
  */
 export function scanOtpLeaksInExports(
-  snap: Pick<StoreSnapshot, 'expenses' | 'incomes' | 'budgets' | 'notifications' | 'holdings' | 'watchlist'>,
+  snap: Pick<StoreSnapshot, 'expenses' | 'incomes' | 'budgets' | 'notifications' | 'holdings' | 'watchlist'> &
+    Partial<Pick<StoreSnapshot, 'users'>>,
 ): { clean: boolean; findings: ExportOtpFinding[] } {
   const findings: ExportOtpFinding[] = [];
 
+  for (const u of snap.users || []) {
+    if (hasOtpLeak(u.name)) findings.push({ table: 'users', field: 'name', id: String(u.id) });
+  }
   for (const exp of snap.expenses) {
     const id = String(exp.id);
     if (hasOtpLeak(exp.category)) findings.push({ table: 'expenses', field: 'category', id });
@@ -929,6 +954,12 @@ export function scanOtpLeaksInExports(
     }
     if (hasOtpLeak(n.category)) {
       findings.push({ table: 'notifications', field: 'category', id });
+    }
+    if (hasOtpLeak(n.app_name)) {
+      findings.push({ table: 'notifications', field: 'app_name', id });
+    }
+    if (hasOtpLeak(n.package_name)) {
+      findings.push({ table: 'notifications', field: 'package_name', id });
     }
   }
   for (const h of snap.holdings) {

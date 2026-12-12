@@ -1999,3 +1999,92 @@ test('remaining fixes: Hindi middle-word OTP, migration lock, hide free-text/sea
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 });
+
+
+test('A1-A3: Hindi ordinary OTP, cleanup blind spots, non-destructive hidden import', async () => {
+  for (const phrase of [
+    'आपका कोड निम्नलिखित है 123456',
+    'aapka code hai 123456',
+    'आपका कोड है १२३',
+    '123456 आपका कोड निम्नलिखित है',
+  ]) {
+    assert.equal(hasOtpLeak(phrase), true, phrase);
+    assert.ok(!redactSensitiveNotificationText(phrase).includes('123456'), phrase);
+    assert.ok(!redactSensitiveNotificationText(phrase).includes('१२३'), phrase);
+  }
+  assert.equal(hasOtpLeak('Paid Rs 123456 to Swiggy'), false);
+  assert.equal(hasOtpLeak('Delivery to pincode 560001'), false);
+  assert.equal(hasOtpLeak('verification fee 500'), false);
+
+  // Cleanup blind spots: user name + notification app/package must scrub/scan.
+  const dirty = {
+    users: [{ id: 1, user_id: 'u1', name: 'Saurav कोड है 123456', email: null, phone: null, password_hash: 'x', profile_photo: null, created_at: new Date().toISOString() }],
+    expenses: [], incomes: [], budgets: [], holdings: [], watchlist: [],
+    notifications: [{
+      id: 2, user_id: 'u1', package_name: 'com.example.otp123456', app_name: 'Bank कोड है 123456',
+      source_kind: 'sms', title: 'Bank', raw_text: 'Rs 500 debited', fingerprint: 'fp', utr_ref: null,
+      tx_type: 'expense', amount: 500, category: 'food', counterparty: 'Shop', status: 'created',
+      dedup_reason: null, linked_tx_id: null, linked_capture_id: null, received_at: new Date().toISOString(),
+    }],
+  } as never;
+  const pre = scanOtpLeaksInExports(dirty);
+  assert.equal(pre.clean, false);
+  assert.ok(pre.findings.some((f) => f.table === 'users' && f.field === 'name'));
+  assert.ok(pre.findings.some((f) => f.field === 'app_name'));
+  assert.ok(pre.findings.some((f) => f.field === 'package_name'));
+  const report = scrubOtpLeaksInStore(dirty);
+  assert.equal(report.usersUpdated, 1);
+  assert.ok(report.notificationsUpdated >= 1);
+  assert.equal(scanOtpLeaksInExports(dirty).clean, true);
+  assert.ok(!JSON.stringify(dirty).includes('123456'));
+
+  // Hidden import: parse keeps original text; commit stores original; re-import dedups.
+  process.env.KUBERIX_PERSIST = '0';
+  store.reset();
+  const app = await createConfiguredApp({ skipFrontend: true });
+  const server = app.listen(0, '127.0.0.1');
+  await new Promise<void>((resolve) => server.once('listening', () => resolve()));
+  try {
+    const addr = server.address() as AddressInfo;
+    const base = `http://127.0.0.1:${addr.port}`;
+    const reg = await fetch(`${base}/api/auth/register`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'Import Fix', email: 'importfix@example.com', phone: '+919800000066', password: 'Kuberix@2026!' }),
+    });
+    assert.equal(reg.status, 201);
+    const regBody = (await reg.json()) as { access_token: string; user: { user_id: string } };
+    const auth = { 'Content-Type': 'application/json', Authorization: `Bearer ${regBody.access_token}` };
+    const hidden = { ...auth, 'X-Kuberix-Hide-Balances': '1' };
+
+    const csv = 'Date,Description,Debit,Credit\n2026-12-01,paid 5000 rent 5000,5000,\n';
+    const parse = await fetch(`${base}/api/imports/parse-statement`, {
+      method: 'POST', headers: hidden,
+      body: JSON.stringify({
+        file_name: 'stmt.csv',
+        file_data: `data:text/csv;base64,${Buffer.from(csv).toString('base64')}`,
+      }),
+    });
+    assert.equal(parse.status, 200);
+    const parsed = (await parse.json()) as { transactions: Array<{ description: string; category: string; amount: number; date: string; type: string }> };
+    assert.equal(parsed.transactions.length, 1);
+    assert.ok(parsed.transactions[0].description.includes('5000'), JSON.stringify(parsed));
+    assert.ok(!parsed.transactions[0].description.includes('[hidden]'));
+
+    const commitBody = JSON.stringify({ transactions: parsed.transactions });
+    const commit1 = await fetch(`${base}/api/imports/commit`, { method: 'POST', headers: hidden, body: commitBody });
+    assert.equal(commit1.status, 200);
+    const stored = store.expenses.filter((e) => e.user_id === regBody.user.user_id);
+    assert.equal(stored.length, 1);
+    assert.ok((stored[0].description || '').includes('5000'));
+    assert.ok(!(stored[0].description || '').includes('[hidden]'));
+
+    const commit2 = await fetch(`${base}/api/imports/commit`, { method: 'POST', headers: hidden, body: commitBody });
+    assert.equal(commit2.status, 200);
+    const commit2Body = (await commit2.json()) as { imported_count: number; skipped_duplicates: number };
+    assert.equal(commit2Body.imported_count, 0);
+    assert.equal(commit2Body.skipped_duplicates, 1);
+    assert.equal(store.expenses.filter((e) => e.user_id === regBody.user.user_id).length, 1);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});

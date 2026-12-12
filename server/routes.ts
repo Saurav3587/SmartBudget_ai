@@ -3225,12 +3225,10 @@ export function createApiRouter(): Router {
     try {
       const result = await extractUpiOrReceipt(imageData, abort.signal, consumeAiQuota);
       if (abort.signal.aborted || res.writableEnded) return;
-      if (hideBalancesRequested(req) && result && typeof result === 'object') {
-        const r = result as unknown as Record<string, unknown>;
-        for (const key of ['description', 'note', 'notes', 'merchant', 'category', 'warning']) {
-          if (typeof r[key] === 'string') r[key] = maskFreeTextAmounts(r[key] as string);
-        }
-      }
+      // Hide-balances masking is display-only (frontend masks category/
+      // description and uses password inputs). Never mutate parsed fields
+      // here: the client commits these exact values, so masking them would
+      // permanently destroy the original text and break import dedup.
       res.json(result);
     } catch (err) {
       if (abort.signal.aborted || res.writableEnded) return;
@@ -3255,13 +3253,8 @@ export function createApiRouter(): Router {
     try {
       const result = await parseBankStatement(fileName, fileData, abort.signal, consumeAiQuota);
       if (abort.signal.aborted || res.writableEnded) return;
-      if (hideBalancesRequested(req)) {
-        for (const tx of result.transactions as unknown as Array<Record<string, unknown>>) {
-          for (const key of ['description', 'category', 'note', 'merchant']) {
-            if (typeof tx[key] === 'string') tx[key] = maskFreeTextAmounts(tx[key] as string);
-          }
-        }
-      }
+      // Display-only masking happens in the frontend; parsed rows keep their
+      // original category/description so commit + dedup use real values.
       if (result.transactions.length === 0) {
         res.status(422).json({
           detail: 'No transactions could be extracted from this statement. Check the file format and try again.',

@@ -100,6 +100,7 @@ interface DashboardSummary {
 }
 
 interface ToastState {
+  id: number;
   message: string;
   undoTx?: Transaction | null;
   undoToken?: string | null;
@@ -175,9 +176,9 @@ export function App() {
   const [swWaitingReg, setSwWaitingReg] = useState<ServiceWorkerRegistration | null>(null);
 
   // Toast with optional Undo action (#21)
-  const [toast, setToast] = useState<ToastState | null>(null);
-  const toastTimerRef = useRef<number | null>(null);
-  const toastRef = useRef<ToastState | null>(null);
+  const [toasts, setToasts] = useState<ToastState[]>([]);
+  const toastTimersRef = useRef<Map<number, number>>(new Map());
+  const toastIdRef = useRef(0);
 
   // Ledger state
   const [summary, setSummary] = useState<DashboardSummary>({
@@ -195,7 +196,7 @@ export function App() {
   const [ledgerStale, setLedgerStale] = useState(false);
   const [exportingCsv, setExportingCsv] = useState(false);
   const [deletingTxKey, setDeletingTxKey] = useState<string | null>(null);
-  const [undoing, setUndoing] = useState(false);
+  const [undoingId, setUndoingId] = useState<number | null>(null);
   const [loggingOut, setLoggingOut] = useState(false);
   const entryIdemKeyRef = useRef<string | null>(null);
   // Activity server-side search/pagination (separate from Home ledger page)
@@ -239,38 +240,54 @@ export function App() {
 
   const monthOptions = useMemo(() => buildMonthOptions(), []);
 
-  const scheduleToastDismiss = useCallback((ms: number) => {
-    if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
-    toastTimerRef.current = window.setTimeout(() => {
-      toastRef.current = null;
-      setToast(null);
-      toastTimerRef.current = null;
-    }, ms);
+  const dismissToast = useCallback((id: number) => {
+    const timer = toastTimersRef.current.get(id);
+    if (timer !== undefined) window.clearTimeout(timer);
+    toastTimersRef.current.delete(id);
+    setToasts((prev) => prev.filter((t) => t.id !== id));
   }, []);
 
-  const showToast = useCallback((message: string, undoTx?: Transaction | null, undoToken?: string | null) => {
-    // Never let a plain toast overwrite a pending Undo — the restore
-    // opportunity (and its server token) would be lost.
-    if (toastRef.current?.undoTx && !undoTx) return;
-    const next: ToastState = {
-      message,
-      undoTx: undoTx ?? null,
-      undoToken: undoToken ?? null,
-      undoIdempotencyKey: undoTx ? createIdempotencyKey() : undefined,
-    };
-    toastRef.current = next;
-    setToast(next);
-    // Undo stays available well beyond a glance (server token lasts 10 min);
-    // hover/focus pauses the countdown below.
-    scheduleToastDismiss(undoTx ? 30000 : 3500);
-  }, [scheduleToastDismiss]);
+  const scheduleToastDismiss = useCallback(
+    (id: number, ms: number) => {
+      const existing = toastTimersRef.current.get(id);
+      if (existing !== undefined) window.clearTimeout(existing);
+      toastTimersRef.current.set(
+        id,
+        window.setTimeout(() => dismissToast(id), ms),
+      );
+    },
+    [dismissToast],
+  );
 
-  const dismissToast = useCallback(() => {
-    if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
-    toastTimerRef.current = null;
-    toastRef.current = null;
-    setToast(null);
+  const pauseToastDismiss = useCallback((id: number) => {
+    const timer = toastTimersRef.current.get(id);
+    if (timer !== undefined) window.clearTimeout(timer);
+    toastTimersRef.current.delete(id);
   }, []);
+
+  // Toasts queue/stack: a plain message never swallows a pending Undo, and
+  // a second delete never overwrites the first delete's Undo token.
+  const showToast = useCallback(
+    (message: string, undoTx?: Transaction | null, undoToken?: string | null) => {
+      toastIdRef.current += 1;
+      const next: ToastState = {
+        id: toastIdRef.current,
+        message,
+        undoTx: undoTx ?? null,
+        undoToken: undoToken ?? null,
+        undoIdempotencyKey: undoTx ? createIdempotencyKey() : undefined,
+      };
+      setToasts((prev) => {
+        // Cap plain toasts, but never drop a pending Undo to make room.
+        const undos = prev.filter((t) => t.undoTx);
+        const plains = prev.filter((t) => !t.undoTx).slice(-3);
+        return [...undos, ...plains, next];
+      });
+      scheduleToastDismiss(next.id, undoTx ? 30000 : 3500);
+      return next.id;
+    },
+    [scheduleToastDismiss],
+  );
 
   const resetClientSession = useCallback(() => {
     clearAccessToken();
@@ -288,8 +305,9 @@ export function App() {
     setTxFilter('all');
     setActivityTx(null);
     setConfirmDeleteTxId(null);
-    toastRef.current = null;
-    setToast(null);
+    for (const timer of toastTimersRef.current.values()) window.clearTimeout(timer);
+    toastTimersRef.current.clear();
+    setToasts([]);
     setSelectedMonth(currentMonthKey());
     setAuthError('');
     setAuthView('login');
@@ -1053,13 +1071,13 @@ export function App() {
     }
   };
 
-  const handleUndoDelete = async () => {
-    const tx = toast?.undoTx;
-    if (!tx || undoing) return;
-    const undoKey = toast?.undoIdempotencyKey;
-    const undoToken = toast?.undoToken;
-    setUndoing(true);
-    setToast(null);
+  const handleUndoDelete = async (item: ToastState) => {
+    const tx = item.undoTx;
+    if (!tx || undoingId !== null) return;
+    const undoKey = item.undoIdempotencyKey;
+    const undoToken = item.undoToken;
+    setUndoingId(item.id);
+    pauseToastDismiss(item.id);
     try {
       if (undoToken) {
         const res = await authFetch('/api/transactions/undo', {
@@ -1069,22 +1087,25 @@ export function App() {
           body: JSON.stringify({ undo_token: undoToken }),
         });
         if (!res || !res.ok) {
-          showToast('Could not restore deleted transaction', tx, undoToken);
+          // Keep this Undo toast (and its token + idempotency key) so a
+          // retry replays safely instead of falling back to a duplicate.
+          showToast('Could not restore — tap Undo to retry');
+          scheduleToastDismiss(item.id, 30000);
           return;
         }
+        dismissToast(item.id);
         await loadLedgerData(undefined, false);
         if (activitySearchActive) void loadActivityPage(false);
         showToast('Transaction restored');
         return;
       }
       if (tx.amount === null || tx.amount === undefined) {
+        dismissToast(item.id);
         showToast('Undo window expired — show balances and re-add the transaction');
         return;
       }
       const isIncome = tx.type === 'income';
       const url = isIncome ? '/api/income/' : '/api/expenses/';
-      // Recreate with FULL original metadata (date, category/source,
-      // note/description, and linkage ids when the API provides them).
       const date = istDateOf(tx.date || tx.created_at);
       const note =
         tx.note ??
@@ -1110,16 +1131,20 @@ export function App() {
         body: JSON.stringify(payload),
       });
       if (!res || !res.ok) {
-        showToast('Could not restore deleted transaction', tx);
+        showToast('Could not restore — tap Undo to retry');
+        scheduleToastDismiss(item.id, 30000);
         return;
       }
+      dismissToast(item.id);
       await loadLedgerData(undefined, false);
       if (activitySearchActive) void loadActivityPage(false);
       showToast('Transaction restored');
     } catch {
-      showToast('Unable to restore transaction right now', tx);
+      // Network error: retain token + idempotency key on the same toast.
+      showToast('Unable to restore — tap Undo to retry');
+      scheduleToastDismiss(item.id, 30000);
     } finally {
-      setUndoing(false);
+      setUndoingId(null);
     }
   };
 
@@ -1406,7 +1431,7 @@ export function App() {
         onRestart={() => {
           void handleLogout();
         }}
-        toastMessage={toast?.message ?? null}
+        toastMessage={toasts.length ? toasts[toasts.length - 1].message : null}
         isAndroidNative={androidNative}
         envUrlLocked={envUrlLocked}
         serverUrl={serverUrl}
@@ -2377,43 +2402,42 @@ export function App() {
 
       <TermsModal open={termsOpen} onClose={() => setTermsOpen(false)} />
 
-      {/* Toast Dock with Undo Support (#21, #23) */}
-      {toast && (
-        <div
-          className="toast-dock"
-          role="status"
-          aria-live="polite"
-          onMouseEnter={() => {
-            if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
-          }}
-          onMouseLeave={() => scheduleToastDismiss(toast.undoTx ? 15000 : 3500)}
-          onFocus={() => {
-            if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
-          }}
-          onBlur={() => scheduleToastDismiss(toast.undoTx ? 15000 : 3500)}
-        >
-          <div className="toast-msg">
-            <span>{toast.message}</span>
-            {toast.undoTx && (
+      {/* Toast Dock with Undo Support (#21, #23) — queued/stacked */}
+      {toasts.length > 0 && (
+        <div className="toast-dock">
+          {toasts.map((toast) => (
+            <div
+              key={toast.id}
+              className="toast-msg"
+              role="status"
+              aria-live="polite"
+              onMouseEnter={() => pauseToastDismiss(toast.id)}
+              onMouseLeave={() => scheduleToastDismiss(toast.id, toast.undoTx ? 15000 : 3500)}
+              onFocus={() => pauseToastDismiss(toast.id)}
+              onBlur={() => scheduleToastDismiss(toast.id, toast.undoTx ? 15000 : 3500)}
+            >
+              <span>{toast.message}</span>
+              {toast.undoTx && (
+                <button
+                  type="button"
+                  className="toast-undo-btn"
+                  disabled={undoingId !== null}
+                  autoFocus
+                  onClick={() => void handleUndoDelete(toast)}
+                >
+                  {undoingId === toast.id ? 'Restoring…' : 'Undo'}
+                </button>
+              )}
               <button
                 type="button"
                 className="toast-undo-btn"
-                disabled={undoing}
-                autoFocus
-                onClick={() => void handleUndoDelete()}
+                aria-label="Dismiss notification"
+                onClick={() => dismissToast(toast.id)}
               >
-                {undoing ? 'Restoring…' : 'Undo'}
+                ×
               </button>
-            )}
-            <button
-              type="button"
-              className="toast-undo-btn"
-              aria-label="Dismiss notification"
-              onClick={dismissToast}
-            >
-              ×
-            </button>
-          </div>
+            </div>
+          ))}
         </div>
       )}
     </div>

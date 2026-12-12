@@ -1704,6 +1704,9 @@ textarea.ledger-input {
    TOAST NOTIFICATION DOCK (WITH UNDO BUTTON)
 ========================================================= */
 .toast-dock {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
     position: fixed;
     bottom: calc(92px + env(safe-area-inset-bottom, 0px));
     left: 50%;
