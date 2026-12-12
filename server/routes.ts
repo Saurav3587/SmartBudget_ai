@@ -18,6 +18,7 @@ import {
   REFRESH_COOKIE_NAME,
   clearRefreshCookie,
   createAccessToken,
+  createAutoTrackToken,
   createRefreshToken,
   ensureUserSecurityDefaults,
   generateUserId,
@@ -31,14 +32,15 @@ import {
   hashTokenId,
   isValidEmail,
   normalizePhone,
-  optionalAuth,
   parseCookies,
   parseStrictBoolean,
   phoneEquals,
   requireAuth,
+  requireAutoTrackAuth,
   setRefreshCookie,
   timingSafeEqualHex,
   validatePasswordComplexity,
+  verifyAutoTrackToken,
   verifyBearerToken,
   verifyPassword,
   verifyRefreshToken,
@@ -63,6 +65,18 @@ import {
 } from './notifications.ts';
 
 const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
+
+function stripControlChars(value: unknown): string {
+  const str = String(value ?? '');
+  let out = '';
+  for (let i = 0; i < str.length; i += 1) {
+    const code = str.charCodeAt(i);
+    if (code >= 0x20 && code !== 0x7f) {
+      out += str[i];
+    }
+  }
+  return out;
+}
 
 export function istTodayYmd(nowMs = Date.now()): string {
   return new Date(nowMs + IST_OFFSET_MS).toISOString().slice(0, 10);
@@ -417,16 +431,21 @@ function revokeAllRefreshSessions(user: UserRecord): void {
   // Keep used-jti tombstones so replaying an old token is still recognised.
 }
 
-/** Denylist one access token (per-device logout). Call inside a mutation. */
-function revokeAccessJti(user: UserRecord, jti: string | null | undefined): void {
+/** Denylist an access or Auto-Track token (per-device logout). Call inside a mutation. */
+function revokeAccessJti(user: UserRecord, jti: string | null | undefined, expiresAtMs?: number): void {
   if (!jti) return;
   const ext = extUser(user);
   ensureUserSecurityDefaults(ext);
   const nowMs = Date.now();
+  const maxKeepMs = nowMs + 31 * 24 * 60 * 60 * 1000;
+  const expiryMs =
+    typeof expiresAtMs === 'number' && Number.isFinite(expiresAtMs) && expiresAtMs > nowMs
+      ? Math.min(expiresAtMs, maxKeepMs)
+      : nowMs + 2 * 60 * 60 * 1000;
   ext.revoked_access_jtis = [
     ...getRevokedAccessJtis(ext).filter((r) => new Date(r.expires_at).getTime() > nowMs),
-    { jti_hash: hashTokenId(jti), expires_at: new Date(nowMs + 2 * 60 * 60 * 1000).toISOString() },
-  ].slice(-100);
+    { jti_hash: hashTokenId(jti), expires_at: new Date(expiryMs).toISOString() },
+  ].slice(-200);
 }
 
 /**
@@ -612,7 +631,7 @@ export function createApiRouter(): Router {
   router.post('/auth/register', async (req: Request, res: Response) => {
     const startedAt = Date.now();
     const body = req.body || {};
-    const name = String(body.name || '').replace(/[\u0000-\u001f\u007f]/g, '').trim();
+    const name = stripControlChars(body.name).trim();
     const emailRaw = String(body.email || '').trim().toLowerCase();
     const phoneRaw = String(body.phone || '');
     const password = String(body.password || '');
@@ -883,8 +902,15 @@ export function createApiRouter(): Router {
     const authHeader = String(req.headers.authorization || '');
     const bearerMatch = authHeader.match(/^Bearer\s+(.+)$/i);
     const verifiedAccess = bearerMatch ? verifyBearerToken(bearerMatch[1].trim()) : null;
+    const rawAutoTrack =
+      typeof req.body?.autotrack_token === 'string'
+        ? req.body.autotrack_token.trim()
+        : typeof req.headers['x-kuberix-autotrack-token'] === 'string'
+          ? req.headers['x-kuberix-autotrack-token'].trim()
+          : '';
+    const verifiedAutoTrack = rawAutoTrack ? verifyAutoTrackToken(rawAutoTrack) : null;
 
-    const userId = verifiedRefresh?.user_id || verifiedAccess?.user_id || null;
+    const userId = verifiedRefresh?.user_id || verifiedAccess?.user_id || verifiedAutoTrack?.user_id || null;
     if (userId) {
       const saved = await persistOrFail(res, () => {
         const target = store.users.find((u) => u.user_id === userId);
@@ -901,18 +927,60 @@ export function createApiRouter(): Router {
         }
         if (verifiedAccess && verifiedAccess.user_id === userId) {
           if (verifiedAccess.jti) {
-            revokeAccessJti(target, verifiedAccess.jti);
+            revokeAccessJti(target, verifiedAccess.jti, verifiedAccess.exp);
           } else {
             // Legacy access token without a jti cannot be denylisted alone.
             target.token_version = (target.token_version ?? 1) + 1;
             revokeAllRefreshSessions(target);
           }
         }
+        if (verifiedAutoTrack && verifiedAutoTrack.user_id === userId && verifiedAutoTrack.jti) {
+          revokeAccessJti(target, verifiedAutoTrack.jti, verifiedAutoTrack.exp);
+        }
       });
       if (!saved.ok) return;
     }
     clearRefreshCookie(req, res);
     res.json({ message: 'Signed out cleanly' });
+  });
+
+  router.post('/auth/autotrack-token', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+    const user = store.users.find((u) => u.user_id === req.currentUser?.user_id);
+    if (!user) {
+      res.status(404).json({ detail: 'Account not found' });
+      return;
+    }
+    const issued = createAutoTrackToken({
+      sub: user.user_id,
+      tv: user.token_version ?? 1,
+      rm: req.currentUser?.rm === true,
+    });
+    res.json({
+      autotrack_token: issued.token,
+      token_type: 'bearer',
+      expires_at: issued.expires_at,
+      scoped_to: ['/api/notifications/ingest'],
+    });
+  });
+
+  router.delete('/auth/autotrack-token', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+    const userId = req.currentUser!.user_id;
+    const rawAutoTrack =
+      typeof req.body?.autotrack_token === 'string'
+        ? req.body.autotrack_token.trim()
+        : typeof req.headers['x-kuberix-autotrack-token'] === 'string'
+          ? req.headers['x-kuberix-autotrack-token'].trim()
+          : '';
+    const verified = rawAutoTrack ? verifyAutoTrackToken(rawAutoTrack) : null;
+    if (verified && verified.user_id === userId && verified.jti) {
+      const saved = await persistOrFail(res, () => {
+        const target = store.users.find((u) => u.user_id === userId);
+        if (!target) return;
+        revokeAccessJti(target, verified.jti, verified.exp);
+      });
+      if (!saved.ok) return;
+    }
+    res.json({ message: 'Auto-Track background token revoked' });
   });
 
   const logoutAllHandler = async (req: AuthenticatedRequest, res: Response) => {
@@ -1225,7 +1293,7 @@ export function createApiRouter(): Router {
       return;
     }
     const body = req.body || {};
-    const name = String(body.name || '').replace(/[\u0000-\u001f\u007f]/g, '').trim();
+    const name = stripControlChars(body.name).trim();
     const email = String(body.email || '').trim().toLowerCase();
     const phoneNorm = normalizePhone(String(body.phone || ''));
 
@@ -1562,9 +1630,12 @@ export function createApiRouter(): Router {
     }
 
     const uniformInvalid = 'Invalid or expired reset code.';
+    // Always compute the candidate bcrypt hash before OTP/user checks so
+    // invalid vs valid OTP attempts do not leak via bcrypt timing.
+    const nextHash = await hashPassword(newPassword);
     const user = found.user;
     if (!user) {
-      // Dummy hash work so unknown accounts cost the same as known ones.
+      // Dummy OTP hash check so unknown accounts match known-account flow.
       timingSafeEqualHex(hashOtpForTarget('unknown', 'unknown@example.com', otp), '0'.repeat(64));
       await ensureMinimumElapsed(startedAt, 250);
       res.status(400).json({ detail: uniformInvalid });
@@ -1609,9 +1680,7 @@ export function createApiRouter(): Router {
       return;
     }
 
-    // Hash password outside mutex, then atomically re-verify unused OTP inside serialized commitMutation
-    // to eliminate parallel OTP reuse race conditions.
-    const nextHash = await hashPassword(newPassword);
+    // Atomically re-verify unused OTP inside serialized commitMutation to prevent race reuse.
     const saved = await persistOrFail(res, () => {
       const target = store.users.find((u) => u.user_id === user.user_id);
       if (!target) return { ok: false as const };
@@ -1679,15 +1748,14 @@ export function createApiRouter(): Router {
     // Explicit limits: oversized payloads are rejected with 422 instead of
     // being silently truncated (which used to drop categories without a trace).
     const cleanCategoryName = (raw: unknown): string | null => {
-      const cleaned = String(raw ?? '')
-        .replace(/[\u0000-\u001f\u007f]/g, '')
+      const cleaned = stripControlChars(raw)
         .trim()
         .replace(/\s+/g, ' ')
         .toLowerCase();
       if (!cleaned) return null;
       if (cleaned.length > 40) return null;
       // Unicode letters (incl. Hindi/Devanagari), digits, spaces and & _ - /
-      if (!/^[\p{L}\p{N}][\p{L}\p{M}\p{N}\u200c\u200d &_/.-]*$/u.test(cleaned)) return null;
+      if (!/^(?:[\p{L}\p{N}])(?:[\p{L}\p{M}\p{N} &_/.-]|\u200c|\u200d)*$/u.test(cleaned)) return null;
       return cleaned;
     };
 
@@ -2190,6 +2258,26 @@ export function createApiRouter(): Router {
       catMap[key] = (catMap[key] || 0) + e.amount;
     });
 
+    // Dedicated current-IST-month & all-time totals so Monthly Budgets and
+    // Portfolio Emergency Reserve stay accurate even when ?month= is switched.
+    const allUserIncomes = store.incomes.filter((i) => i.user_id === userId);
+    const allUserExpenses = store.expenses.filter((e) => e.user_id === userId);
+    const allTimeSavings =
+      allUserIncomes.reduce((s, i) => s + i.amount, 0) -
+      allUserExpenses.reduce((s, e) => s + e.amount, 0);
+
+    const curMonthParsed = parseMonthQuery(istCurrentMonth());
+    const curMonthRange = curMonthParsed.ok ? curMonthParsed.range : null;
+    const curMonthExpenses = month === istCurrentMonth()
+      ? expenses
+      : allUserExpenses.filter((e) => isInDateRange(e.created_at, curMonthRange));
+    const currentMonthExpensesTotal = curMonthExpenses.reduce((s, e) => s + e.amount, 0);
+    const curCatMap: Record<string, number> = {};
+    curMonthExpenses.forEach((e) => {
+      const key = categoryKey(e.category);
+      curCatMap[key] = (curCatMap[key] || 0) + e.amount;
+    });
+
     res.json({
       month,
       total_income: totalIncome,
@@ -2197,6 +2285,9 @@ export function createApiRouter(): Router {
       balance,
       savings: balance,
       expense_categories: Object.entries(catMap).map(([category, amount]) => ({ category, amount })),
+      all_time_savings: allTimeSavings,
+      current_month_expenses: currentMonthExpensesTotal,
+      current_month_categories: Object.entries(curCatMap).map(([category, amount]) => ({ category, amount })),
     });
   });
 
@@ -2366,8 +2457,27 @@ export function createApiRouter(): Router {
     let topCat = String(clientCtx.top_category || 'discretionary').slice(0, 60);
     let topCatAmount = clampMoney(clientCtx.top_category_amount);
     const userBudget = store.budgets.find((b) => b.user_id === userId);
-    const overallLimit =
-      userBudget && userBudget.overall_limit !== null
+    const requestedMonth = typeof body.month === 'string' ? body.month.trim() : '';
+    let advisorRange: { start: Date; end: Date } | null = null;
+    let isAllTimeScope = false;
+    if (requestedMonth === 'all') {
+      isAllTimeScope = true;
+      advisorRange = null;
+    } else if (requestedMonth) {
+      const parsedMonth = parseMonthQuery(requestedMonth);
+      if (!parsedMonth.ok) {
+        sendInvalidMonth(res);
+        return;
+      }
+      advisorRange = parsedMonth.range;
+    } else {
+      const currentMonth = istCurrentMonth();
+      advisorRange = (parseMonthQuery(currentMonth) as { range: { start: Date; end: Date } | null }).range;
+    }
+
+    const overallLimit = isAllTimeScope
+      ? 0
+      : userBudget && userBudget.overall_limit !== null
         ? userBudget.overall_limit
         : clampMoney(clientCtx.overall_budget_limit);
     let categoriesBreakdown: Record<string, number> =
@@ -2380,10 +2490,8 @@ export function createApiRouter(): Router {
         : {};
 
     if (!isDemo && userId) {
-      const currentMonth = istCurrentMonth();
-      const monthRange = (parseMonthQuery(currentMonth) as { range: { start: Date; end: Date } | null }).range;
-      const dbExpenses = store.expenses.filter((e) => e.user_id === userId && isInDateRange(e.created_at, monthRange));
-      const dbIncomes = store.incomes.filter((i) => i.user_id === userId && isInDateRange(i.created_at, monthRange));
+      const dbExpenses = store.expenses.filter((e) => e.user_id === userId && isInDateRange(e.created_at, advisorRange));
+      const dbIncomes = store.incomes.filter((i) => i.user_id === userId && isInDateRange(i.created_at, advisorRange));
       totalIncome = dbIncomes.reduce((s, i) => s + i.amount, 0);
       totalExpenses = dbExpenses.reduce((s, e) => s + e.amount, 0);
       const catMap: Record<string, number> = {};
@@ -2431,8 +2539,8 @@ export function createApiRouter(): Router {
     res.json(result);
   };
 
-  router.post('/insights/advisor/chat', optionalAuth, advisorHandler);
-  router.post('/insights/advisor', optionalAuth, advisorHandler);
+  router.post('/insights/advisor/chat', requireAuth, advisorHandler);
+  router.post('/insights/advisor', requireAuth, advisorHandler);
 
   // =========================================================
   // IMPORTS (RECEIPT OCR & BANK STATEMENTS)
@@ -2598,7 +2706,7 @@ export function createApiRouter(): Router {
   // =========================================================
   // AUTO-TRACK NOTIFICATIONS
   // =========================================================
-  router.post('/notifications/ingest', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  router.post('/notifications/ingest', requireAutoTrackAuth, async (req: AuthenticatedRequest, res: Response) => {
     if (await handleIdempotency(req, res, 'POST:/notifications/ingest')) return;
     const text = String(req.body?.text || '').trim();
     if (text.length < 3 || text.length > 2500) {

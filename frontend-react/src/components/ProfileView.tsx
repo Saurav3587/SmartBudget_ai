@@ -25,10 +25,51 @@ interface ProfileViewProps {
   onTokenRotated: (accessToken: string) => void;
   onPhotoUpdated: (photo: string | null) => void;
   onLogout: () => void;
+  onAllSessionsRevoked: () => void;
   onAccountDeleted: () => void;
   onOpenTerms: () => void;
   onShowToast: (msg: string) => void;
   onBackHome: () => void;
+}
+
+/** Downscale large profile photos cleanly client-side so standard mobile photos upload reliably. */
+function resizeAvatarDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error('Could not read file'));
+    reader.onload = () => {
+      const rawUrl = String(reader.result || '');
+      if (typeof document === 'undefined' || !file.type.startsWith('image/')) {
+        resolve(rawUrl);
+        return;
+      }
+      const img = new Image();
+      img.onload = () => {
+        const maxSide = 512;
+        const scale = Math.min(1, maxSide / Math.max(img.width || 1, img.height || 1));
+        const w = Math.max(1, Math.round(img.width * scale));
+        const h = Math.max(1, Math.round(img.height * scale));
+        if (scale === 1 && file.size <= 900 * 1024) {
+          resolve(rawUrl);
+          return;
+        }
+        const canvas = document.createElement('canvas');
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          resolve(rawUrl);
+          return;
+        }
+        ctx.drawImage(img, 0, 0, w, h);
+        const compressed = canvas.toDataURL('image/jpeg', 0.85);
+        resolve(compressed && compressed.length < rawUrl.length ? compressed : rawUrl);
+      };
+      img.onerror = () => resolve(rawUrl);
+      img.src = rawUrl;
+    };
+    reader.readAsDataURL(file);
+  });
 }
 
 export const ProfileView: React.FC<ProfileViewProps> = ({
@@ -38,6 +79,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   onTokenRotated,
   onPhotoUpdated,
   onLogout,
+  onAllSessionsRevoked,
   onAccountDeleted,
   onOpenTerms,
   onShowToast,
@@ -53,7 +95,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   const [loggingOut, setLoggingOut] = useState(false);
   const syncedUserRef = useRef<User>(user);
 
-  const phoneDigits = (v: string) => v.replace(/\D/g, '').replace(/^91(?=\d{10}$)/, '');
+  const phoneDigits = (v: string) => v.replace(/\D/g, '').replace(/^(?:91|0)(?=\d{10}$)/, '');
   const contactChanging =
     email.trim().toLowerCase() !== (user.email || '').trim().toLowerCase() ||
     phoneDigits(phone) !== phoneDigits(user.phone || '');
@@ -62,6 +104,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   const [verifyingStep, setVerifyingStep] = useState<'idle' | 'code_sent'>('idle');
   const [verifyOtp, setVerifyOtp] = useState('');
   const [verifyBusy, setVerifyBusy] = useState(false);
+  const [verifyCooldown, setVerifyCooldown] = useState(0);
 
   // Password change form
   const [currentPassword, setCurrentPassword] = useState('');
@@ -70,12 +113,20 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   const [savingPassword, setSavingPassword] = useState(false);
 
   // Account actions
+  const [confirmRemovePhoto, setConfirmRemovePhoto] = useState(false);
   const [revokingAll, setRevokingAll] = useState(false);
   const [exportingJson, setExportingJson] = useState(false);
   const [exportingCsv, setExportingCsv] = useState(false);
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
   const [deletePassword, setDeletePassword] = useState('');
+  const [deletePhrase, setDeletePhrase] = useState('');
   const [deleting, setDeleting] = useState(false);
+
+  useEffect(() => {
+    if (verifyCooldown <= 0) return;
+    const t = window.setTimeout(() => setVerifyCooldown((c) => Math.max(0, c - 1)), 1000);
+    return () => window.clearTimeout(t);
+  }, [verifyCooldown]);
 
   useEffect(() => {
     // Sync only on account switch or when the form still mirrors the previous
@@ -92,7 +143,10 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       setNewPassword('');
       setConfirmNewPassword('');
       setDeletePassword('');
+      setDeletePhrase('');
+      setConfirmRemovePhoto(false);
       setVerifyOtp('');
+      setVerifyCooldown(0);
       setVerifyingStep('idle');
       setShowDeleteConfirm(false);
     }
@@ -172,6 +226,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       }
       if (!body.already_verified) {
         setVerifyingStep('code_sent');
+        setVerifyCooldown(45);
       }
       onShowToast(body.message || 'Verification code sent');
     } catch {
@@ -275,34 +330,35 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file || photoBusy) return;
-    if (file.size > 1.2 * 1024 * 1024) {
-      onShowToast('Choose a profile photo under 1.2 MB');
+    if (file.size > 10 * 1024 * 1024) {
+      onShowToast('Choose an image smaller than 10 MB');
       return;
     }
     setPhotoBusy(true);
-    const reader = new FileReader();
-    reader.onerror = () => { setPhotoBusy(false); onShowToast('Could not read that photo'); };
-    reader.onload = async () => {
-      const dataUrl = String(reader.result || '');
-      try {
-        const res = await authFetch('/api/auth/profile-photo', {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ profile_photo: dataUrl }),
-        });
-        if (!res || !res.ok) {
-          onShowToast('Could not save profile photo');
-          return;
-        }
-        onPhotoUpdated(dataUrl);
-        onShowToast('Profile photo updated');
-      } catch {
-        onShowToast('Unable to upload photo');
-      } finally {
-        setPhotoBusy(false);
+    try {
+      const dataUrl = await resizeAvatarDataUrl(file);
+      if (dataUrl.length > 1_400_000) {
+        onShowToast('Compressed image is still too large — choose a smaller photo');
+        return;
       }
-    };
-    reader.readAsDataURL(file);
+      const res = await authFetch('/api/auth/profile-photo', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ profile_photo: dataUrl }),
+      });
+      if (!res || !res.ok) {
+        const err = res ? await res.json().catch(() => ({})) : {};
+        onShowToast(formatApiError(err, 'Could not save profile photo'));
+        return;
+      }
+      setConfirmRemovePhoto(false);
+      onPhotoUpdated(dataUrl);
+      onShowToast('Profile photo updated');
+    } catch {
+      onShowToast('Unable to upload photo');
+    } finally {
+      setPhotoBusy(false);
+    }
   };
 
   const handleRemovePhoto = async () => {
@@ -314,6 +370,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
         onShowToast('Could not remove photo');
         return;
       }
+      setConfirmRemovePhoto(false);
       onPhotoUpdated(null);
       onShowToast('Profile photo removed');
     } catch {
@@ -332,8 +389,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
         onShowToast('Could not revoke sessions');
         return;
       }
-      onShowToast('All sessions signed out');
-      onLogout();
+      onAllSessionsRevoked();
     } catch {
       onShowToast('Unable to revoke sessions right now');
     } finally {
@@ -346,8 +402,10 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     setExportingJson(true);
     try {
       const res = await authFetch('/api/auth/export');
-      if (!res || !res.ok) {
-        onShowToast('Could not export account data');
+      if (!res) return;
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        onShowToast(formatApiError(err, 'Could not export account data'));
         return;
       }
       const blob = await res.blob();
@@ -382,6 +440,10 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   const handleDeleteAccount = async (e: React.FormEvent) => {
     e.preventDefault();
     if (deleting) return;
+    if (deletePhrase.trim().toUpperCase() !== 'DELETE') {
+      onShowToast('Type DELETE to confirm permanent account deletion');
+      return;
+    }
     if (!deletePassword) {
       onShowToast('Enter your password to confirm deletion');
       return;
@@ -447,9 +509,35 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
             <input type="file" accept="image/*" disabled={photoBusy} onChange={(e) => void handlePhotoUpload(e)} hidden />
           </label>
           {profilePhoto && (
-            <button type="button" className="ghost-pill-btn danger" disabled={photoBusy} onClick={() => void handleRemovePhoto()}>
-              Remove Photo
-            </button>
+            confirmRemovePhoto ? (
+              <div className="tx-row-actions">
+                <button
+                  type="button"
+                  className="tx-confirm-del"
+                  disabled={photoBusy}
+                  onClick={() => void handleRemovePhoto()}
+                >
+                  Confirm Remove
+                </button>
+                <button
+                  type="button"
+                  className="tx-cancel-del"
+                  disabled={photoBusy}
+                  onClick={() => setConfirmRemovePhoto(false)}
+                >
+                  Cancel
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                className="ghost-pill-btn danger"
+                disabled={photoBusy}
+                onClick={() => setConfirmRemovePhoto(true)}
+              >
+                Remove Photo
+              </button>
+            )
           )}
         </div>
       </section>
@@ -469,10 +557,14 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
             <button
               type="button"
               className="primary-action-btn"
-              disabled={verifyBusy}
+              disabled={verifyBusy || verifyCooldown > 0}
               onClick={() => void handleRequestVerifyCode()}
             >
-              {verifyBusy ? 'Sending code...' : 'Send 6-Digit Verification Code'}
+              {verifyBusy
+                ? 'Sending code...'
+                : verifyCooldown > 0
+                  ? `Send 6-Digit Verification Code (${verifyCooldown}s)`
+                  : 'Send 6-Digit Verification Code'}
             </button>
           ) : (
             <form className="modal-body-stack" onSubmit={(e) => void handleConfirmVerifyCode(e)}>
@@ -495,10 +587,10 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                 <button
                   type="button"
                   className="secondary-action-btn"
-                  disabled={verifyBusy}
+                  disabled={verifyBusy || verifyCooldown > 0}
                   onClick={() => void handleRequestVerifyCode()}
                 >
-                  Resend
+                  {verifyCooldown > 0 ? `Resend (${verifyCooldown}s)` : 'Resend'}
                 </button>
               </div>
             </form>
@@ -671,8 +763,19 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
             <form className="modal-body-stack" onSubmit={(e) => void handleDeleteAccount(e)}>
               <p className="profile-helper-text">
                 This permanently deletes your account, transactions, budgets, holdings, watchlist,
-                and Auto-Track history. Enter your password to confirm.
+                and Auto-Track history. Enter your password and type <strong>DELETE</strong> to confirm.
+                {needsEmailVerification &&
+                  ' Note: Verify your email above first before exporting JSON or deleting an unverified account.'}
               </p>
+              <input
+                type="text"
+                className="ledger-input"
+                placeholder="Type DELETE to confirm"
+                value={deletePhrase}
+                onChange={(e) => setDeletePhrase(e.target.value)}
+                autoComplete="off"
+                required
+              />
               <input
                 type="password"
                 className="ledger-input"
@@ -682,7 +785,11 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                 required
               />
               <div className="modal-actions-dual">
-                <button type="submit" className="danger-solid-btn" disabled={deleting}>
+                <button
+                  type="submit"
+                  className="danger-solid-btn"
+                  disabled={deleting || deletePhrase.trim().toUpperCase() !== 'DELETE'}
+                >
                   {deleting ? 'Deleting...' : 'Confirm Permanent Delete'}
                 </button>
                 <button
@@ -692,6 +799,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                   onClick={() => {
                     setShowDeleteConfirm(false);
                     setDeletePassword('');
+                    setDeletePhrase('');
                   }}
                 >
                   Cancel

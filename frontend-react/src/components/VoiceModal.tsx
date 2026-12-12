@@ -63,19 +63,6 @@ export const VoiceModal: React.FC<VoiceModalProps> = ({
   }, []);
 
   useEffect(() => {
-    if (!open && recognitionRef.current) {
-      try {
-        recognitionRef.current.stop();
-      } catch {
-        // ignore
-      }
-      recognitionRef.current = null;
-      setListening(false);
-    }
-    if (open) {
-      setEntryDate(todayYmd());
-      setMicNote(null);
-    }
     return () => {
       if (recognitionRef.current) {
         try {
@@ -86,7 +73,7 @@ export const VoiceModal: React.FC<VoiceModalProps> = ({
         recognitionRef.current = null;
       }
     };
-  }, [open]);
+  }, []);
 
   const parsed = useMemo(
     () => parseVoiceCommand(commandText, customCategories),
@@ -233,7 +220,7 @@ export const VoiceModal: React.FC<VoiceModalProps> = ({
                 key={ex}
                 type="button"
                 className="sim-preset-chip"
-                onClick={() => setCommandText(ex)}
+                onClick={() => { setCommandText(ex); idemKeyRef.current = null; }}
               >
                 {ex}
               </button>
@@ -247,7 +234,7 @@ export const VoiceModal: React.FC<VoiceModalProps> = ({
               className="ledger-input"
               value={entryDate}
               max={todayYmd()}
-              onChange={(e) => setEntryDate(e.target.value)}
+              onChange={(e) => { setEntryDate(e.target.value); idemKeyRef.current = null; }}
             />
           </label>
 

@@ -27,13 +27,13 @@
     radial-gradient(560px 420px at 88% 92%, rgba(255, 178, 94, 0.28), transparent 65%),
     var(--kb-stage);
   color: var(--kb-ink);
-  font-family: "Manrope", system-ui, -apple-system, sans-serif;
+  font-family: system-ui, -apple-system, 'Segoe UI', Roboto, 'Noto Sans', sans-serif;
   -webkit-font-smoothing: antialiased;
 }
 .kb-auth button { font: inherit; cursor: pointer; }
 .kb-auth input { font: inherit; }
 .kb-auth :focus-visible { outline: 2px solid var(--kb-primary); outline-offset: 2px; border-radius: 8px; }
-.kb-display { font-family: "Manrope", system-ui, sans-serif; }
+.kb-display { font-family: inherit; }
 
 .kb-phone {
   position: relative;
@@ -81,7 +81,6 @@
   color: #1a1a1a;
   transition: transform 0.65s var(--kb-ease), opacity 0.4s ease 0.15s, visibility 0s 0.8s;
 }
-.kb-splash.done { transform: translateY(-102%); opacity: 0.4; visibility: hidden; pointer-events: none; }
 .kb-rings { position: relative; width: 114px; height: 114px; display: grid; place-items: center; margin-bottom: 16px; }
 .kb-ring { position: absolute; inset: 0; border-radius: 50%; border: 1.5px solid rgba(201, 61, 18, 0.55); animation: kb-ring-pulse 2.2s var(--kb-ease) infinite; }
 .kb-r2 { animation-delay: 0.55s; }
@@ -93,7 +92,7 @@
   animation: kb-mark-in 0.9s var(--kb-spring) both;
 }
 @keyframes kb-mark-in { from { transform: scale(0.5) rotate(-14deg); opacity: 0; } to { transform: scale(1) rotate(0); opacity: 1; } }
-.kb-splash-mark span { font-family: "Manrope", sans-serif; font-size: 40px; font-weight: 800; line-height: 1; color: #fff; transform: translateY(-2px); }
+.kb-splash-mark span { font-family: inherit; font-size: 40px; font-weight: 800; line-height: 1; color: #fff; transform: translateY(-2px); }
 .kb-splash-mark i {
   position: absolute; right: -6px; top: -6px; width: 20px; height: 20px; border-radius: 50%;
   background: linear-gradient(145deg, #ffd29a, #ffb25e); color: #5c2408; font-style: normal;
@@ -130,7 +129,7 @@
 .kb-brand-dot {
   width: 36px; height: 36px; flex: none; border-radius: 10px; display: grid; place-items: center;
   background: linear-gradient(150deg, #d9481c, #9e2d0b); color: #fff;
-  font-family: "Manrope", sans-serif; font-weight: 800; font-size: 16px;
+  font-family: inherit; font-weight: 800; font-size: 16px;
   box-shadow: 0 8px 18px rgba(158, 45, 11, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.35);
 }
 .kb-segs { display: flex; gap: 4px; flex: 1; }
@@ -163,7 +162,7 @@
 }
 @keyframes kb-card-shine { 0%, 55% { left: -90px; } 88%, 100% { left: 115%; } }
 .kb-row1 { display: flex; align-items: center; justify-content: space-between; }
-.kb-brand { display: flex; align-items: center; gap: 6px; font-family: "Manrope", sans-serif; font-weight: 800; font-size: 12px; letter-spacing: 0.02em; }
+.kb-brand { display: flex; align-items: center; gap: 6px; font-family: inherit; font-weight: 800; font-size: 12px; letter-spacing: 0.02em; }
 .kb-brand b { width: 18px; height: 18px; border-radius: 6px; background: rgba(255, 255, 255, 0.28); display: grid; place-items: center; font-size: 11px; color: #fff; }
 .kb-upi { font-size: 9.5px; font-weight: 800; letter-spacing: 0.14em; color: #3d1604; background: #ffd29a; padding: 4px 8px; border-radius: 6px; }
 .kb-bal { margin-top: 8px; }
@@ -181,7 +180,7 @@
   font-size: 10.5px; font-weight: 800; color: var(--kb-ink); box-shadow: 0 14px 28px rgba(122, 58, 20, 0.18);
   opacity: 0; animation: kb-txn-cycle 9s ease-in-out infinite; white-space: nowrap;
 }
-.kb-txn .kb-amt { font-family: "Manrope", sans-serif; }
+.kb-txn .kb-amt { font-family: inherit; }
 .kb-txn .in { color: #15803d; } .kb-txn .out { color: #b91c1c; }
 .kb-txn small { color: var(--kb-muted); font-weight: 700; }
 .kb-t1 { left: -4px; top: -8px; animation-delay: 0.6s; }
@@ -271,13 +270,13 @@
 .kb-cta {
   position: relative; width: 100%; border: 0; border-radius: 12px; padding: 12px 14px; font-size: 14px; font-weight: 800; color: #ffffff;
   background: linear-gradient(120deg, #c93d12 0%, #9e2d0b 75%); letter-spacing: 0.01em; min-height: 48px; margin-top: 8px;
-  font-family: "Manrope", sans-serif;
+  font-family: inherit;
   box-shadow: 0 12px 26px rgba(158, 45, 11, 0.3), inset 0 1px 0 rgba(255, 255, 255, 0.25);
   transition: transform 0.15s ease, filter 0.2s ease, opacity 0.25s ease; overflow: hidden;
 }
 .kb-cta:hover { filter: brightness(1.06); }
 .kb-cta:active { transform: scale(0.98); }
-.kb-cta:disabled { opacity: 0.5; box-shadow: none; cursor: not-allowed; }
+.kb-cta:disabled { background: #9b5139; color: #fff6ee; box-shadow: none; cursor: not-allowed; }
 .kb-shine { position: absolute; top: 0; bottom: 0; width: 60px; background: linear-gradient(100deg, transparent, rgba(255, 255, 255, 0.26), transparent); transform: skewX(-18deg); left: -80px; animation: kb-shine 3.6s ease infinite; }
 @keyframes kb-shine { 0%, 55% { left: -80px; } 85%, 100% { left: 115%; } }
 .kb-label { display: inline-flex; align-items: center; justify-content: center; gap: 9px; transition: opacity 0.2s ease; }
@@ -362,7 +361,7 @@
   position: relative; z-index: 1; margin-top: 16px; width: 100%; max-width: 288px; background: var(--kb-panel); border: 1px solid var(--kb-line); border-radius: 16px; padding: 10px 12px; text-align: left;
 }
 .kb-mini-ledger div { display: flex; justify-content: space-between; font-size: 12px; font-weight: 700; color: var(--kb-ink-2); padding: 5px 0; }
-.kb-mini-ledger div b { color: var(--kb-ink); font-family: "Manrope", sans-serif; }
+.kb-mini-ledger div b { color: var(--kb-ink); font-family: inherit; }
 .kb-mini-ledger div + div { border-top: 1px dashed var(--kb-line); }
 .kb-success .kb-cta { position: relative; z-index: 1; margin-top: 18px; max-width: 296px; }
 .kb-ghost { position: relative; z-index: 1; margin-top: 8px; border: 0; background: transparent; color: var(--kb-muted); font-weight: 700; font-size: 12px; padding: 10px 14px; min-height: 44px; }

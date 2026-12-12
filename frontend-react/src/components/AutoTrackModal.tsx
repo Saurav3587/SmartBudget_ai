@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { Bell, Eye, EyeOff, RefreshCw, Shield, Smartphone, Trash2 } from 'lucide-react';
 import { ModalDialog } from './ModalDialog';
-import { authFetch, getAccessToken } from '../services/authSession';
+import { authFetch, fetchScopedAutoTrackToken, getAccessToken, getAutoTrackToken } from '../services/authSession';
 import {
   clearNativeAutoTrack,
   clearSavedServerUrl,
@@ -152,16 +152,19 @@ export const AutoTrackModal: React.FC<AutoTrackModalProps> = ({
 
   useEffect(() => {
     if (!open) return;
-    setRevealedLogIds({});
-    setSimResult(null);
-    setWebPerm(getWebNotificationPermission());
-    setServerUrlInput(getSavedServerUrl());
-    void loadLogs(false);
-    if (androidNative) {
-      void fetchNativeAutoTrackStatus().then((st) => {
-        if (st) setNativeStatus(st);
-      });
-    }
+    const t = window.setTimeout(() => {
+      setRevealedLogIds({});
+      setSimResult(null);
+      setWebPerm(getWebNotificationPermission());
+      setServerUrlInput(getSavedServerUrl());
+      void loadLogs(false);
+      if (androidNative) {
+        void fetchNativeAutoTrackStatus().then((st) => {
+          if (st) setNativeStatus(st);
+        });
+      }
+    }, 0);
+    return () => window.clearTimeout(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, androidNative]);
 
@@ -172,9 +175,22 @@ export const AutoTrackModal: React.FC<AutoTrackModalProps> = ({
     setEnabled(next);
     setAutoTrackEnabledPref(next);
     if (androidNative) {
-      const token = getAccessToken() || '';
-      const updated = await syncNativeAutoTrack(next, token);
-      if (updated) setNativeStatus(updated);
+      if (next) {
+        const token = (await fetchScopedAutoTrackToken()) || getAccessToken() || '';
+        const updated = await syncNativeAutoTrack(true, token);
+        if (updated) setNativeStatus(updated);
+      } else {
+        const atToken = getAutoTrackToken();
+        if (atToken) {
+          void authFetch('/api/auth/autotrack-token', {
+            method: 'DELETE',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ autotrack_token: atToken }),
+          }).catch(() => {});
+        }
+        const updated = await syncNativeAutoTrack(false, '');
+        if (updated) setNativeStatus(updated);
+      }
     }
     onShowToast(next ? 'Auto-Track enabled' : 'Auto-Track paused');
     setToggling(false);
@@ -281,7 +297,8 @@ export const AutoTrackModal: React.FC<AutoTrackModalProps> = ({
     const saved = setSavedServerUrl(cleaned);
     setServerUrlInput(saved);
     if (androidNative) {
-      const st = await syncNativeAutoTrack(enabled, getAccessToken() || '', saved);
+      const token = enabled ? (await fetchScopedAutoTrackToken()) || getAccessToken() || '' : '';
+      const st = await syncNativeAutoTrack(enabled, token, saved);
       if (st) setNativeStatus(st);
     }
     onShowToast('Trusted server URL updated');
@@ -375,7 +392,7 @@ export const AutoTrackModal: React.FC<AutoTrackModalProps> = ({
               <strong>Captured History</strong>
               <span className="autotrack-sub">
                 {' '}
-                · {createdCount} recorded · {dedupCount} deduped (all time)
+                · {createdCount} recorded · {dedupCount} deduped (retained logs)
               </span>
             </div>
             <button

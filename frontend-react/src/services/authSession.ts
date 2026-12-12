@@ -18,6 +18,7 @@ const IDEMPOTENT_POST_PATHS = [
 ];
 
 let accessToken: string | null = null;
+let autoTrackToken: string | null = null;
 const HEAVY_UPLOAD_PATHS = ['/api/imports/scan-receipt', '/api/imports/parse-statement'];
 export const DEFAULT_TIMEOUT_MS = 20_000;
 export const HEAVY_TIMEOUT_MS = 35_000;
@@ -71,15 +72,52 @@ export function getAccessToken(): string | null {
   return accessToken;
 }
 
+export function getAutoTrackToken(): string | null {
+  return autoTrackToken;
+}
+
+export function setAutoTrackToken(token: string | null): void {
+  const next = token && token.trim() ? token.trim() : null;
+  autoTrackToken = next;
+}
+
 export function setAccessToken(token: string | null): void {
   const next = token && token.trim() ? token.trim() : null;
   if (next === accessToken) return;
   accessToken = next;
+  if (!next) autoTrackToken = null;
   notifyTokenListeners();
 }
 
 export function clearAccessToken(): void {
+  autoTrackToken = null;
   setAccessToken(null);
+}
+
+/**
+ * Request a long-lived Auto-Track ingestion token (matching the user's session cap,
+ * up to 30 days) scoped strictly to `/api/notifications/ingest`.
+ */
+export async function fetchScopedAutoTrackToken(): Promise<string | null> {
+  if (!accessToken) {
+    const refreshed = await refreshSession();
+    if (!refreshed?.access_token) return null;
+  }
+  try {
+    const res = await authFetch('/api/auth/autotrack-token', { method: 'POST' });
+    if (!res) return null;
+    if (res.status === 404) {
+      // Backwards compatibility with older servers lacking scoped tokens.
+      return accessToken;
+    }
+    if (!res.ok) return null;
+    const data = (await res.json().catch(() => null)) as { autotrack_token?: string } | null;
+    const scoped = data?.autotrack_token?.trim() || null;
+    if (scoped) setAutoTrackToken(scoped);
+    return scoped;
+  } catch {
+    return null;
+  }
 }
 
 export function createIdempotencyKey(): string {

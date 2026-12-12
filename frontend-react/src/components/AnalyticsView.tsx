@@ -120,7 +120,10 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
   }, [selectedMonth, onShowToast]);
 
   useEffect(() => {
-    void loadAnalytics();
+    const t = window.setTimeout(() => {
+      void loadAnalytics();
+    }, 0);
+    return () => window.clearTimeout(t);
   }, [loadAnalytics, refreshNonce]);
 
   useEffect(() => {

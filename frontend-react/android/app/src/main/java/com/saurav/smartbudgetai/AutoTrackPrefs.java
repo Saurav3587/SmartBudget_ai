@@ -2,6 +2,7 @@ package com.saurav.smartbudgetai;
 
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.content.pm.ApplicationInfo;
 import android.net.Uri;
 import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyProperties;
@@ -47,7 +48,20 @@ public final class AutoTrackPrefs {
         return ctx.getApplicationContext().getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
     }
 
+    private static boolean isDebuggableApp(Context ctx) {
+        if (ctx == null) return false;
+        return (ctx.getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) != 0;
+    }
+
     public static boolean isTrustedApiBaseUrl(String rawUrl) {
+        return isTrustedApiBaseUrlInternal(rawUrl, false);
+    }
+
+    public static boolean isTrustedApiBaseUrl(Context ctx, String rawUrl) {
+        return isTrustedApiBaseUrlInternal(rawUrl, isDebuggableApp(ctx));
+    }
+
+    private static boolean isTrustedApiBaseUrlInternal(String rawUrl, boolean allowDebugHttp) {
         if (rawUrl == null || rawUrl.trim().isEmpty()) {
             return false;
         }
@@ -67,7 +81,7 @@ public final class AutoTrackPrefs {
                         || "kuberix.app".equals(host)
                         || host.endsWith(".kuberix.app");
             }
-            if ("http".equals(scheme)) {
+            if (allowDebugHttp && "http".equals(scheme)) {
                 return "10.0.2.2".equals(host) || "127.0.0.1".equals(host) || "localhost".equals(host);
             }
             return false;
@@ -134,7 +148,7 @@ public final class AutoTrackPrefs {
                 normalized = normalized.substring(0, normalized.length() - 1);
             }
         }
-        boolean baseTrusted = normalized != null && isTrustedApiBaseUrl(normalized);
+        boolean baseTrusted = normalized != null && isTrustedApiBaseUrl(ctx, normalized);
         if (normalized != null) {
             if (normalized.isEmpty()) {
                 ed.remove(KEY_API_BASE);
@@ -194,7 +208,7 @@ public final class AutoTrackPrefs {
     public static String getApiBaseUrl(Context ctx) {
         String stored = prefs(ctx).getString(KEY_API_BASE, "");
         if (stored == null || stored.isEmpty()) return "";
-        if (isTrustedApiBaseUrl(stored)) return stored;
+        if (isTrustedApiBaseUrl(ctx, stored)) return stored;
         // Stored origin no longer trusted: clear it and its token.
         prefs(ctx).edit().remove(KEY_API_BASE).remove(KEY_TOKEN).apply();
         return "";

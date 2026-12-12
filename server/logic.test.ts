@@ -7,6 +7,7 @@ import { execFileSync } from 'node:child_process';
 import type { AddressInfo } from 'node:net';
 import {
   createAccessToken,
+  createAutoTrackToken,
   hashPassword,
   hashResetOtp,
   isValidEmail,
@@ -14,6 +15,7 @@ import {
   parseStrictBoolean,
   phoneEquals,
   validatePasswordComplexity,
+  verifyAutoTrackToken,
   verifyBearerToken,
   verifyPassword,
 } from './security.ts';
@@ -599,4 +601,139 @@ test('UUID ids, duplicate-id reassignment, and orphan cleanup on restore', () =>
   });
   assert.equal(s.expenses.length, 2);
   assert.notEqual(String(s.expenses[0].id), String(s.expenses[1].id));
+});
+
+test('scoped Auto-Track token is restricted to ingest, survives 60m access expiry design, and revokes on logout', async () => {
+  process.env.KUBERIX_PERSIST = '0';
+  store.reset();
+  const app = await createConfiguredApp({ skipFrontend: true });
+  const server = app.listen(0, '127.0.0.1');
+  await new Promise<void>((resolve) => server.once('listening', () => resolve()));
+  try {
+    const addr = server.address() as AddressInfo;
+    const base = `http://127.0.0.1:${addr.port}`;
+
+    const regRes = await fetch(`${base}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'AutoTrack Tester',
+        email: 'autotrack.scope@example.com',
+        phone: '+919811223344',
+        password: 'Kuberix@2026!',
+        remember_me: true,
+      }),
+    });
+    assert.equal(regRes.status, 201);
+    const regBody = (await regRes.json()) as { access_token: string; user: { user_id: string } };
+    const token = regBody.access_token;
+
+    // Mint scoped Auto-Track token (verified unit-level claim separation too)
+    const atRes = await fetch(`${base}/api/auth/autotrack-token`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    assert.equal(atRes.status, 200);
+    const atBody = (await atRes.json()) as { autotrack_token: string; scoped_to: string[] };
+    assert.ok(atBody.autotrack_token);
+    assert.equal(verifyBearerToken(atBody.autotrack_token), null);
+    const decodedAt = verifyAutoTrackToken(atBody.autotrack_token);
+    assert.ok(decodedAt);
+    assert.equal(decodedAt.rm, true);
+    assert.equal(decodedAt.scope, 'autotrack');
+
+    // Scoped token CANNOT read profile or notification logs
+    const meBlocked = await fetch(`${base}/api/auth/me`, {
+      headers: { Authorization: `Bearer ${atBody.autotrack_token}` },
+    });
+    assert.equal(meBlocked.status, 401);
+    const logsBlocked = await fetch(`${base}/api/notifications/logs`, {
+      headers: { Authorization: `Bearer ${atBody.autotrack_token}` },
+    });
+    assert.equal(logsBlocked.status, 401);
+
+    // Scoped token CAN ingest payment notifications
+    const ingestOk = await fetch(`${base}/api/notifications/ingest`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${atBody.autotrack_token}`,
+      },
+      body: JSON.stringify({
+        package_name: 'com.google.android.apps.nbu.paisa.user',
+        app_name: 'GPay',
+        title: 'Paid to Coffee Shop',
+        text: 'Rs. 180.00 debited from A/c XX4021 via UPI Ref 987654321098.',
+        timestamp_ms: Date.now(),
+      }),
+    });
+    assert.equal(ingestOk.status, 200);
+    const ingestData = (await ingestOk.json()) as { status: string };
+    assert.equal(ingestData.status, 'created');
+
+    // Dashboard returns all-time savings & current-month expenses even when queried for a past month
+    const dashPast = await fetch(`${base}/api/dashboard/?month=2025-01`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    assert.equal(dashPast.status, 200);
+    const dashBody = (await dashPast.json()) as {
+      total_expenses: number;
+      current_month_expenses: number;
+      all_time_savings: number;
+    };
+    assert.equal(dashBody.total_expenses, 0);
+    assert.equal(dashBody.current_month_expenses, 180);
+    assert.equal(dashBody.all_time_savings, -180);
+
+    // Advisor validates month=all vs invalid month and does not send deprecated Google Font CSP sources
+    const csp = dashPast.headers.get('content-security-policy') || '';
+    assert.ok(!csp.includes('fonts.googleapis.com'));
+    assert.ok(!csp.includes('fonts.gstatic.com'));
+
+    const advInvalid = await fetch(`${base}/api/insights/advisor/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ question: 'How much did I spend?', month: 'bad-month' }),
+    });
+    assert.equal(advInvalid.status, 400);
+
+    const advAll = await fetch(`${base}/api/insights/advisor/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ question: 'Summary please', month: 'all' }),
+    });
+    assert.equal(advAll.status, 200);
+
+    // Logout with autotrack_token revokes it immediately on the server
+    const logoutRes = await fetch(`${base}/api/auth/logout`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ autotrack_token: atBody.autotrack_token }),
+    });
+    assert.equal(logoutRes.status, 200);
+
+    const ingestRevoked = await fetch(`${base}/api/notifications/ingest`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${atBody.autotrack_token}`,
+      },
+      body: JSON.stringify({
+        app_name: 'GPay',
+        text: 'Rs. 100 paid to Chai',
+        timestamp_ms: Date.now(),
+      }),
+    });
+    assert.equal(ingestRevoked.status, 401);
+
+    // Also verify manual createAutoTrackToken helper respects rm=false short session cap
+    const shortAt = createAutoTrackToken({ sub: regBody.user.user_id, rm: false });
+    const parsedShort = verifyAutoTrackToken(shortAt.token);
+    assert.ok(parsedShort && parsedShort.rm === false);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
 });

@@ -30,6 +30,36 @@ function readFileAsDataUrl(file: File): Promise<string> {
   });
 }
 
+/** Downscale large receipt photos cleanly before upload so scans stay fast and within server payload caps. */
+async function compressImageForUpload(file: File): Promise<string> {
+  const rawUrl = await readFileAsDataUrl(file);
+  if (typeof document === 'undefined' || !file.type.startsWith('image/') || file.size <= 450 * 1024) {
+    return rawUrl;
+  }
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      const maxDim = 1600;
+      const scale = Math.min(1, maxDim / Math.max(img.width || 1, img.height || 1));
+      const w = Math.max(1, Math.round(img.width * scale));
+      const h = Math.max(1, Math.round(img.height * scale));
+      const canvas = document.createElement('canvas');
+      canvas.width = w;
+      canvas.height = h;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) {
+        resolve(rawUrl);
+        return;
+      }
+      ctx.drawImage(img, 0, 0, w, h);
+      const out = canvas.toDataURL('image/jpeg', 0.84);
+      resolve(out.length > 0 && out.length < rawUrl.length ? out : rawUrl);
+    };
+    img.onerror = () => resolve(rawUrl);
+    img.src = rawUrl;
+  });
+}
+
 export const ImportModals: React.FC<ImportModalsProps> = ({
   mode,
   onClose,
@@ -58,19 +88,6 @@ export const ImportModals: React.FC<ImportModalsProps> = ({
   const [committingStmt, setCommittingStmt] = useState(false);
 
   useEffect(() => {
-    if (!mode && abortRef.current) {
-      abortRef.current.abort();
-      abortRef.current = null;
-      setScanning(false);
-      setParsingStmt(false);
-    }
-    if (mode === 'receipt') {
-      setReceipt(null);
-      setRDate(todayYmd());
-    }
-    if (mode === 'statement') {
-      setStmtRows([]);
-    }
     return () => {
       if (abortRef.current) {
         abortRef.current.abort();
@@ -97,7 +114,7 @@ export const ImportModals: React.FC<ImportModalsProps> = ({
     abortRef.current = controller;
 
     try {
-      const dataUrl = await readFileAsDataUrl(file);
+      const dataUrl = await compressImageForUpload(file);
       const res = await authFetch('/api/imports/scan-receipt', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -207,7 +224,7 @@ export const ImportModals: React.FC<ImportModalsProps> = ({
       }
       const parsed: ParsedStatementTx[] = (body.transactions || []).map((tx, idx) => ({
         id: `st_${idx}`,
-        selected: true,
+        selected: false,
         date: tx.date && /^\d{4}-\d{2}-\d{2}$/.test(tx.date) ? tx.date : todayYmd(),
         type: tx.type === 'income' ? 'income' : 'expense',
         amount: Number(tx.amount || 0),
@@ -215,7 +232,7 @@ export const ImportModals: React.FC<ImportModalsProps> = ({
         description: tx.description || '',
       }));
       setStmtRows(parsed);
-      onShowToast(`Extracted ${parsed.length} transactions — review before importing`);
+      onShowToast(`Extracted ${parsed.length} transactions — select the rows you want to import`);
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') return;
       onShowToast('Unable to parse statement right now');
@@ -287,6 +304,11 @@ export const ImportModals: React.FC<ImportModalsProps> = ({
             />
           </label>
 
+          <p className="advisor-disclaimer" role="note">
+            Uploaded receipt photos are analyzed by our parser and (when configured) Google Gemini AI to
+            extract transaction fields.
+          </p>
+
           {receipt && (
             <form className="modal-body-stack" onSubmit={(e) => void handleSaveReceipt(e)}>
               <div className="segmented-toggle">
@@ -294,6 +316,7 @@ export const ImportModals: React.FC<ImportModalsProps> = ({
                   type="button"
                   className={rType === 'expense' ? 'active' : ''}
                   onClick={() => {
+                    receiptIdemKeyRef.current = null;
                     setRType('expense');
                     setRCategory('General');
                   }}
@@ -304,6 +327,7 @@ export const ImportModals: React.FC<ImportModalsProps> = ({
                   type="button"
                   className={rType === 'income' ? 'active' : ''}
                   onClick={() => {
+                    receiptIdemKeyRef.current = null;
                     setRType('income');
                     setRCategory('Other');
                   }}
@@ -321,7 +345,7 @@ export const ImportModals: React.FC<ImportModalsProps> = ({
                     min="0.01"
                     className="ledger-input"
                     value={rAmount}
-                    onChange={(e) => setRAmount(e.target.value)}
+                    onChange={(e) => { receiptIdemKeyRef.current = null; setRAmount(e.target.value); }}
                     required
                   />
                 </label>
@@ -332,7 +356,7 @@ export const ImportModals: React.FC<ImportModalsProps> = ({
                     className="ledger-input"
                     value={rDate}
                     max={todayYmd()}
-                    onChange={(e) => setRDate(e.target.value)}
+                    onChange={(e) => { receiptIdemKeyRef.current = null; setRDate(e.target.value); }}
                     required
                   />
                 </label>
@@ -343,9 +367,14 @@ export const ImportModals: React.FC<ImportModalsProps> = ({
                 <select
                   className="ledger-input"
                   value={rCategory}
-                  onChange={(e) => setRCategory(e.target.value)}
+                  onChange={(e) => { receiptIdemKeyRef.current = null; setRCategory(e.target.value); }}
                 >
-                  {(rType === 'income' ? INCOME_SOURCES : expenseCategories).map((opt) => (
+                  {Array.from(
+                    new Set([
+                      ...(rType === 'income' ? INCOME_SOURCES : expenseCategories),
+                      ...(rCategory ? [rCategory] : []),
+                    ]),
+                  ).map((opt) => (
                     <option key={opt} value={opt}>
                       {opt}
                     </option>
@@ -359,7 +388,7 @@ export const ImportModals: React.FC<ImportModalsProps> = ({
                   type="text"
                   className="ledger-input"
                   value={rDesc}
-                  onChange={(e) => setRDesc(e.target.value)}
+                  onChange={(e) => { receiptIdemKeyRef.current = null; setRDesc(e.target.value); }}
                   maxLength={255}
                 />
               </label>
@@ -376,7 +405,7 @@ export const ImportModals: React.FC<ImportModalsProps> = ({
         open={mode === 'statement'}
         onClose={onClose}
         title="Import Bank Statement"
-        badge={<span className="sheet-badge">CSV / PDF</span>}
+        badge={<span className="sheet-badge">CSV / TXT / PDF</span>}
       >
         <div className="modal-body-stack">
           <label className="upload-dropzone">
@@ -384,19 +413,45 @@ export const ImportModals: React.FC<ImportModalsProps> = ({
             <span>
               {parsingStmt
                 ? 'Parsing statement...'
-                : 'Choose CSV or PDF bank statement (up to 10 MB)'}
+                : 'Choose CSV, TXT, or PDF statement (up to 10 MB)'}
             </span>
             <input
               type="file"
-              accept=".csv,.pdf,text/csv,application/pdf"
+              accept=".csv,.txt,.pdf,text/csv,text/plain,application/pdf"
               disabled={parsingStmt}
               onChange={(e) => void handleStatementFile(e)}
               hidden
             />
           </label>
+          <p className="advisor-disclaimer" role="note">
+            CSV and TXT statements are parsed locally on our server; PDF statements may use Google Gemini AI
+            to extract rows. Select which rows to import below.
+          </p>
 
           {stmtRows.length > 0 && (
             <>
+              <div className="modal-actions-dual">
+                <button
+                  type="button"
+                  className="secondary-action-btn"
+                  onClick={() => {
+                    commitIdemKeyRef.current = null;
+                    setStmtRows((prev) => prev.map((r) => ({ ...r, selected: true })));
+                  }}
+                >
+                  Select All ({stmtRows.length})
+                </button>
+                <button
+                  type="button"
+                  className="secondary-action-btn"
+                  onClick={() => {
+                    commitIdemKeyRef.current = null;
+                    setStmtRows((prev) => prev.map((r) => ({ ...r, selected: false })));
+                  }}
+                >
+                  Clear Selection
+                </button>
+              </div>
               <div className="stmt-review-list">
                 {stmtRows.map((row) => (
                   <label key={row.id} className="stmt-review-row">

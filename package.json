@@ -14,7 +14,7 @@
     "dev": "tsx server.ts",
     "lint": "npm --prefix frontend-react run lint && npx oxlint server.ts server",
     "start": "cross-env NODE_ENV=production tsx server.ts",
-    "test": "cross-env NODE_ENV=test node --test server/logic.test.ts",
+    "test": "cross-env NODE_ENV=test node --test server/logic.test.ts && cross-env NODE_ENV=test tsx --test frontend-react/tests/format.test.ts",
     "typecheck": "tsc --noEmit --strict --allowImportingTsExtensions --target ES2022 --module NodeNext --moduleResolution NodeNext server.ts server/routes.ts server/store.ts server/security.ts server/email.ts server/advisor.ts server/imports.ts server/notifications.ts server/logic.test.ts",
     "web:build": "npm --prefix frontend-react run build",
     "web:dev": "npm --prefix frontend-react run dev",

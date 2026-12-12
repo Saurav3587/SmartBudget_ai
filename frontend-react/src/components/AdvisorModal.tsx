@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { Send, Square } from 'lucide-react';
 import { ModalDialog } from './ModalDialog';
 import { authFetch } from '../services/authSession';
-import { formatApiError, maskCurrency, renderAdvisorText } from '../utils/format';
+import { formatApiError, formatMonthLabel, maskCurrency, renderAdvisorText } from '../utils/format';
 
 interface AdvisorMessage {
   id: string;
@@ -13,6 +13,7 @@ interface AdvisorMessage {
 interface AdvisorModalProps {
   open: boolean;
   onClose: () => void;
+  selectedMonth: string;
   totalIncome: number;
   totalExpenses: number;
   isBalanceHidden: boolean;
@@ -28,6 +29,7 @@ const QUICK_PROMPTS = [
 export const AdvisorModal: React.FC<AdvisorModalProps> = ({
   open,
   onClose,
+  selectedMonth,
   totalIncome,
   totalExpenses,
   isBalanceHidden,
@@ -77,6 +79,14 @@ export const AdvisorModal: React.FC<AdvisorModalProps> = ({
     const clean = questionText.trim();
     if (!clean || loading) return;
 
+    const history = messages
+      .filter((m) => m.id !== 'welcome')
+      .slice(-6)
+      .map((m) => ({
+        role: m.role === 'assistant' ? 'model' : 'user',
+        content: m.text.slice(0, 1000),
+      }));
+
     const userMsg: AdvisorMessage = { id: `u_${Date.now()}`, role: 'user', text: clean };
     setMessages((prev) => [...prev, userMsg]);
     setInput('');
@@ -89,7 +99,11 @@ export const AdvisorModal: React.FC<AdvisorModalProps> = ({
       const res = await authFetch('/api/insights/advisor/chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ question: clean }),
+        body: JSON.stringify({
+          question: clean,
+          history,
+          month: selectedMonth,
+        }),
         signal: controller.signal,
       });
       if (!res) return;
@@ -136,6 +150,7 @@ export const AdvisorModal: React.FC<AdvisorModalProps> = ({
       cardClassName="advisor-sheet-card"
     >
       <div className="advisor-summary-strip">
+        <span>{formatMonthLabel(selectedMonth)}</span>
         <span>Income: {maskCurrency(totalIncome, isBalanceHidden)}</span>
         <span>Expenses: {maskCurrency(totalExpenses, isBalanceHidden)}</span>
       </div>

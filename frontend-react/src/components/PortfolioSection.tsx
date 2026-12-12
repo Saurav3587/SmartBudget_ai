@@ -827,15 +827,21 @@ export const PortfolioSection: React.FC<PortfolioSectionProps> = ({
             </div>
 
             <div className="portfolio-quote-range">
-              {!isBalanceHidden && activeQuote.low !== null && activeQuote.low !== undefined && <span>Day Low: {activeQuote.low}</span>}
-              {!isBalanceHidden && activeQuote.high !== null && activeQuote.high !== undefined && <span>Day High: {activeQuote.high}</span>}
+              {!isBalanceHidden && activeQuote.low !== null && activeQuote.low !== undefined && (
+                <span>Day Low: {formatMoney(activeQuote.low, activeQuote.currency)}</span>
+              )}
+              {!isBalanceHidden && activeQuote.high !== null && activeQuote.high !== undefined && (
+                <span>Day High: {formatMoney(activeQuote.high, activeQuote.currency)}</span>
+              )}
               {(activeQuote.market_time || activeQuote.fetched_at) && (
                 <span>
                   Market time{' '}
                   {new Date(activeQuote.market_time || activeQuote.fetched_at!).toLocaleTimeString('en-IN', {
                     hour: '2-digit',
                     minute: '2-digit',
-                  })}
+                    timeZone: 'Asia/Kolkata',
+                  })}{' '}
+                  IST
                 </span>
               )}
             </div>
@@ -845,9 +851,12 @@ export const PortfolioSection: React.FC<PortfolioSectionProps> = ({
                 type="button"
                 className="portfolio-ghost-btn"
                 disabled={savingWatchlist}
-                onClick={() =>
-                  void handleAddToWatchlist(activeQuote.name, 'Stock', activeQuote.symbol)
-                }
+                onClick={() => {
+                  const match = searchResults.find(
+                    (r) => normSymbol(r.symbol) === normSymbol(activeQuote.symbol),
+                  );
+                  void handleAddToWatchlist(activeQuote.name, inferAssetType(match?.type), activeQuote.symbol);
+                }}
               >
                 <Star size={14} />
                 <span>Watchlist</span>
@@ -911,7 +920,7 @@ export const PortfolioSection: React.FC<PortfolioSectionProps> = ({
                   type="text"
                   placeholder="Asset name (e.g. Reliance Industries)"
                   value={holdingName}
-                  onChange={(e) => setHoldingName(e.target.value)}
+                  onChange={(e) => { setHoldingName(e.target.value); holdingIdemKeyRef.current = null; }}
                   required
                 />
                 <select value={holdingCurrency} onChange={(e) => setHoldingCurrency(e.target.value)}>
@@ -928,7 +937,7 @@ export const PortfolioSection: React.FC<PortfolioSectionProps> = ({
                   min="0.0001"
                   placeholder="Quantity"
                   value={holdingQty}
-                  onChange={(e) => setHoldingQty(e.target.value)}
+                  onChange={(e) => { setHoldingQty(e.target.value); holdingIdemKeyRef.current = null; }}
                   required
                 />
                 <input
@@ -937,7 +946,7 @@ export const PortfolioSection: React.FC<PortfolioSectionProps> = ({
                   min="0.01"
                   placeholder={`Avg buy price (${holdingCurrency})`}
                   value={holdingAvgPrice}
-                  onChange={(e) => setHoldingAvgPrice(e.target.value)}
+                  onChange={(e) => { setHoldingAvgPrice(e.target.value); holdingIdemKeyRef.current = null; }}
                   required
                 />
               </div>

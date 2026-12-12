@@ -31,7 +31,9 @@ import {
   clearLegacyAuthStorage,
   combineWithTimeout,
   createIdempotencyKey,
+  fetchScopedAutoTrackToken,
   getAccessToken,
+  getAutoTrackToken,
   onAccessTokenChange,
   refreshSession,
   setAccessToken,
@@ -88,6 +90,9 @@ interface DashboardSummary {
   balance: number;
   savings: number;
   expense_categories: Array<{ category: string; amount: number }>;
+  all_time_savings?: number;
+  current_month_expenses?: number;
+  current_month_categories?: Array<{ category: string; amount: number }>;
 }
 
 interface ToastState {
@@ -107,6 +112,8 @@ export function App() {
   // Boot & auth state (in-memory JWT + HttpOnly refresh cookie — zero localStorage JWT!)
   const [booting, setBooting] = useState(true);
   const [user, setUser] = useState<User | null>(null);
+  const currentUserId = user?.user_id ?? null;
+  const currentHasProfilePhoto = Boolean(user?.has_profile_photo);
   const [profilePhotoState, setProfilePhotoState] = useState<{ userId: string; photo: string | null } | null>(null);
   const profilePhoto =
     profilePhotoState && user && profilePhotoState.userId === user.user_id
@@ -299,32 +306,45 @@ export function App() {
     return () => setUnauthorizedHandler(null);
   }, [resetClientSession, showToast]);
 
+  const syncNativeWithScopedToken = useCallback(async () => {
+    if (!androidNative) return;
+    if (!getAutoTrackEnabledPref()) {
+      await syncNativeAutoTrack(false, '');
+      return;
+    }
+    const token = (await fetchScopedAutoTrackToken()) || getAccessToken();
+    if (token) {
+      await syncNativeAutoTrack(true, token);
+    }
+  }, [androidNative]);
+
   // Keep Android Auto-Track token in sync with EVERY rotation (refresh,
-  // password/contact change), and clear it on logout/session loss. Without
-  // this the background listener kept using the expired 60-minute token.
+  // password/contact change), and clear it on logout/session loss. We mint
+  // a scoped 30-day Auto-Track token so background ingestion does not stop
+  // after 60 minutes.
   useEffect(() => {
     if (!androidNative) return;
     return onAccessTokenChange((token) => {
-      if (token) void syncNativeAutoTrack(getAutoTrackEnabledPref(), token);
+      if (token) void syncNativeWithScopedToken();
       else void clearNativeAutoTrack();
     });
-  }, [androidNative]);
+  }, [androidNative, syncNativeWithScopedToken]);
 
   // On returning to the foreground (remember-me background resume), refresh
   // the short-lived token so Auto-Track and the ledger are current again.
   useEffect(() => {
-    if (!user) return;
+    if (!currentUserId) return;
     const onVisible = () => {
       if (document.visibilityState !== 'visible') return;
       void refreshSession().then((refreshed) => {
         if (refreshed?.access_token && androidNative) {
-          void syncNativeAutoTrack(getAutoTrackEnabledPref(), refreshed.access_token);
+          void syncNativeWithScopedToken();
         }
       });
     };
     document.addEventListener('visibilitychange', onVisible);
     return () => document.removeEventListener('visibilitychange', onVisible);
-  }, [user?.user_id, androidNative]);
+  }, [currentUserId, androidNative, syncNativeWithScopedToken]);
 
   // Online/offline + SW update listeners (#25)
   useEffect(() => {
@@ -371,8 +391,8 @@ export function App() {
   // cleared first, so a previous account's photo can never show (or stick
   // after a failed fetch) on account switch.
   useEffect(() => {
-    if (!user || !user.has_profile_photo) return;
-    const userId = user.user_id;
+    if (!currentUserId || !currentHasProfilePhoto) return;
+    const userId = currentUserId;
     let cancelled = false;
     void authFetch('/api/auth/profile-photo').then(async (res) => {
       if (cancelled || !res || !res.ok) return;
@@ -382,7 +402,7 @@ export function App() {
     return () => {
       cancelled = true;
     };
-  }, [user?.user_id, user?.has_profile_photo]);
+  }, [currentUserId, currentHasProfilePhoto]);
 
   // Fetch dashboard summary, paginated transactions, and server-synced budgets
   const loadLedgerData = useCallback(
@@ -431,6 +451,15 @@ export function App() {
           expense_categories: Array.isArray(dashData.expense_categories)
             ? dashData.expense_categories
             : [],
+          all_time_savings:
+            dashData.all_time_savings !== undefined ? Number(dashData.all_time_savings) : undefined,
+          current_month_expenses:
+            dashData.current_month_expenses !== undefined
+              ? Number(dashData.current_month_expenses)
+              : undefined,
+          current_month_categories: Array.isArray(dashData.current_month_categories)
+            ? dashData.current_month_categories
+            : undefined,
         });
         setTransactions(Array.isArray(txData.transactions) ? txData.transactions : []);
         setTotalTxCount(Number(txData.total ?? 0));
@@ -459,16 +488,19 @@ export function App() {
   );
 
   useEffect(() => {
-    if (!user) return;
-    void loadLedgerData(selectedMonth, false);
-  }, [user?.user_id, selectedMonth, loadLedgerData]);
+    if (!currentUserId) return;
+    const t = window.setTimeout(() => {
+      void loadLedgerData(selectedMonth, false);
+    }, 0);
+    return () => window.clearTimeout(t);
+  }, [currentUserId, selectedMonth, loadLedgerData]);
 
   // Android native Auto-Track listener
   useEffect(() => {
-    if (!user || !androidNative) return;
+    if (!currentUserId || !androidNative) return;
     const token = getAccessToken();
     if (token) {
-      void syncNativeAutoTrack(getAutoTrackEnabledPref(), token);
+      void syncNativeWithScopedToken();
     }
     let unsubscribe = () => {};
     void subscribeNativeAutoTrackEvents(() => {
@@ -478,7 +510,7 @@ export function App() {
       unsubscribe = fn;
     });
     return () => unsubscribe();
-  }, [user?.user_id, androidNative, loadLedgerData, showToast]);
+  }, [currentUserId, androidNative, loadLedgerData, showToast, syncNativeWithScopedToken]);
 
   const activitySearchActive = txSearch.trim().length > 0 || txFilter !== 'all';
 
@@ -527,15 +559,15 @@ export function App() {
   // Debounced server-side Activity search (searches full history, not just
   // the first loaded page).
   useEffect(() => {
-    if (!user || activeTab !== 'activity') return;
+    if (!currentUserId || activeTab !== 'activity') return;
     if (!activitySearchActive) {
-      setActivityTx(null);
-      return;
+      const clearTimer = window.setTimeout(() => setActivityTx(null), 0);
+      return () => window.clearTimeout(clearTimer);
     }
     const timer = window.setTimeout(() => void loadActivityPage(false), 350);
     return () => window.clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [user?.user_id, activeTab, activitySearchActive, selectedMonth, txSearch, txFilter]);
+  }, [currentUserId, activeTab, activitySearchActive, selectedMonth, txSearch, txFilter]);
 
   const handleLoadMoreTransactions = async () => {
     if (activitySearchActive) {
@@ -763,8 +795,17 @@ export function App() {
   const handleLogout = async () => {
     if (loggingOut) return;
     setLoggingOut(true);
+    const atToken = getAutoTrackToken();
     try {
-      await authFetch('/api/auth/logout', { method: 'POST' });
+      await authFetch('/api/auth/logout', {
+        method: 'POST',
+        ...(atToken
+          ? {
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ autotrack_token: atToken }),
+            }
+          : {}),
+      });
     } catch {
       // Local cleanup below still runs; server session may need expiry.
     }
@@ -1108,26 +1149,36 @@ export function App() {
     });
   }, [transactions, activityTx, activitySearchActive, txSearch, txFilter]);
 
+  const budgetExpenses =
+    selectedMonth === 'all'
+      ? (summary.current_month_expenses ?? summary.total_expenses)
+      : summary.total_expenses;
+
+  const budgetCategories =
+    selectedMonth === 'all'
+      ? (summary.current_month_categories ?? summary.expense_categories)
+      : summary.expense_categories;
+
   const budgetUsagePct = useMemo(() => {
     if (budgetConfig.overall_limit === null || budgetConfig.overall_limit === undefined) return null;
     if (budgetConfig.overall_limit === 0) {
-      return summary.total_expenses > 0 ? 100 : 0;
+      return budgetExpenses > 0 ? 100 : 0;
     }
-    return Math.min(100, Math.round((summary.total_expenses / budgetConfig.overall_limit) * 100));
-  }, [budgetConfig.overall_limit, summary.total_expenses]);
+    return Math.min(100, Math.round((budgetExpenses / budgetConfig.overall_limit) * 100));
+  }, [budgetConfig.overall_limit, budgetExpenses]);
 
   const overOverallBudget =
     budgetConfig.overall_limit !== null &&
     budgetConfig.overall_limit !== undefined &&
-    summary.total_expenses > budgetConfig.overall_limit;
+    budgetExpenses > budgetConfig.overall_limit;
 
   const categorySpendMap = useMemo(() => {
     const map: Record<string, number> = {};
-    for (const c of summary.expense_categories) {
+    for (const c of budgetCategories) {
       map[c.category.toLowerCase()] = c.amount;
     }
     return map;
-  }, [summary.expense_categories]);
+  }, [budgetCategories]);
 
   const configuredCategoryBudgets = useMemo(
     () =>
@@ -1468,7 +1519,11 @@ export function App() {
                 {/* Server-Synced Budgets Card (#19, #20) */}
                 <section className="section-card budget-card">
                   <div className="section-head-row">
-                    <h2>Monthly Budgets</h2>
+                    <h2>
+                      {selectedMonth === 'all'
+                        ? 'Monthly Budgets (This Month)'
+                        : `Monthly Budgets · ${formatMonthLabel(selectedMonth)}`}
+                    </h2>
                     <button type="button" className="ghost-pill-btn" onClick={openBudgetModal}>
                       <SlidersHorizontal size={13} />
                       <span>Configure</span>
@@ -1490,7 +1545,7 @@ export function App() {
                       <div className="budget-meta-row">
                         <span>Overall Spend</span>
                         <strong>
-                          {maskCurrency(summary.total_expenses, isBalanceHidden)} /{' '}
+                          {maskCurrency(budgetExpenses, isBalanceHidden)} /{' '}
                           {maskCurrency(budgetConfig.overall_limit, isBalanceHidden)}
                         </strong>
                       </div>
@@ -1506,7 +1561,7 @@ export function App() {
                           <span>
                             Exceeded limit by{' '}
                             {maskCurrency(
-                              summary.total_expenses - budgetConfig.overall_limit,
+                              budgetExpenses - budgetConfig.overall_limit,
                               isBalanceHidden,
                             )}
                           </span>
@@ -1807,8 +1862,11 @@ export function App() {
         {activeTab === 'portfolio' && (
           <Suspense fallback={<div className="lazy-loading-card">Loading portfolio…</div>}>
             <PortfolioSection
-              monthlyExpenses={summary.total_expenses}
-              totalSavings={summary.savings}
+              monthlyExpenses={
+                summary.current_month_expenses ??
+                (selectedMonth === 'all' ? 0 : summary.total_expenses)
+              }
+              totalSavings={summary.all_time_savings ?? summary.savings}
               isBalanceHidden={isBalanceHidden}
               onShowToast={(m) => showToast(m)}
               onBackHome={() => setActiveTab('home')}
@@ -1824,19 +1882,24 @@ export function App() {
               onUserUpdated={(nextUser, rotatedToken) => {
                 if (rotatedToken) {
                   setAccessToken(rotatedToken);
-                  if (androidNative) void syncNativeAutoTrack(getAutoTrackEnabledPref(), rotatedToken);
+                  if (androidNative) void syncNativeWithScopedToken();
                 }
                 setUser(nextUser);
               }}
               onTokenRotated={(rotatedToken) => {
                 setAccessToken(rotatedToken);
-                if (androidNative) void syncNativeAutoTrack(getAutoTrackEnabledPref(), rotatedToken);
+                if (androidNative) void syncNativeWithScopedToken();
               }}
               onPhotoUpdated={(photo) => {
                 setProfilePhotoState({ userId: user.user_id, photo });
                 setUser((prev) => (prev ? { ...prev, has_profile_photo: Boolean(photo) } : prev));
               }}
               onLogout={() => void handleLogout()}
+              onAllSessionsRevoked={() => {
+                void clearNativeAutoTrack();
+                resetClientSession();
+                showToast('All active sessions signed out');
+              }}
               onAccountDeleted={() => {
                 void clearNativeAutoTrack();
                 resetClientSession();
@@ -1968,7 +2031,7 @@ export function App() {
                 min="0.01"
                 className="ledger-input"
                 value={entryAmount}
-                onChange={(e) => setEntryAmount(e.target.value)}
+                onChange={(e) => { entryIdemKeyRef.current = null; setEntryAmount(e.target.value); }}
                 placeholder="0.00"
                 required
               />
@@ -1980,7 +2043,7 @@ export function App() {
                 className="ledger-input"
                 value={entryDate}
                 max={todayYmd()}
-                onChange={(e) => setEntryDate(e.target.value)}
+                onChange={(e) => { entryIdemKeyRef.current = null; setEntryDate(e.target.value); }}
                 required
               />
             </label>
@@ -1991,7 +2054,7 @@ export function App() {
             <select
               className="ledger-input"
               value={entryCategory}
-              onChange={(e) => setEntryCategory(e.target.value)}
+              onChange={(e) => { entryIdemKeyRef.current = null; setEntryCategory(e.target.value); }}
             >
               {Array.from(
                 new Set([
@@ -2012,7 +2075,7 @@ export function App() {
               type="text"
               className="ledger-input"
               value={entryDesc}
-              onChange={(e) => setEntryDesc(e.target.value)}
+              onChange={(e) => { entryIdemKeyRef.current = null; setEntryDesc(e.target.value); }}
               placeholder={
                 entryModalType === 'income' ? 'e.g. April payroll or client invoice' : 'e.g. Swiggy dinner'
               }
@@ -2133,6 +2196,7 @@ export function App() {
           <AdvisorModal
             open={advisorOpen}
             onClose={() => setAdvisorOpen(false)}
+            selectedMonth={selectedMonth}
             totalIncome={summary.total_income}
             totalExpenses={summary.total_expenses}
             isBalanceHidden={isBalanceHidden}
@@ -2151,6 +2215,7 @@ export function App() {
         )}
         {importMode && (
           <ImportModals
+            key={importMode}
             mode={importMode}
             onClose={() => setImportMode(null)}
             isBalanceHidden={isBalanceHidden}

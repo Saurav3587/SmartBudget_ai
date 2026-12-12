@@ -10,6 +10,7 @@ import {
   assertJwtSecretConfigured,
   hashIdentifierForRateLimit,
   requireAuth,
+  requireAutoTrackAuth,
   type UserSecurityFields,
 } from './server/security.ts';
 import { closeStore, commitMutation, getStoreStatus, initStorePersistence, store } from './server/store.ts';
@@ -69,12 +70,12 @@ export async function createConfiguredApp(options: { skipFrontend?: boolean } = 
   const cspHeader = [
     "default-src 'self'",
     isProd ? "script-src 'self'" : "script-src 'self' 'unsafe-inline'",
-    "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
-    "font-src 'self' https://fonts.gstatic.com data:",
+    "style-src 'self' 'unsafe-inline'",
+    "font-src 'self' data:",
     "img-src 'self' data: blob:",
     isProd
-      ? "connect-src 'self' https://fonts.googleapis.com https://fonts.gstatic.com"
-      : "connect-src 'self' https://fonts.googleapis.com https://fonts.gstatic.com ws://localhost:* wss://localhost:* ws://127.0.0.1:* wss://127.0.0.1:*",
+      ? "connect-src 'self'"
+      : "connect-src 'self' ws://localhost:* wss://localhost:* ws://127.0.0.1:* wss://127.0.0.1:*",
     "object-src 'none'",
     "base-uri 'self'",
     "form-action 'self'",
@@ -406,8 +407,9 @@ export async function createConfiguredApp(options: { skipFrontend?: boolean } = 
   app.use('/api/watchlist', requireAuth, writeLimiter);
   app.use('/api/budgets', requireAuth, writeLimiter);
   app.use('/api/imports/commit', requireAuth, writeLimiter);
-  app.use('/api/notifications/ingest', requireAuth, writeLimiter);
+  app.use('/api/notifications/ingest', requireAutoTrackAuth, writeLimiter);
   app.use('/api/notifications/logs', requireAuth, writeLimiter);
+  app.use('/api/auth/autotrack-token', requireAuth, writeLimiter);
   app.use('/api/auth/profile', requireAuth, writeLimiter);
   app.use('/api/auth/password', requireAuth, writeLimiter);
   app.use('/api/auth/profile-photo', requireAuth, writeLimiter);

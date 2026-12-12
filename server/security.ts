@@ -50,8 +50,12 @@ export interface AuthUser {
   is_demo: boolean;
   token_version?: number;
   rm?: boolean;
-  /** Access-token id (jti claim), used for per-device logout denylisting. */
+  /** Access or Auto-Track token id (jti claim), used for per-device logout denylisting. */
   jti?: string | null;
+  /** Token expiration timestamp in milliseconds since epoch, if present. */
+  exp?: number;
+  /** Scoped purpose: standard interactive 'access' or background-only 'autotrack'. */
+  scope?: 'access' | 'autotrack';
 }
 
 /**
@@ -348,10 +352,41 @@ export function createRefreshToken(payload: {
   };
 }
 
+export function createAutoTrackToken(payload: {
+  sub: string;
+  tv?: number;
+  rm?: boolean;
+}): { token: string; jti: string; expires_at: string } {
+  const remember = payload.rm === true;
+  const nowMs = Date.now();
+  const windowMs = remember ? REFRESH_ABSOLUTE_MS.remember : REFRESH_ABSOLUTE_MS.session;
+  const expiresMs = nowMs + windowMs;
+  const jti = crypto.randomBytes(16).toString('hex');
+  const token = jwt.sign(
+    {
+      sub: payload.sub,
+      tv: typeof payload.tv === 'number' ? payload.tv : 1,
+      rm: remember,
+      purpose: 'autotrack',
+      jti,
+    },
+    getJwtSecret(),
+    {
+      algorithm: 'HS256',
+      expiresIn: Math.max(1, Math.floor(windowMs / 1000)),
+    },
+  );
+  return {
+    token,
+    jti,
+    expires_at: new Date(expiresMs).toISOString(),
+  };
+}
+
 export function verifyBearerToken(token: string): AuthUser | null {
   try {
     const decoded = jwt.verify(token, getJwtSecret(), { algorithms: ['HS256'] }) as jwt.JwtPayload;
-    if (decoded.purpose === 'refresh') {
+    if (decoded.purpose === 'refresh' || decoded.purpose === 'autotrack') {
       return null;
     }
     const sub = decoded.sub;
@@ -367,6 +402,35 @@ export function verifyBearerToken(token: string): AuthUser | null {
       token_version: tv,
       rm: decoded.rm === true,
       jti: typeof decoded.jti === 'string' ? decoded.jti : null,
+      exp: typeof decoded.exp === 'number' && Number.isFinite(decoded.exp) ? decoded.exp * 1000 : undefined,
+      scope: 'access',
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function verifyAutoTrackToken(token: string): AuthUser | null {
+  try {
+    const decoded = jwt.verify(token, getJwtSecret(), { algorithms: ['HS256'] }) as jwt.JwtPayload;
+    if (decoded.purpose !== 'autotrack') {
+      return null;
+    }
+    const sub = decoded.sub;
+    if (typeof sub !== 'string' || !sub.trim()) {
+      return null;
+    }
+    const tv = typeof decoded.tv === 'number' && Number.isFinite(decoded.tv) ? decoded.tv : 1;
+    return {
+      user_id: sub,
+      email: null,
+      phone: null,
+      is_demo: false,
+      token_version: tv,
+      rm: decoded.rm === true,
+      jti: typeof decoded.jti === 'string' ? decoded.jti : null,
+      exp: typeof decoded.exp === 'number' && Number.isFinite(decoded.exp) ? decoded.exp * 1000 : undefined,
+      scope: 'autotrack',
     };
   } catch {
     return null;
@@ -488,13 +552,18 @@ function extractBearerToken(req: Request): string | null {
   return match ? match[1].trim() : null;
 }
 
-export function requireAuth(req: Request, res: Response, next: NextFunction): void {
+function authenticateBearer(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+  allowAutoTrack: boolean,
+): void {
   const token = extractBearerToken(req);
   if (!token) {
     res.status(401).json({ detail: 'Not authenticated' });
     return;
   }
-  const user = verifyBearerToken(token);
+  const user = verifyBearerToken(token) ?? (allowAutoTrack ? verifyAutoTrackToken(token) : null);
   if (!user) {
     res.status(401).json({ detail: 'Invalid or expired authentication token' });
     return;
@@ -524,6 +593,19 @@ export function requireAuth(req: Request, res: Response, next: NextFunction): vo
   next();
 }
 
+export function requireAuth(req: Request, res: Response, next: NextFunction): void {
+  authenticateBearer(req, res, next, false);
+}
+
+/**
+ * Auth guard exclusively for background Auto-Track ingestion: accepts standard
+ * access JWTs as well as scoped long-lived `purpose: 'autotrack'` JWTs.
+ */
+export function requireAutoTrackAuth(req: Request, res: Response, next: NextFunction): void {
+  authenticateBearer(req, res, next, true);
+}
+
+/** @deprecated Use requireAuth directly. */
 export function optionalAuth(req: Request, res: Response, next: NextFunction): void {
   requireAuth(req, res, next);
 }
