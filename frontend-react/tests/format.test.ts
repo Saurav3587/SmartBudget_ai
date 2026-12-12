@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   cleanCategoryInput,
+  isMaskedCategoryName,
+  usableCustomCategories,
   formatCurrency,
   formatDate,
   formatMonthLabel,
@@ -88,4 +90,15 @@ test('advisor markdown renderer masks amounts and neutralizes unsafe links', () 
   assert.ok(!serialized.includes('5,000'));
   assert.ok(!serialized.includes('javascript:alert(1)'));
   assert.ok(serialized.includes('https://kuberix.app'));
+});
+
+
+test('hide-balances masked categories never reach the picker', () => {
+  assert.equal(isMaskedCategoryName('rent [hidden]'), true);
+  assert.equal(isMaskedCategoryName('[hidden]'), true);
+  assert.equal(isMaskedCategoryName('rent ••••'), true);
+  assert.equal(isMaskedCategoryName('rent 5000'), false);
+  assert.equal(isMaskedCategoryName('pets'), false);
+  assert.deepEqual(usableCustomCategories(['rent [hidden]', 'pets', '[hidden]', 'किराना']), ['pets', 'किराना']);
+  assert.deepEqual(usableCustomCategories(undefined), []);
 });

@@ -20,6 +20,14 @@ rows. Run it once against production TiDB, in this exact order:
 
    Confirm the log says `mode=tidb`. If it says `mode=file` or `mode=memory`,
    stop — you are not pointing at production.
+
+   **Retained `*_v2_old` migration backups:** if the log warns about
+   `*_v2_old` tables (e.g. `captured_notifications_v2_old`,
+   `expenses_v2_old_1730000000`), those tables hold a full pre-migration
+   copy of every row — including any legacy OTP text — and this cleanup
+   does **not** scrub them. The dry run exits 2 while they exist. Do not
+   drop them yet: first verify the live v2 tables are correct and take the
+   separate TiDB backup from step 2. They are dropped in step 7 below.
 5. Real cleanup with export verification:
 
    ```bash
@@ -28,9 +36,22 @@ rows. Run it once against production TiDB, in this exact order:
 
    Check the exit code (0 = clean) and the `Export verification ... CLEAN` line.
 6. Spot-check a JSON export and CSV export for OTP patterns.
-7. **Securely delete the local backup file** the script wrote (mode 0600, but it
+7. **Drop retained `*_v2_old` migration backups** (only after steps 2, 5 and 6
+   pass — live v2 data verified, separate TiDB backup taken, exports clean).
+   The cleanup log prints the exact validated statements, e.g.:
+
+   ```sql
+   DROP TABLE `captured_notifications_v2_old`;
+   DROP TABLE `expenses_v2_old`;
+   -- ... one per table named in the cleanup warning, incl. timestamped retries
+   ```
+
+   Then re-run the dry run (`npm run cleanup:otp:dry-run`): it must exit 0
+   with no `*_v2_old` warning. Until this step, a "CLEAN" export check only
+   covers the live tables — the old OTP values still exist in the backups.
+8. **Securely delete the local backup file** the script wrote (mode 0600, but it
    still contains hashes and the old OTP values).
-8. Resume the Render service and confirm `GET /api/health` returns healthy.
+9. Resume the Render service and confirm `GET /api/health` returns healthy.
 
 Never use typo flags such as `--dryrun`: unknown flags are rejected with exit 2
 and nothing runs.

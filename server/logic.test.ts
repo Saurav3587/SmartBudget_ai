@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import http from 'node:http';
+import jwt from 'jsonwebtoken';
 import type { AddressInfo } from 'node:net';
 import {
   createAccessToken,
@@ -20,6 +21,9 @@ import {
   verifyBearerToken,
   verifyPassword,
   assertJwtSecretConfigured,
+  createRefreshToken,
+  getJwtSecret,
+  verifyRefreshToken,
 } from './security.ts';
 import { categorizeNarration, MAX_MONEY_AMOUNT, normalizeDateStr, parseCsvStatementText, parseCsvStatementTextWithMeta } from './imports.ts';
 import {
@@ -33,9 +37,13 @@ import {
   AUTO_TRACK_RAW_PLACEHOLDER,
   hasStoredDigitSequence,
   stripStoredDigitSequences,
+  hasDedupReasonLeak,
+  sanitizeDedupReason,
+  sanitizeStoredOtpText,
+  stripEmbeddedBareCodes,
 } from './notifications.ts';
 import { generateFallbackFinancialAdvice, queryGeminiAdvisor } from './advisor.ts';
-import { InMemoryStore, store, withTiDbMigrationLock } from './store.ts';
+import { InMemoryStore, legacyMigrationBackupDropSql, store, withTiDbMigrationLock } from './store.ts';
 import { maskFreeTextAmounts } from './routes.ts';
 import { createConfiguredApp, isAllowedOriginBySuffix } from '../server.ts';
 
@@ -2154,4 +2162,196 @@ test('final OTP: deny-by-default raw storage + digit stripping, any phrasing', (
   assert.equal(scanOtpLeaksInExports(dirty).clean, true);
   assert.ok(!JSON.stringify(dirty).includes('123456'));
   assert.ok(!JSON.stringify(dirty).includes('987654'));
+});
+
+test('major fixes: TiDB UPDATE columns, dot OTP, bare-code strip, dedup scan, token purpose, hidden picker/undo', async () => {
+  // 1. Every scrubbed/mutable column is in its TiDB UPDATE (scrub persists).
+  const storeSrc = fs.readFileSync(new URL('./store.ts', import.meta.url), 'utf8');
+  const updateBlock = (table: string) => {
+    const m = storeSrc.match(new RegExp('UPDATE ' + table + '[\\s\\S]*?WHERE id'));
+    assert.ok(m, table);
+    return m[0];
+  };
+  for (const col of ['asset_name', 'asset_symbol', 'asset_type', 'asset_currency', 'quantity', 'average_buy_price']) {
+    assert.ok(updateBlock('holdings').includes(col), `holdings.${col}`);
+  }
+  for (const col of ['package_name', 'app_name', 'source_kind', 'title', 'raw_text', 'fingerprint', 'utr_ref', 'tx_type', 'amount', 'category', 'counterparty', 'status', 'dedup_reason', 'linked_tx_id', 'linked_capture_id', 'received_at']) {
+    assert.ok(updateBlock('captured_notifications').includes(col), `notifications.${col}`);
+  }
+  assert.ok(updateBlock('watchlist_items').includes('asset_symbol'));
+  assert.ok(updateBlock('users').includes('name'));
+  assert.ok(updateBlock('expenses').includes('category') && updateBlock('expenses').includes('description'));
+  assert.ok(updateBlock('incomes').includes('source') && updateBlock('incomes').includes('note'));
+  assert.ok(updateBlock('user_budgets').includes('custom_categories_json'));
+  // _v2_old drop guidance only for validated names.
+  assert.deepEqual(legacyMigrationBackupDropSql(['expenses_v2_old', 'expenses_v2_old_1730000000', 'users; DROP TABLE users']),
+    ['DROP TABLE `expenses_v2_old`;', 'DROP TABLE `expenses_v2_old_1730000000`;']);
+  const cleanupSrc = fs.readFileSync(new URL('./cleanup-otp-leaks.ts', import.meta.url), 'utf8');
+  assert.ok(cleanupSrc.includes('listLegacyMigrationBackupTables'));
+  assert.ok(fs.readFileSync(new URL('../docs/OTP_CLEANUP_RUNBOOK.md', import.meta.url), 'utf8').includes('_v2_old'));
+
+  // 2. Dot-separated OTP: strip / block / scan / redact, legit decimals safe.
+  assert.equal(stripStoredDigitSequences('lunch 482.913'), 'lunch');
+  assert.equal(stripEmbeddedBareCodes('lunch 482.913'), 'lunch');
+  assert.equal(hasStoredDigitSequence('lunch 482.913'), true);
+  assert.equal(hasOtpLeak('OTP 482.913'), true);
+  assert.ok(!redactSensitiveNotificationText('Your OTP is 482.913. Do not share').includes('913'));
+  assert.ok(!sanitizeStoredOtpText('OTP 482.913', 'FB').includes('913'));
+  assert.equal(stripStoredDigitSequences('Rs 482.91 lunch'), 'Rs 482.91 lunch');
+  assert.equal(hasOtpLeak('Rs 482.91 lunch'), false);
+  const dotOtp = parseNotificationPayload('com.google.android.apps.messaging', 'Messages', 'Bank', 'Use 482.913 for payment of Rs 1299');
+  assert.equal(dotOtp.should_record, false);
+  const dotCompleted = parseNotificationPayload('com.google.android.apps.messaging', 'Messages', 'Bank', 'Rs 500 paid to lunch 482.913');
+  assert.equal(dotCompleted.should_record, true);
+  assert.ok(!JSON.stringify(dotCompleted).includes('482.913'));
+  const dotDirty = {
+    users: [], incomes: [], budgets: [], holdings: [], watchlist: [], notifications: [],
+    expenses: [{ id: 1, user_id: 'u1', amount: 10, category: 'food', description: 'lunch 482.913', created_at: new Date().toISOString() }],
+  } as never;
+  assert.equal(scanOtpLeaksInExports(dotDirty).clean, false);
+  scrubOtpLeaksInStore(dotDirty);
+  assert.equal(scanOtpLeaksInExports(dotDirty).clean, true);
+
+  // 3. Embedded bare code stripped like cleanup; short amounts preserved.
+  assert.equal(stripEmbeddedBareCodes('lunch 482913'), 'lunch');
+  assert.equal(stripEmbeddedBareCodes('rent 5000'), 'rent 5000');
+  assert.equal(stripEmbeddedBareCodes('paid 5000 rent 5000'), 'paid 5000 rent 5000');
+
+  // 4. Dedup-reason scan false-positive loop is gone.
+  assert.equal(hasDedupReasonLeak('Ignored OTP/verification alert'), false);
+  assert.equal(hasDedupReasonLeak('Ignored non-completed/noise alert (otp)'), false);
+  assert.equal(hasDedupReasonLeak('Matched 123456'), true);
+  assert.equal(sanitizeDedupReason('Ignored OTP/verification alert'), 'Ignored OTP/verification alert');
+  const dedupDirty = {
+    users: [], expenses: [], incomes: [], budgets: [], holdings: [], watchlist: [],
+    notifications: [{
+      id: 2, user_id: 'u1', package_name: 'unknown', app_name: 'Notification',
+      source_kind: 'other', title: null, raw_text: AUTO_TRACK_RAW_PLACEHOLDER, fingerprint: 'fp', utr_ref: null,
+      tx_type: 'ignored', amount: null, category: null, counterparty: null, status: 'ignored',
+      dedup_reason: 'Ignored OTP/verification alert', linked_tx_id: null, linked_capture_id: null,
+      received_at: new Date().toISOString(),
+    }],
+  } as never;
+  assert.equal(scanOtpLeaksInExports(dedupDirty).clean, true);
+  assert.equal(scrubOtpLeaksInStore(dedupDirty).notificationsUpdated, 0);
+
+  // 5. Strict access purpose + iss/aud (legacy no-iss/aud access still works).
+  const secret = getJwtSecret();
+  const sign = (payload: Record<string, unknown>, opts: jwt.SignOptions = {}) =>
+    jwt.sign({ sub: 'SBTOKEN1', tv: 1, ...payload }, secret, { algorithm: 'HS256', expiresIn: 600, ...opts });
+  assert.equal(verifyBearerToken(sign({})), null);
+  assert.equal(verifyBearerToken(sign({ purpose: 'admin' })), null);
+  assert.equal(verifyBearerToken(sign({ purpose: 'refresh' })), null);
+  assert.ok(verifyBearerToken(sign({ purpose: 'access' })));
+  assert.ok(verifyBearerToken(sign({ purpose: 'access' }, { issuer: 'kuberix', audience: 'kuberix-api' })));
+  assert.equal(verifyBearerToken(sign({ purpose: 'access' }, { issuer: 'evil', audience: 'kuberix-api' })), null);
+  assert.equal(verifyBearerToken(sign({ purpose: 'access' }, { issuer: 'kuberix', audience: 'other-api' })), null);
+  const issued = createRefreshToken({ sub: 'SBTOKEN1', tv: 1 });
+  assert.ok(verifyRefreshToken(issued.token));
+  const decodedIssued = jwt.decode(issued.token) as jwt.JwtPayload;
+  assert.equal(decodedIssued.iss, 'kuberix');
+  assert.equal(decodedIssued.aud, 'kuberix-api');
+
+  // 3/5/6/7 integration: manual + import strip, export sanitized, hidden
+  // budgets omit masked categories, undo masks free text, family-less refresh 401.
+  process.env.KUBERIX_PERSIST = '0';
+  store.reset();
+  const app = await createConfiguredApp({ skipFrontend: true });
+  const server = app.listen(0, '127.0.0.1');
+  await new Promise<void>((resolve) => server.once('listening', () => resolve()));
+  try {
+    const addr = server.address() as AddressInfo;
+    const base = `http://127.0.0.1:${addr.port}`;
+    const reg = await fetch(`${base}/api/auth/register`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'Major Fix', email: 'majorfix@example.com', phone: '+919800000088', password: 'Kuberix@2026!' }),
+    });
+    assert.equal(reg.status, 201);
+    const regBody = (await reg.json()) as { access_token: string; user: { user_id: string } };
+    const me = store.users.find((u) => u.user_id === regBody.user.user_id)!;
+    me.email_verified = true;
+    const auth = { 'Content-Type': 'application/json', Authorization: `Bearer ${regBody.access_token}` };
+    const hidden = { ...auth, 'X-Kuberix-Hide-Balances': '1' };
+
+    for (const description of ['lunch 482913', 'lunch 482.913']) {
+      const res = await fetch(`${base}/api/expenses/`, {
+        method: 'POST', headers: auth,
+        body: JSON.stringify({ amount: 250, category: 'food', description }),
+      });
+      assert.equal(res.status, 200, description);
+      const body = (await res.json()) as { description: string };
+      assert.equal(body.description, 'lunch', description);
+    }
+    const rent = await fetch(`${base}/api/expenses/`, {
+      method: 'POST', headers: auth,
+      body: JSON.stringify({ amount: 5000, category: 'rent 5000', description: 'paid 5000 rent' }),
+    });
+    assert.equal(rent.status, 200);
+    const rentBody = (await rent.json()) as { id: string; category: string; description: string };
+    assert.equal(rentBody.category, 'rent 5000');
+    assert.equal(rentBody.description, 'paid 5000 rent');
+
+    const imp = await fetch(`${base}/api/imports/commit`, {
+      method: 'POST', headers: auth,
+      body: JSON.stringify({ transactions: [{ type: 'expense', amount: 300, category: 'food', description: 'dinner 482913', date: '2026-12-01' }] }),
+    });
+    assert.equal(imp.status, 200);
+    assert.ok(store.expenses.some((e) => e.description === 'dinner'));
+    assert.ok(!JSON.stringify(store.expenses).includes('482913'));
+
+    // Legacy row already in store: exports must sanitize it.
+    store.expenses.push({
+      id: store.nextId('expense'), user_id: regBody.user.user_id, amount: 111,
+      category: 'lunch 482913', description: 'lunch 482.913', created_at: new Date().toISOString(),
+    });
+    const jsonExport = await (await fetch(`${base}/api/auth/export`, { headers: auth })).text();
+    assert.ok(!jsonExport.includes('482913') && !jsonExport.includes('482.913'), jsonExport.slice(0, 400));
+    const csvExport = await (await fetch(`${base}/api/transactions/export.csv`, { headers: auth })).text();
+    assert.ok(!csvExport.includes('482913') && !csvExport.includes('482.913'));
+
+    // Hidden budgets: masked category names are omitted, not offered.
+    const setBudget = await fetch(`${base}/api/budgets`, {
+      method: 'PUT', headers: auth,
+      body: JSON.stringify({
+        overall_limit: 35000,
+        category_limits: { 'rent 5000': 9000, pets: 2000 },
+        custom_categories: ['rent 5000', 'pets'],
+      }),
+    });
+    assert.equal(setBudget.status, 200);
+    const hiddenBudget = (await (await fetch(`${base}/api/budgets`, { headers: hidden })).json()) as {
+      category_limits: Record<string, number | null>; custom_categories: string[];
+    };
+    assert.deepEqual(hiddenBudget.custom_categories, ['pets']);
+    assert.deepEqual(Object.keys(hiddenBudget.category_limits), ['pets']);
+    assert.ok(!JSON.stringify(hiddenBudget).includes('[hidden]'));
+
+    // Undo while hidden masks category/description free text too.
+    const del = await fetch(`${base}/api/expenses/${rentBody.id}`, { method: 'DELETE', headers: hidden });
+    assert.equal(del.status, 200);
+    const delBody = (await del.json()) as { undo_token: string };
+    const undo = await fetch(`${base}/api/transactions/undo`, {
+      method: 'POST', headers: hidden,
+      body: JSON.stringify({ undo_token: delBody.undo_token }),
+    });
+    assert.equal(undo.status, 200);
+    const undoText = await undo.text();
+    assert.ok(!undoText.includes('5000'), undoText);
+    assert.ok(undoText.includes('[hidden]'), undoText);
+    // Stored record itself is untouched by the masked response.
+    assert.equal(store.expenses.find((e) => String(e.id) === String(rentBody.id))?.category, 'rent 5000');
+
+    // Legacy family-less refresh token (no live session) cannot resurrect.
+    const legacyRefresh = jwt.sign(
+      { sub: regBody.user.user_id, tv: me.token_version ?? 1, purpose: 'refresh', jti: 'legacyfamilyless1' },
+      secret,
+      { algorithm: 'HS256', expiresIn: 3600 },
+    );
+    const refreshRes = await fetch(`${base}/api/auth/refresh`, {
+      method: 'POST', headers: { Cookie: `kuberix_rt=${legacyRefresh}` },
+    });
+    assert.equal(refreshRes.status, 401);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
 });

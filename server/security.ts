@@ -42,6 +42,30 @@ export const ACCESS_TOKEN_EXPIRE_MINUTES = (() => {
 
 export const REFRESH_COOKIE_NAME = 'kuberix_rt';
 
+/** Issuer/audience stamped on every newly minted token. */
+export const JWT_ISSUER = 'kuberix';
+export const JWT_AUDIENCE = 'kuberix-api';
+
+/**
+ * Verify signature + expiry, and iss/aud when present. Tokens minted before
+ * iss/aud existed carry neither claim and keep working until they expire
+ * (access <=60m, refresh/autotrack <=30d); a token carrying a *wrong*
+ * iss/aud is always rejected. Purpose checks stay strict per token type.
+ */
+function verifyJwt(token: string): jwt.JwtPayload | null {
+  try {
+    const decoded = jwt.verify(token, getJwtSecret(), { algorithms: ['HS256'] }) as jwt.JwtPayload;
+    if (decoded.iss !== undefined && decoded.iss !== JWT_ISSUER) return null;
+    if (decoded.aud !== undefined) {
+      const auds = Array.isArray(decoded.aud) ? decoded.aud : [decoded.aud];
+      if (!auds.includes(JWT_AUDIENCE)) return null;
+    }
+    return decoded;
+  } catch {
+    return null;
+  }
+}
+
 export function parseStrictBoolean(value: unknown): boolean {
   return value === true;
 }
@@ -337,6 +361,8 @@ export function createAccessToken(
     getJwtSecret(),
     {
       algorithm: 'HS256',
+      issuer: JWT_ISSUER,
+      audience: JWT_AUDIENCE,
       expiresIn: mins * 60,
     },
   );
@@ -392,6 +418,8 @@ export function createRefreshToken(payload: {
     getJwtSecret(),
     {
       algorithm: 'HS256',
+      issuer: JWT_ISSUER,
+      audience: JWT_AUDIENCE,
       expiresIn: Math.max(1, Math.floor((expiresMs - nowMs) / 1000)),
     },
   );
@@ -427,6 +455,8 @@ export function createAutoTrackToken(payload: {
     getJwtSecret(),
     {
       algorithm: 'HS256',
+      issuer: JWT_ISSUER,
+      audience: JWT_AUDIENCE,
       expiresIn: Math.max(1, Math.floor(windowMs / 1000)),
     },
   );
@@ -439,8 +469,11 @@ export function createAutoTrackToken(payload: {
 
 export function verifyBearerToken(token: string): AuthUser | null {
   try {
-    const decoded = jwt.verify(token, getJwtSecret(), { algorithms: ['HS256'] }) as jwt.JwtPayload;
-    if (decoded.purpose === 'refresh' || decoded.purpose === 'autotrack') {
+    const decoded = verifyJwt(token);
+    if (!decoded) return null;
+    // Strict purpose: only purpose==='access' is an access token. Missing or
+    // unknown purposes (legacy/other token types) are never accepted here.
+    if (decoded.purpose !== 'access') {
       return null;
     }
     const sub = decoded.sub;
@@ -466,7 +499,8 @@ export function verifyBearerToken(token: string): AuthUser | null {
 
 export function verifyAutoTrackToken(token: string): AuthUser | null {
   try {
-    const decoded = jwt.verify(token, getJwtSecret(), { algorithms: ['HS256'] }) as jwt.JwtPayload;
+    const decoded = verifyJwt(token);
+    if (!decoded) return null;
     if (decoded.purpose !== 'autotrack') {
       return null;
     }
@@ -504,7 +538,8 @@ export interface VerifiedRefreshToken {
 
 export function verifyRefreshToken(token: string): VerifiedRefreshToken | null {
   try {
-    const decoded = jwt.verify(token, getJwtSecret(), { algorithms: ['HS256'] }) as jwt.JwtPayload;
+    const decoded = verifyJwt(token);
+    if (!decoded) return null;
     if (decoded.purpose !== 'refresh') return null;
     const sub = decoded.sub;
     if (typeof sub !== 'string' || !sub.trim()) return null;

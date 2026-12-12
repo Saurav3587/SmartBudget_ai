@@ -245,6 +245,22 @@ export function titleCaseCategory(raw: string): string {
 }
 
 /** Normalise a user-typed category matching backend rules (letters/digits first, Unicode preserved). */
+/**
+ * True for hide-balances masked category names ("rent [hidden]", "rent ••••",
+ * "[hidden]"). Such names must never reach a picker/draft: cleaning them
+ * yields polluted categories like "rent hidden" that then get saved/synced.
+ */
+export function isMaskedCategoryName(raw: string | null | undefined): boolean {
+  const text = String(raw ?? '').trim();
+  if (!text) return true;
+  return /\[hidden\]|•{2,}|\*{3,}/i.test(text);
+}
+
+/** Custom categories safe to offer/save: drops masked/empty names. */
+export function usableCustomCategories(categories: string[] | null | undefined): string[] {
+  return (categories || []).filter((c) => !isMaskedCategoryName(c));
+}
+
 export function cleanCategoryInput(raw: string, maxLen = 32): string {
   return raw
     .trim()

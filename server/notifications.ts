@@ -246,14 +246,15 @@ export function normalizeOtpDigits(raw: string | null | undefined): string {
 const PROTECTED_NUMERIC_PATTERNS: RegExp[] = [
   /\*{2,}\d{4}\b/g,
   /\b\d{4}[-/]\d{1,2}[-/]\d{1,2}\b/g,
-  /\b\d{1,2}[-/]\d{1,2}[-/]\d{2,4}\b/g,
+  /\b\d{1,2}[-/.]\d{1,2}[-/.]\d{2,4}\b/g,
+  /\b\d{4}[-/.]\d{1,2}[-/.]\d{1,2}\b/g,
   /\b\d{1,2}\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\s+\d{4}\b/gi,
   /\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\s+\d{1,2},?\s+\d{4}\b/gi,
   /\b(?:pin\s*code|pincode|postal\s*code)\s*[:#-]?\s*\d{6}\b/gi,
-  /(?:₹|rs\.?|inr)\s*\d[\d,]*(?:\.\d{1,2})?/gi,
-  /\b\d[\d,]*(?:\.\d{1,2})?\s*(?:₹|rs\.?|inr)\b/gi,
-  /\b(?:verification\s+)?fee\s*(?:is|:|=)?\s*\d[\d,]*(?:\.\d{1,2})?/gi,
-  /\b\d+\.\d{2}\b/g,
+  /(?:₹|rs\.?|inr)\s*\d[\d,]*(?:\.\d{1,2})?(?!\d)/gi,
+  /\b\d[\d,]*(?:\.\d{1,2})?(?!\d)\s*(?:₹|rs\.?|inr)\b/gi,
+  /\b(?:verification\s+)?fee\s*(?:is|:|=)?\s*\d[\d,]*(?:\.\d{1,2})?(?!\d)/gi,
+  /\b\d+\.\d{2}(?!\d)/g,
   /\b\d+(?:\.\d+)?%/g,
   /\b\d{1,2}:\d{2}(?::\d{2})?\b/g,
   /\b(?:order|invoice|booking|ticket)\s*#?\s*\d{4,9}\b/gi,
@@ -282,6 +283,8 @@ export function stripStoredDigitSequences(raw: string | null | undefined): strin
   if (!normalized) return '';
   const { text, restore } = protectLegitNumerics(normalized);
   const stripped = text
+    .replace(/(?<![\d.,])\d(?:\.\d){3,}(?![\d.])/g, ' ')
+    .replace(/(?<![\d.,])\d{2,4}(?:\.\d{2,4})+(?![\d.])/g, ' ')
     .replace(/(?<![\d.,])\d(?:[ -]\d){3,}(?!\d)/g, ' ')
     .replace(/(?<![\d.,])\d{2,4}(?:[ -]\d{2,4})+(?!\d)/g, ' ')
     .replace(/\d{1,3}(?:,\d{2,3})+(?:\.\d+)?/g, ' ')
@@ -290,6 +293,36 @@ export function stripStoredDigitSequences(raw: string | null | undefined): strin
     .replace(/\s+/g, ' ')
     .replace(/\s+([,.;:!?])/g, '$1')
     .trim();
+}
+
+/**
+ * Strip an embedded bare code (6+ digits total: compact, spaced, hyphenated
+ * or dot-separated, e.g. "lunch 482913" / "lunch 482.913") from manual or
+ * imported free text. Legitimate numeric contexts (currency amounts, dates,
+ * pincodes, order numbers, decimals) and short 4-5 digit amounts such as
+ * "rent 5000" are preserved; keyword OTP/PIN text is blocked separately by
+ * hasOtpLeak, and the legacy cleanup scrubber remains stricter (4+ digits).
+ */
+export function stripEmbeddedBareCodes(raw: string | null | undefined): string {
+  const normalized = normalizeOtpDigits(raw);
+  if (!normalized) return '';
+  const { text, restore } = protectLegitNumerics(normalized);
+  const stripped = text
+    .replace(/\d(?:[ .-]\d){5,}(?![\d.])/g, ' ')
+    .replace(/\d{2,4}(?:[ .-]\d{2,4})+(?![\d.])/g, (m) =>
+      m.replace(/\D/g, '').length >= 6 ? ' ' : m,
+    )
+    .replace(/\d{6,}/g, ' ');
+  return restore(stripped)
+    .replace(/\s+/g, ' ')
+    .replace(/\s+([,.;:!?])/g, '$1')
+    .trim();
+}
+
+export function hasEmbeddedBareCode(raw: string | null | undefined): boolean {
+  const normalized = normalizeOtpDigits(raw).replace(/\s+/g, ' ').trim();
+  if (!normalized) return false;
+  return stripEmbeddedBareCodes(normalized) !== normalized;
 }
 
 /** True when a derived/stored field still carries a 4+ digit sequence. */
@@ -301,8 +334,8 @@ export function hasStoredDigitSequence(raw: string | null | undefined): boolean 
 
 // Digit patterns covering 3-9 digit compact OTPs, 9-digit OTPs, and spaced/hyphenated groups
 // (e.g. "123 456", "123-456", "1 2 3 4 5 6", "12 34 56", "123 456 789", "123456789").
-const OTP_DIGITS_3_TO_9 = '(?:\\d(?:[\\s-]\\d){3,8}|\\d{2,4}(?:[\\s-]\\d{2,4}){1,2}|\\d{3,9})';
-const OTP_DIGITS_4_TO_9 = '(?:\\d(?:[\\s-]\\d){3,8}|\\d{2,4}(?:[\\s-]\\d{2,4}){1,2}|\\d{4,9})';
+const OTP_DIGITS_3_TO_9 = '(?:\\d{3}\\.\\d{3}|\\d{2}(?:\\.\\d{2}){2}|\\d(?:[\\s-]\\d){3,8}|\\d{2,4}(?:[\\s-]\\d{2,4}){1,2}|\\d{3,9})';
+const OTP_DIGITS_4_TO_9 = '(?:\\d{3}\\.\\d{3}|\\d{2}(?:\\.\\d{2}){2}|\\d(?:[\\s-]\\d){3,8}|\\d{2,4}(?:[\\s-]\\d{2,4}){1,2}|\\d{4,9})';
 
 // Hindi OTP keywords (कोड / सत्यापन कोड / ओटीपी / पासकोड) and bare
 // "verification 123456" (no "code" word). Digits are normalized first, so
@@ -336,6 +369,13 @@ const BARE_OTP_ONLY_RE = new RegExp(
 const FOUR_DIGIT_YEAR_RE = /^(?:19|20)\d{2}$/;
 const DATE_ONLY_RE = /^(?:\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}[-/]\d{1,2}[-/]\d{2,4})$/;
 
+const DOT_SEPARATED_OTP_RE =
+  /(?<![\d.,₹])(?:\d{3}\.\d{3}|\d{2}(?:\.\d{2}){2}|\d(?:\.\d){3,8})(?![\d.])/;
+
+export function hasDotSeparatedOtp(raw: string | null | undefined): boolean {
+  return DOT_SEPARATED_OTP_RE.test(normalizeOtpDigits(raw));
+}
+
 const SPACED_OTP_RE =
   /(?<![A-Za-z0-9+\-.₹])(?:\d(?:[\s-]\d){3,8}|\d{3}[\s-]\d{3}(?:[\s-]\d{3})?|\d{2}\s\d{2}\s\d{2}(?:\s\d{2})?)(?![A-Za-z0-9-])/;
 
@@ -365,6 +405,7 @@ export function hasBareOtpOnly(raw: string | null | undefined): boolean {
   const trimmed = normalizeOtpDigits(raw).trim();
   if (!trimmed) return false;
   if (FOUR_DIGIT_YEAR_RE.test(trimmed) || DATE_ONLY_RE.test(trimmed)) return false;
+  if (/^(?:\d{3}\.\d{3}|\d{2}(?:\.\d{2}){2}|\d(?:\.\d){3,8})$/.test(trimmed)) return true;
   return BARE_OTP_ONLY_RE.test(trimmed);
 }
 
@@ -375,6 +416,7 @@ export function hasUnredactedOtpInRaw(raw: string | null | undefined): boolean {
     UNREDACTED_OTP_IN_RAW_RE.test(s) ||
     HINDI_OTP_SIGNAL_RE.test(s) ||
     hasBareOtpOnly(s) ||
+    DOT_SEPARATED_OTP_RE.test(s) ||
     SPACED_OTP_RE.test(s) ||
     BARE_OTP_CONTEXT_RE.test(s) ||
     VALID_FOR_WITH_CODE_RE.test(s)
@@ -388,6 +430,7 @@ export function hasOtpSignal(raw: string): boolean {
     OTP_SIGNAL_RE.test(s) ||
     HINDI_OTP_SIGNAL_RE.test(s) ||
     hasBareOtpOnly(s) ||
+    DOT_SEPARATED_OTP_RE.test(s) ||
     SPACED_OTP_RE.test(s) ||
     BARE_OTP_CONTEXT_RE.test(s) ||
     VALID_FOR_WITH_CODE_RE.test(s)
@@ -397,6 +440,10 @@ export function hasOtpSignal(raw: string): boolean {
 const AUTH_KEYWORD_RE =
   /(?<![A-Za-z])(?:otp|o[\s.-]*t[\s.-]*p|one[\s-]?time[\s-]?password|verification|auth(?:entication)?[\s-]?code|security[\s-]?code|passcode|mpin|tpin|m-pin|cvv|code|pin)(?![A-Za-z])|ओटीपी|पासकोड|सत्यापन|कोड|पिन/i;
 
+export function hasOtpKeywordText(raw: string | null | undefined): boolean {
+  return AUTH_KEYWORD_RE.test(normalizeOtpDigits(raw)) || /\b(?:do\s+not|don'?t|never)\s+share\b/i.test(raw || '');
+}
+
 export function hasOtpLeak(raw: string | null | undefined): boolean {
   const s = normalizeOtpDigits(raw);
   if (hasOtpSignal(s) || REDACTED_MARKER_RE.test(s)) return true;
@@ -404,7 +451,7 @@ export function hasOtpLeak(raw: string | null | undefined): boolean {
   // sequence (legit pincode/fee/currency contexts removed first) is a leak,
   // whatever filler words sit between them.
   const { text } = protectLegitNumerics(s);
-  return AUTH_KEYWORD_RE.test(text) && /\d{3,}|\d(?:[ -]\d){2,}/.test(text);
+  return AUTH_KEYWORD_RE.test(text) && /\d{3,}|\d(?:[ .-]\d){2,}|\d{2,4}(?:\.\d{2,4})+/.test(text);
 }
 
 const STRIP_KEYWORD_CLAUSE_RE = new RegExp(
@@ -436,6 +483,9 @@ const STRIP_SPACED_OTP_RE = new RegExp(SPACED_OTP_RE.source, 'g');
 export function stripOtpAndSecurityClauses(raw: string): string {
   if (hasBareOtpOnly(raw)) return '';
   const clauseStripped = normalizeOtpDigits(raw)
+    // Dot-separated codes first: clause regexes stop at '.' and would
+    // otherwise leave the second half ("OTP 482.913" -> ".913").
+    .replace(new RegExp(DOT_SEPARATED_OTP_RE.source, 'g'), ' ')
     .replace(HINDI_OTP_STRIP_RE, ' ')
     .replace(STRIP_KEYWORD_CLAUSE_RE, ' ')
     .replace(STRIP_USE_ENTER_RE, ' ')
@@ -595,7 +645,7 @@ export function parseNotificationPayload(
   if (looksPreAuthOtpPrompt || (hasOtpSignal(fullText) && !hasCompletedTxSignal)) {
     return {
       should_record: false as const,
-      ignore_reason: 'Ignored OTP/verification alert',
+      ignore_reason: 'Ignored verification alert',
       source_kind: sourceKind,
       app_name: resolvedApp,
       fingerprint,
@@ -612,7 +662,7 @@ export function parseNotificationPayload(
     if (lowered.includes(noise) && !(isOtpNoise && hasCompletedTxSignal)) {
       return {
         should_record: false as const,
-        ignore_reason: `Ignored non-completed/noise alert (${noise})`,
+        ignore_reason: 'Ignored non-transaction alert',
         source_kind: sourceKind,
         app_name: resolvedApp,
         fingerprint,
@@ -783,6 +833,24 @@ export function sanitizeStoredOtpText(raw: string | null | undefined, fallback =
   return digitStripped;
 }
 
+/**
+ * A dedup/ignore reason is only a leak when it actually carries a code:
+ * canonical reasons such as "Ignored OTP/verification alert" (legacy rows)
+ * contain the word OTP but no digits, and flagging them made every cleanup
+ * scan dirty forever as new ignored alerts recreated the same reason.
+ */
+export function hasDedupReasonLeak(raw: string | null | undefined): boolean {
+  if (!raw) return false;
+  if (hasStoredDigitSequence(raw)) return true;
+  return /\d/.test(normalizeOtpDigits(raw)) && hasOtpLeak(raw);
+}
+
+export function sanitizeDedupReason(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  if (!hasDedupReasonLeak(raw)) return raw.trim().slice(0, 255) || null;
+  return sanitizeStoredOtpText(raw, 'Deduplicated alert').slice(0, 255);
+}
+
 export interface OtpScrubReport {
   usersUpdated: number;
   notificationsUpdated: number;
@@ -837,8 +905,8 @@ export function scrubOtpLeaksInStore(
     // Raw notification text/title are never retained.
     if (n.raw_text !== AUTO_TRACK_RAW_PLACEHOLDER) { n.raw_text = AUTO_TRACK_RAW_PLACEHOLDER; changed = true; }
     if (n.title !== null) { n.title = null; changed = true; }
-    if (n.dedup_reason && (hasOtpLeak(n.dedup_reason) || hasStoredDigitSequence(n.dedup_reason))) {
-      n.dedup_reason = sanitizeStoredOtpText(n.dedup_reason, 'Deduplicated alert').slice(0, 255);
+    if (n.dedup_reason && hasDedupReasonLeak(n.dedup_reason)) {
+      n.dedup_reason = sanitizeDedupReason(n.dedup_reason);
       changed = true;
     }
     if (n.counterparty) {
@@ -1056,7 +1124,7 @@ export function scanOtpLeaksInExports(
     if (n.package_name !== canonicalAutoTrackPackage(n.package_name)) {
       findings.push({ table: 'notifications', field: 'package_name', id });
     }
-    if (hasOtpLeak(n.dedup_reason) || hasStoredDigitSequence(n.dedup_reason)) {
+    if (hasDedupReasonLeak(n.dedup_reason)) {
       findings.push({ table: 'notifications', field: 'dedup_reason', id });
     }
   }

@@ -71,6 +71,7 @@ import {
   maskAmountsInText,
   maskCurrency,
   titleCaseCategory,
+  usableCustomCategories,
   todayYmd,
   validatePasswordRule,
   type BudgetConfig,
@@ -937,7 +938,7 @@ export function App() {
   const allExpenseCategories = useMemo(() => {
     const base = [...DEFAULT_EXPENSE_CATEGORIES];
     const seen = new Set(base.map((c) => c.toLowerCase()));
-    for (const c of budgetConfig.custom_categories) {
+    for (const c of usableCustomCategories(budgetConfig.custom_categories)) {
       const clean = cleanCategoryInput(c, 40);
       if (!seen.has(clean.toLowerCase())) {
         seen.add(clean.toLowerCase());
@@ -1170,8 +1171,8 @@ export function App() {
         'entertainment',
         'education',
         'other',
-        ...budgetConfig.custom_categories.map((c) => cleanCategoryInput(c, 40)),
-        ...Object.keys(budgetConfig.category_limits),
+        ...usableCustomCategories(budgetConfig.custom_categories).map((c) => cleanCategoryInput(c, 40)),
+        ...usableCustomCategories(Object.keys(budgetConfig.category_limits)),
       ]),
     );
     for (const k of keys) {
@@ -1179,7 +1180,7 @@ export function App() {
       catStrings[k] = val !== null && val !== undefined ? String(val) : '';
     }
     setBudgetCatInputs(catStrings);
-    setCustomCatsDraft([...budgetConfig.custom_categories]);
+    setCustomCatsDraft(usableCustomCategories(budgetConfig.custom_categories));
     setNewCustomCatInput('');
     setBudgetModalOpen(true);
   };
@@ -2382,7 +2383,7 @@ export function App() {
             open={voiceOpen}
             onClose={() => setVoiceOpen(false)}
             isBalanceHidden={isBalanceHidden}
-            customCategories={budgetConfig.custom_categories}
+            customCategories={usableCustomCategories(budgetConfig.custom_categories)}
             onSaved={() => void refreshAllLedger()}
             onShowToast={(m) => showToast(m)}
           />
@@ -2393,7 +2394,7 @@ export function App() {
             mode={importMode}
             onClose={() => setImportMode(null)}
             isBalanceHidden={isBalanceHidden}
-            customCategories={budgetConfig.custom_categories}
+            customCategories={usableCustomCategories(budgetConfig.custom_categories)}
             onImported={() => void refreshAllLedger()}
             onShowToast={(m) => showToast(m)}
           />

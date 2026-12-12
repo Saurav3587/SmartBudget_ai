@@ -845,6 +845,33 @@ async function migrateTablesToV2(pool: Pool): Promise<void> {
   }
 }
 
+/**
+ * Retained pre-migration backup tables (`*_v2_old`, incl. timestamped
+ * retries). They hold a full pre-v2 copy of every row — including any legacy
+ * OTP text — and the OTP cleanup scrubber does NOT touch them. Operators
+ * must drop them manually after verifying v2 data + a separate backup
+ * (see docs/OTP_CLEANUP_RUNBOOK.md). Returns [] outside TiDB mode.
+ */
+export async function listLegacyMigrationBackupTables(): Promise<string[]> {
+  if (!dbPool) return [];
+  const [rows] = await q<RowDataPacket[]>(
+    dbPool as never,
+    `SELECT TABLE_NAME AS name FROM information_schema.TABLES
+      WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME LIKE '%\\_v2\\_old%'
+      ORDER BY TABLE_NAME`,
+  );
+  return (rows as RowDataPacket[])
+    .map((r) => String(r.name || ''))
+    .filter((name) => /^[A-Za-z0-9_]+_v2_old(_\d+)?$/.test(name));
+}
+
+/** DROP statements for validated legacy backup table names (guidance only; never executed here). */
+export function legacyMigrationBackupDropSql(names: string[]): string[] {
+  return names
+    .filter((name) => /^[A-Za-z0-9_]+_v2_old(_\d+)?$/.test(name))
+    .map((name) => `DROP TABLE \`${name}\`;`);
+}
+
 function authStateOf(u: UserRecord): Record<string, unknown> {
   return {
     refresh_sessions: u.refresh_sessions ?? [],
@@ -1227,7 +1254,7 @@ async function syncStoreToMysql(frozen: StoreSnapshot): Promise<SyncOutcome> {
         toMysqlDatetime(u.created_at),
       ],
       updateSql: `UPDATE users
-                  SET name = ?, email = ?, phone = ?, email_verified = ?, pending_email = ?, password_hash = ?, token_version = ?, auth_state_json = ?
+                  SET name = ?, email = ?, phone = ?, email_verified = ?, pending_email = ?, password_hash = ?, token_version = ?, auth_state_json = ?, created_at = ?
                   WHERE id = ? AND user_id = ?`,
       updateParams: (u) => [
         u.name,
@@ -1238,11 +1265,12 @@ async function syncStoreToMysql(frozen: StoreSnapshot): Promise<SyncOutcome> {
         u.password_hash,
         u.token_version ?? 1,
         JSON.stringify(authStateOf(u)),
+        toMysqlDatetime(u.created_at),
         u.id,
         u.user_id,
       ],
       updateWithPhotoSql: `UPDATE users
-                           SET name = ?, email = ?, phone = ?, email_verified = ?, pending_email = ?, password_hash = ?, profile_photo = ?, token_version = ?, auth_state_json = ?
+                           SET name = ?, email = ?, phone = ?, email_verified = ?, pending_email = ?, password_hash = ?, profile_photo = ?, token_version = ?, auth_state_json = ?, created_at = ?
                            WHERE id = ? AND user_id = ?`,
       updateWithPhotoParams: (u) => [
         u.name,
@@ -1254,6 +1282,7 @@ async function syncStoreToMysql(frozen: StoreSnapshot): Promise<SyncOutcome> {
         u.profile_photo,
         u.token_version ?? 1,
         JSON.stringify(authStateOf(u)),
+        toMysqlDatetime(u.created_at),
         u.id,
         u.user_id,
       ],
@@ -1273,8 +1302,8 @@ async function syncStoreToMysql(frozen: StoreSnapshot): Promise<SyncOutcome> {
     await syncTableDiff(conn, 'watchlist_items', frozen.watchlist, {
       insertSql: `INSERT INTO watchlist_items (id, user_id, asset_name, asset_type, asset_symbol, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
       insertParams: (w) => [w.id, w.user_id, w.asset_name, w.asset_type, w.asset_symbol, toMysqlDatetime(w.created_at)],
-      updateSql: `UPDATE watchlist_items SET asset_name = ?, asset_type = ?, asset_symbol = ? WHERE id = ? AND user_id = ?`,
-      updateParams: (w) => [w.asset_name, w.asset_type, w.asset_symbol, w.id, w.user_id],
+      updateSql: `UPDATE watchlist_items SET asset_name = ?, asset_type = ?, asset_symbol = ?, created_at = ? WHERE id = ? AND user_id = ?`,
+      updateParams: (w) => [w.asset_name, w.asset_type, w.asset_symbol, toMysqlDatetime(w.created_at), w.id, w.user_id],
     }, nextHashes.get('watchlist_items'));
     await syncTableDiff(conn, 'holdings', frozen.holdings, {
       insertSql: `INSERT INTO holdings (id, user_id, asset_name, asset_symbol, asset_type, asset_currency, quantity, average_buy_price, created_at)
@@ -1291,14 +1320,16 @@ async function syncStoreToMysql(frozen: StoreSnapshot): Promise<SyncOutcome> {
         toMysqlDatetime(h.created_at),
       ],
       updateSql: `UPDATE holdings
-                  SET asset_name = ?, asset_type = ?, asset_currency = ?, quantity = ?, average_buy_price = ?
+                  SET asset_name = ?, asset_symbol = ?, asset_type = ?, asset_currency = ?, quantity = ?, average_buy_price = ?, created_at = ?
                   WHERE id = ? AND user_id = ?`,
       updateParams: (h) => [
         h.asset_name,
+        h.asset_symbol,
         h.asset_type,
         h.asset_currency || 'INR',
         h.quantity,
         h.average_buy_price,
+        toMysqlDatetime(h.created_at),
         h.id,
         h.user_id,
       ],
@@ -1314,10 +1345,14 @@ async function syncStoreToMysql(frozen: StoreSnapshot): Promise<SyncOutcome> {
         n.linked_tx_id, n.linked_capture_id, toMysqlDatetime(n.received_at),
       ],
       updateSql: `UPDATE captured_notifications
-                  SET title = ?, raw_text = ?, category = ?, counterparty = ?, status = ?, dedup_reason = ?, linked_tx_id = ?
+                  SET package_name = ?, app_name = ?, source_kind = ?, title = ?, raw_text = ?, fingerprint = ?,
+                      utr_ref = ?, tx_type = ?, amount = ?, category = ?, counterparty = ?, status = ?,
+                      dedup_reason = ?, linked_tx_id = ?, linked_capture_id = ?, received_at = ?
                   WHERE id = ? AND user_id = ?`,
       updateParams: (n) => [
-        n.title, n.raw_text, n.category, n.counterparty, n.status, n.dedup_reason, n.linked_tx_id, n.id, n.user_id,
+        n.package_name, n.app_name, n.source_kind, n.title, n.raw_text, n.fingerprint,
+        n.utr_ref, n.tx_type, n.amount, n.category, n.counterparty, n.status,
+        n.dedup_reason, n.linked_tx_id, n.linked_capture_id, toMysqlDatetime(n.received_at), n.id, n.user_id,
       ],
     }, nextHashes.get('captured_notifications'));
     await syncTableDiff(conn, 'password_reset_otps', frozen.passwordResetOtps, {
@@ -1326,8 +1361,8 @@ async function syncStoreToMysql(frozen: StoreSnapshot): Promise<SyncOutcome> {
       insertParams: (o) => [
         o.id, o.user_id, o.email, o.otp_hash, o.attempts, o.used ? 1 : 0, toMysqlDatetime(o.expires_at), toMysqlDatetime(o.created_at),
       ],
-      updateSql: `UPDATE password_reset_otps SET attempts = ?, used = ? WHERE id = ? AND user_id = ?`,
-      updateParams: (o) => [o.attempts, o.used ? 1 : 0, o.id, o.user_id],
+      updateSql: `UPDATE password_reset_otps SET email = ?, otp_hash = ?, attempts = ?, used = ?, expires_at = ?, created_at = ? WHERE id = ? AND user_id = ?`,
+      updateParams: (o) => [o.email, o.otp_hash, o.attempts, o.used ? 1 : 0, toMysqlDatetime(o.expires_at), toMysqlDatetime(o.created_at), o.id, o.user_id],
     }, nextHashes.get('password_reset_otps'));
     await syncTableDiff(conn, 'email_verification_otps', frozen.emailVerificationOtps, {
       insertSql: `INSERT INTO email_verification_otps (id, user_id, email, otp_hash, attempts, used, expires_at, created_at)
@@ -1335,8 +1370,8 @@ async function syncStoreToMysql(frozen: StoreSnapshot): Promise<SyncOutcome> {
       insertParams: (o) => [
         o.id, o.user_id, o.email, o.otp_hash, o.attempts, o.used ? 1 : 0, toMysqlDatetime(o.expires_at), toMysqlDatetime(o.created_at),
       ],
-      updateSql: `UPDATE email_verification_otps SET attempts = ?, used = ? WHERE id = ? AND user_id = ?`,
-      updateParams: (o) => [o.attempts, o.used ? 1 : 0, o.id, o.user_id],
+      updateSql: `UPDATE email_verification_otps SET email = ?, otp_hash = ?, attempts = ?, used = ?, expires_at = ?, created_at = ? WHERE id = ? AND user_id = ?`,
+      updateParams: (o) => [o.email, o.otp_hash, o.attempts, o.used ? 1 : 0, toMysqlDatetime(o.expires_at), toMysqlDatetime(o.created_at), o.id, o.user_id],
     }, nextHashes.get('email_verification_otps'));
     await syncTableDiff(conn, 'user_budgets', frozen.budgets, {
       insertSql: `INSERT INTO user_budgets (id, user_id, overall_limit, category_limits_json, custom_categories_json, updated_at)

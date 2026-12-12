@@ -57,8 +57,12 @@ import {
   parseBankStatement,
 } from './imports.ts';
 import {
+  hasEmbeddedBareCode,
+  hasOtpKeywordText,
   hasOtpLeak,
   maskUtrForDisplay,
+  sanitizeDedupReason,
+  stripEmbeddedBareCodes,
   processAndIngestNotification,
   sanitizeStoredOtpText,
   canonicalAutoTrackPackage,
@@ -523,6 +527,31 @@ function rejectIfOtpLeak(res: Response, ...values: Array<string | null | undefin
   return false;
 }
 
+/**
+ * Manual/import free text: keyword OTP/PIN text is blocked (422 above), and
+ * an embedded bare code ("lunch 482913", "lunch 482.913") is stripped the
+ * same way legacy cleanup strips it, instead of being stored verbatim.
+ * Short amounts ("rent 5000") and protected numerics survive.
+ */
+function cleanManualText(value: string): string {
+  // Keyword OTP/PIN text stays intact so rejectIfOtpLeak returns 422;
+  // only bare embedded codes are stripped.
+  if (hasOtpKeywordText(value)) return value;
+  const stripped = stripEmbeddedBareCodes(value);
+  // A field that is only a bare code ("123 456") stays intact for the 422
+  // block; a code embedded in real text ("lunch 482913") is stripped.
+  if (!stripped && hasEmbeddedBareCode(value)) return value;
+  return stripped;
+}
+
+/** Export-safe free text for legacy rows: never emit a stored code verbatim. */
+function exportSafeText(value: string | null | undefined, fallback: string): string {
+  const text = String(value ?? '');
+  if (!text) return fallback;
+  if (hasOtpLeak(text)) return sanitizeStoredOtpText(text, fallback);
+  return stripEmbeddedBareCodes(text) || fallback;
+}
+
 /** Denylist an access or Auto-Track token (per-device logout). Call inside a mutation. */
 function revokeAccessJti(user: UserRecord, jti: string | null | undefined, expiresAtMs?: number): void {
   if (!jti) return;
@@ -813,7 +842,7 @@ export function createApiRouter(): Router {
   router.post('/auth/register', async (req: Request, res: Response) => {
     const startedAt = Date.now();
     const body = req.body || {};
-    const name = stripControlChars(body.name).trim();
+    const name = cleanManualText(stripControlChars(body.name).trim());
     const emailRaw = String(body.email || '').trim().toLowerCase();
     const phoneRaw = String(body.phone || '');
     const password = String(body.password || '');
@@ -1080,15 +1109,24 @@ export function createApiRouter(): Router {
         ext.refresh_sessions = sessions.filter((sess) => sess.family !== usedEntry.family);
         return { kind: 'reuse' };
       }
-      if (!session && verified.family) {
-        const familyLive = sessions.some((sess) => sess.family === verified.family);
-        if (familyLive) {
-          // Unknown jti inside a live family: only someone who held a family
-          // token could know the family id, so revoke the family.
-          ext.refresh_sessions = sessions.filter((sess) => sess.family !== verified.family);
-          return { kind: 'reuse' };
+      if (!session) {
+        // No live session for this jti: never enrol a family-less legacy
+        // token (or an unknown family token) into a fresh family — that
+        // would resurrect revoked/logged-out sessions. Re-login required.
+        if (verified.family) {
+          const familyLive = sessions.some((sess) => sess.family === verified.family);
+          if (familyLive) {
+            // Unknown jti inside a live family: only someone who held a family
+            // token could know the family id, so revoke the family.
+            ext.refresh_sessions = sessions.filter((sess) => sess.family !== verified.family);
+            return { kind: 'reuse' };
+          }
         }
         return { kind: 'invalid' };
+      }
+      if (verified.family && verified.family !== session.family) {
+        ext.refresh_sessions = sessions.filter((sess) => sess.family !== session.family);
+        return { kind: 'reuse' };
       }
 
       const absoluteMs = session
@@ -1103,9 +1141,8 @@ export function createApiRouter(): Router {
         return { kind: 'invalid' };
       }
 
-      // Rotate: tombstone the presented jti, mint the next in the same family
-      // (legacy family-less tokens are enrolled into a fresh family once).
-      const family = session ? session.family : crypto.randomBytes(12).toString('hex');
+      // Rotate: tombstone the presented jti, mint the next in the same family.
+      const family = session.family;
       const tombstoneExpiry = verified.expires_at || new Date(absoluteMs).toISOString();
       const accessToken = createAccessToken({
         sub: user.user_id,
@@ -1367,24 +1404,53 @@ export function createApiRouter(): Router {
         include_notifications: includeNotifications,
         balances_hidden: hideBalances,
       },
-      user: toPublicUser(user, { includePhoto }),
+      // Legacy free-text fields are re-sanitized on export so a stored
+      // embedded code ("lunch 482913") never leaves in a backup file.
+      user: { ...toPublicUser(user, { includePhoto }), name: exportSafeText(user.name, 'User') },
       incomes: store.incomes
         .filter((i) => i.user_id === userId)
-        .map((i) => (hideBalances ? { ...i, amount: null } : i)),
+        .map((i) => ({
+          ...i,
+          amount: hideBalances ? null : i.amount,
+          source: exportSafeText(i.source, 'Other'),
+          note: i.note ? exportSafeText(i.note, '') || null : i.note,
+        })),
       expenses: store.expenses
         .filter((e) => e.user_id === userId)
-        .map((e) => (hideBalances ? { ...e, amount: null } : e)),
+        .map((e) => ({
+          ...e,
+          amount: hideBalances ? null : e.amount,
+          category: exportSafeText(e.category, 'other'),
+          description: e.description ? exportSafeText(e.description, '') || null : e.description,
+        })),
       holdings: store.holdings
         .filter((h) => h.user_id === userId)
-        .map((h) => (hideBalances ? { ...h, quantity: null, average_buy_price: null } : h)),
-      watchlist: store.watchlist.filter((w) => w.user_id === userId),
+        .map((h) => ({
+          ...h,
+          quantity: hideBalances ? null : h.quantity,
+          average_buy_price: hideBalances ? null : h.average_buy_price,
+          asset_name: exportSafeText(h.asset_name, 'Asset'),
+          asset_symbol: exportSafeText(h.asset_symbol, 'ASSET'),
+        })),
+      watchlist: store.watchlist
+        .filter((w) => w.user_id === userId)
+        .map((w) => ({
+          ...w,
+          asset_name: exportSafeText(w.asset_name, 'Asset'),
+          asset_symbol: w.asset_symbol ? exportSafeText(w.asset_symbol, '') || null : w.asset_symbol,
+        })),
       budgets: budget
         ? {
             overall_limit: hideBalances ? null : budget.overall_limit,
-            category_limits: hideBalances
-              ? Object.fromEntries(Object.keys(budget.category_limits || {}).map((k) => [k, null]))
-              : budget.category_limits,
-            custom_categories: budget.custom_categories,
+            category_limits: Object.fromEntries(
+              Object.entries(budget.category_limits || {}).map(([k, v]) => [
+                exportSafeText(k, 'other'),
+                hideBalances ? null : v,
+              ]),
+            ),
+            custom_categories: (budget.custom_categories || [])
+              .map((c) => exportSafeText(c, ''))
+              .filter(Boolean),
             updated_at: budget.updated_at,
           }
         : null,
@@ -1403,10 +1469,10 @@ export function createApiRouter(): Router {
               utr_ref: maskUtrForDisplay(n.utr_ref),
               tx_type: n.tx_type,
               amount: hideBalances ? null : n.amount,
-              category: n.category ? sanitizeStoredOtpText(n.category, n.category) : n.category,
+              category: n.category ? exportSafeText(n.category, n.tx_type === 'income' ? 'Other' : 'other') : n.category,
               counterparty: n.counterparty ? sanitizeStoredOtpText(n.counterparty, canonicalAutoTrackApp(n.package_name, n.source_kind)) : n.counterparty,
               status: n.status,
-              dedup_reason: n.dedup_reason ? sanitizeStoredOtpText(n.dedup_reason, 'Deduplicated alert') : n.dedup_reason,
+              dedup_reason: sanitizeDedupReason(n.dedup_reason),
               linked_tx_id: n.linked_tx_id,
               received_at: n.received_at,
             }))
@@ -1669,7 +1735,7 @@ export function createApiRouter(): Router {
       return;
     }
     const body = req.body || {};
-    const name = stripControlChars(body.name).trim();
+    const name = cleanManualText(stripControlChars(body.name).trim());
     const email = String(body.email || '').trim().toLowerCase();
     const phoneNorm = normalizePhone(String(body.phone || ''));
 
@@ -2253,13 +2319,22 @@ export function createApiRouter(): Router {
       return;
     }
     const hideBalances = hideBalancesRequested(req);
+    // Hidden mode must never hand back masked category names ("rent [hidden]"):
+    // the picker would offer them and saving would create polluted categories
+    // like "rent hidden". Categories whose name embeds an amount are omitted
+    // while hidden; unmasked names pass through unchanged.
+    const unmasked = (name: string) => maskFreeTextAmounts(name) === name;
     res.json({
       overall_limit: hideBalances ? null : existing.overall_limit,
       category_limits: hideBalances
-        ? Object.fromEntries(Object.keys(existing.category_limits || {}).map((k) => [maskFreeTextAmounts(k), null]))
+        ? Object.fromEntries(
+            Object.keys(existing.category_limits || {})
+              .filter(unmasked)
+              .map((k) => [k, null]),
+          )
         : existing.category_limits,
       custom_categories: hideBalances
-        ? (existing.custom_categories || []).map((c) => maskFreeTextAmounts(c))
+        ? (existing.custom_categories || []).filter(unmasked)
         : existing.custom_categories,
       updated_at: existing.updated_at,
     });
@@ -2299,7 +2374,7 @@ export function createApiRouter(): Router {
       }
       for (const [rawKey, rawVal] of entries) {
         if (rejectIfOtpLeak(res, String(rawKey))) return;
-        const key = cleanBudgetCategoryName(rawKey);
+        const key = cleanBudgetCategoryName(cleanManualText(String(rawKey)));
         if (!key) {
           res.status(422).json({ detail: `Invalid budget category name: "${String(rawKey).slice(0, 40)}"` });
           return;
@@ -2326,7 +2401,7 @@ export function createApiRouter(): Router {
       const seen = new Set<string>();
       for (const item of body.custom_categories) {
         if (rejectIfOtpLeak(res, String(item))) return;
-        const cleaned = cleanBudgetCategoryName(item);
+        const cleaned = cleanBudgetCategoryName(cleanManualText(String(item)));
         if (!cleaned) {
           res.status(422).json({ detail: `Invalid custom category name: "${String(item).slice(0, 40)}"` });
           return;
@@ -2398,9 +2473,9 @@ export function createApiRouter(): Router {
       return;
     }
 
-    const source = stripControlChars(req.body?.source || 'Salary').trim().slice(0, 100) || 'Salary';
+    const source = cleanManualText(stripControlChars(req.body?.source || 'Salary').trim()).slice(0, 100) || 'Salary';
     const rawNote = req.body?.note;
-    const note = rawNote ? stripControlChars(rawNote).trim().slice(0, 255) || null : null;
+    const note = rawNote ? cleanManualText(stripControlChars(rawNote).trim()).slice(0, 255) || null : null;
     if (rejectIfOtpLeak(res, source, note)) return;
     const userId = req.currentUser!.user_id;
     const createdAt = parsedDate.iso || new Date().toISOString();
@@ -2437,7 +2512,7 @@ export function createApiRouter(): Router {
     const id = String(req.params.id);
     let nextSource: string | undefined;
     if (req.body?.source !== undefined && req.body?.source !== null) {
-      const cleaned = stripControlChars(req.body.source).trim().slice(0, 100);
+      const cleaned = cleanManualText(stripControlChars(req.body.source).trim()).slice(0, 100);
       if (!cleaned) {
         res.status(400).json({ detail: 'Income source cannot be empty' });
         return;
@@ -2461,7 +2536,7 @@ export function createApiRouter(): Router {
     const hasNote = req.body?.note !== undefined;
     const nextNote = hasNote
       ? req.body.note
-        ? stripControlChars(req.body.note).trim().slice(0, 255) || null
+        ? cleanManualText(stripControlChars(req.body.note).trim()).slice(0, 255) || null
         : null
       : undefined;
     if (rejectIfOtpLeak(res, nextSource, nextNote)) return;
@@ -2546,7 +2621,7 @@ export function createApiRouter(): Router {
       res.status(422).json({ detail: 'Amount must be greater than 0' });
       return;
     }
-    const category = canonicalExpenseCategory(String(req.body?.category || ''));
+    const category = canonicalExpenseCategory(cleanManualText(String(req.body?.category || '')));
     if (!category) {
       res.status(400).json({ detail: 'Category is required' });
       return;
@@ -2557,7 +2632,7 @@ export function createApiRouter(): Router {
       return;
     }
     const rawDesc = req.body?.description;
-    const description = rawDesc ? stripControlChars(rawDesc).trim().slice(0, 255) || null : null;
+    const description = rawDesc ? cleanManualText(stripControlChars(rawDesc).trim()).slice(0, 255) || null : null;
     if (rejectIfOtpLeak(res, category, description)) return;
     const userId = req.currentUser!.user_id;
     const createdAt = parsedDate.iso || new Date().toISOString();
@@ -2625,7 +2700,7 @@ export function createApiRouter(): Router {
     const id = String(req.params.id);
     let nextCategory: string | undefined;
     if (req.body?.category !== undefined && req.body?.category !== null) {
-      const cleanedCat = canonicalExpenseCategory(String(req.body.category));
+      const cleanedCat = canonicalExpenseCategory(cleanManualText(String(req.body.category)));
       if (!cleanedCat) {
         res.status(400).json({ detail: 'Category cannot be empty' });
         return;
@@ -2649,7 +2724,7 @@ export function createApiRouter(): Router {
     const hasDesc = req.body?.description !== undefined;
     const nextDesc = hasDesc
       ? req.body.description
-        ? stripControlChars(req.body.description).trim().slice(0, 255) || null
+        ? cleanManualText(stripControlChars(req.body.description).trim()).slice(0, 255) || null
         : null
       : undefined;
     if (rejectIfOtpLeak(res, nextCategory, nextDesc)) return;
@@ -2732,7 +2807,14 @@ export function createApiRouter(): Router {
     }
     undoTokens.delete(token);
     const restored = { ...saved.value.restored } as Record<string, unknown>;
-    if (hideBalancesRequested(req)) restored.amount = null;
+    if (hideBalancesRequested(req)) {
+      restored.amount = null;
+      for (const field of ['category', 'description', 'source', 'note'] as const) {
+        if (typeof restored[field] === 'string') {
+          restored[field] = maskFreeTextAmounts(restored[field] as string);
+        }
+      }
+    }
     res.json({ message: 'Transaction restored', transaction: restored, type: entry.type });
   });
 
@@ -2756,16 +2838,24 @@ export function createApiRouter(): Router {
       ...incomes.map((inc) => ({
         date: istDateOf(inc.created_at),
         type: 'Income',
-        category: hideBalancesRequested(req) ? maskFreeTextAmounts(inc.source || 'Income') : inc.source || 'Income',
-        description: hideBalancesRequested(req) ? maskFreeTextAmounts(inc.note || '') : inc.note || '',
+        category: hideBalancesRequested(req)
+          ? maskFreeTextAmounts(exportSafeText(inc.source, 'Income'))
+          : exportSafeText(inc.source, 'Income'),
+        description: hideBalancesRequested(req)
+          ? maskFreeTextAmounts(exportSafeText(inc.note, ''))
+          : exportSafeText(inc.note, ''),
         amount: hideBalancesRequested(req) ? '' : inc.amount.toFixed(2),
         created_at: inc.created_at,
       })),
       ...expenses.map((exp) => ({
         date: istDateOf(exp.created_at),
         type: 'Expense',
-        category: hideBalancesRequested(req) ? maskFreeTextAmounts(exp.category) : exp.category,
-        description: hideBalancesRequested(req) ? maskFreeTextAmounts(exp.description || '') : exp.description || '',
+        category: hideBalancesRequested(req)
+          ? maskFreeTextAmounts(exportSafeText(exp.category, 'other'))
+          : exportSafeText(exp.category, 'other'),
+        description: hideBalancesRequested(req)
+          ? maskFreeTextAmounts(exportSafeText(exp.description, ''))
+          : exportSafeText(exp.description, ''),
         amount: hideBalancesRequested(req) ? '' : exp.amount.toFixed(2),
         created_at: exp.created_at,
       })),
@@ -3329,8 +3419,13 @@ export function createApiRouter(): Router {
         const dateKey = istDateOf(createdAt);
         const roundedAmt = Math.round(amount * 100) / 100;
         const amtCents = Math.round(roundedAmt * 100);
-        const cleanDesc = item.description ? stripControlChars(item.description).trim().slice(0, 255) || null : null;
-        const cleanCat = normalizeCategory(stripControlChars(item.category || cleanDesc || ''), txType);
+        const cleanDesc = item.description
+          ? cleanManualText(stripControlChars(item.description).trim()).slice(0, 255) || null
+          : null;
+        const cleanCat = normalizeCategory(
+          cleanManualText(stripControlChars(item.category || cleanDesc || '')),
+          txType,
+        );
 
         const key = `${txType}|${dateKey}|${amtCents}|${categoryKey(cleanCat)}|${(cleanDesc || '').trim().toLowerCase()}`;
 
@@ -3495,8 +3590,8 @@ export function createApiRouter(): Router {
         amount: hideBalances ? null : row.amount,
         category: row.category
           ? hideBalances
-            ? maskFreeTextAmounts(sanitizeStoredOtpText(row.category, row.category))
-            : sanitizeStoredOtpText(row.category, row.category)
+            ? maskFreeTextAmounts(exportSafeText(row.category, row.tx_type === 'income' ? 'Other' : 'other'))
+            : exportSafeText(row.category, row.tx_type === 'income' ? 'Other' : 'other')
           : null,
         counterparty: row.counterparty
           ? hideBalances
@@ -3504,7 +3599,7 @@ export function createApiRouter(): Router {
             : sanitizeStoredOtpText(row.counterparty, row.app_name)
           : null,
         status: row.status,
-        dedup_reason: row.dedup_reason ? sanitizeStoredOtpText(row.dedup_reason, 'Deduplicated alert') : row.dedup_reason,
+        dedup_reason: sanitizeDedupReason(row.dedup_reason),
         linked_tx_id: row.linked_tx_id,
         linked_tx_exists: exists,
         reconciled: row.status !== 'created' ? null : exists === true,
