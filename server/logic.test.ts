@@ -30,6 +30,9 @@ import {
   redactSensitiveNotificationText,
   scanOtpLeaksInExports,
   scrubOtpLeaksInStore,
+  AUTO_TRACK_RAW_PLACEHOLDER,
+  hasStoredDigitSequence,
+  stripStoredDigitSequences,
 } from './notifications.ts';
 import { generateFallbackFinancialAdvice, queryGeminiAdvisor } from './advisor.ts';
 import { InMemoryStore, store, withTiDbMigrationLock } from './store.ts';
@@ -2087,4 +2090,68 @@ test('A1-A3: Hindi ordinary OTP, cleanup blind spots, non-destructive hidden imp
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
+});
+
+
+test('final OTP: deny-by-default raw storage + digit stripping, any phrasing', () => {
+  // Any phrasing: derived-field digit stripping does not care about words.
+  for (const phrase of [
+    'कोड निम्नलिखित प्रकार से है 123456',
+    'आपका पिन है 1234',
+    'पिन 1234',
+    'Shop 1 2 3 4 5 6',
+    'Shop 123-456',
+    'Shop123456',
+    'Shop १२३४५६',
+    'verification number is 123456',
+  ]) {
+    assert.equal(hasStoredDigitSequence(phrase), true, phrase);
+    assert.ok(!/\d{4,}/.test(stripStoredDigitSequences(phrase)), phrase);
+    if (!phrase.startsWith('Shop')) assert.equal(hasOtpLeak(phrase), true, phrase);
+  }
+  assert.equal(hasStoredDigitSequence('whatever words here 987654 more words'), true);
+  assert.ok(!stripStoredDigitSequences('whatever words here 987654 more words').includes('987654'));
+  // Legit numeric contexts survive.
+  for (const legit of ['Paid Rs 123456 to Swiggy', 'Delivery to pincode 560001', 'verification fee 500', 'Rent on 2026-12-12', 'Fee 499.00']) {
+    assert.equal(hasOtpLeak(legit), false, legit);
+    assert.equal(hasStoredDigitSequence(legit), false, legit);
+  }
+
+  // Ingest never stores raw text/title or caller-supplied app/package identity.
+  store.reset();
+  const user = { user_id: 'SBFINAL1' } as never;
+  void user;
+  const created = processAndIngestNotification(
+    store, 'SBFINAL1', 'com.evil.otp123456', 'Bank कोड है 123456', 'OTP 123456',
+    'Rs 640 paid to Swiggy. आपका कोड निम्नलिखित प्रकार से है 123456. Do not share.',
+  );
+  assert.equal(created.status, 'created');
+  const row = store.notifications[store.notifications.length - 1];
+  assert.equal(row.raw_text, AUTO_TRACK_RAW_PLACEHOLDER);
+  assert.equal(row.title, null);
+  assert.equal(row.package_name, 'unknown');
+  assert.ok(!JSON.stringify(row).includes('123456'), JSON.stringify(row));
+  assert.ok(!JSON.stringify(store.expenses).includes('123456'));
+
+  // Cleanup scanner/scrubber: no false clean on any derived field.
+  const dirty = {
+    users: [{ id: 1, user_id: 'u1', name: 'Saurav 123456', email: null, phone: null, password_hash: 'x', profile_photo: null, created_at: new Date().toISOString() }],
+    expenses: [{ id: 1, user_id: 'u1', amount: 10, category: 'food 123456', description: 'Shop 987654', created_at: new Date().toISOString() }],
+    incomes: [], budgets: [], holdings: [], watchlist: [],
+    notifications: [{
+      id: 2, user_id: 'u1', package_name: 'com.evil.123456', app_name: 'Evil 123456',
+      source_kind: 'sms', title: 'Bank 123456', raw_text: 'Rs 500 debited code 123456', fingerprint: 'fp', utr_ref: null,
+      tx_type: 'expense', amount: 500, category: 'food 123456', counterparty: 'Shop 123456', status: 'created',
+      dedup_reason: 'Matched 123456', linked_tx_id: null, linked_capture_id: null, received_at: new Date().toISOString(),
+    }],
+  } as never;
+  const pre = scanOtpLeaksInExports(dirty);
+  assert.equal(pre.clean, false);
+  for (const field of ['name', 'category', 'description', 'stored_raw_text', 'title', 'counterparty', 'app_name', 'package_name', 'dedup_reason']) {
+    assert.ok(pre.findings.some((f) => f.field === field), field);
+  }
+  scrubOtpLeaksInStore(dirty);
+  assert.equal(scanOtpLeaksInExports(dirty).clean, true);
+  assert.ok(!JSON.stringify(dirty).includes('123456'));
+  assert.ok(!JSON.stringify(dirty).includes('987654'));
 });

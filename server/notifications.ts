@@ -98,32 +98,59 @@ const GENERIC_COUNTERPARTIES = new Set([
   '', 'upi', 'bank', 'transfer', 'upi transfer', 'merchant', 'unknown', 'payment', 'credit', 'debit',
 ]);
 
+export const AUTO_TRACK_RAW_PLACEHOLDER = '[Auto-Track text not stored]';
+
+const KNOWN_AUTO_TRACK_PACKAGES: Record<string, string> = {
+  ...UPI_APP_PACKAGES,
+  ...SMS_APP_PACKAGES,
+  ...BANK_APP_PACKAGES,
+};
+
+export function canonicalAutoTrackPackage(packageName: string | null | undefined): string {
+  const pkg = (packageName || '').trim();
+  return KNOWN_AUTO_TRACK_PACKAGES[pkg] ? pkg : 'unknown';
+}
+
+export function canonicalAutoTrackApp(
+  packageName: string | null | undefined,
+  sourceKind?: string | null,
+): string {
+  const pkg = (packageName || '').trim();
+  if (KNOWN_AUTO_TRACK_PACKAGES[pkg]) return KNOWN_AUTO_TRACK_PACKAGES[pkg];
+  if (sourceKind === 'sms') return 'Messages';
+  if (sourceKind === 'upi_app') return 'UPI App';
+  if (sourceKind === 'bank_app') return 'Bank Alert';
+  return 'Notification';
+}
+
 export function classifySource(packageName: string, appName: string, title: string, text: string): [string, string] {
   const pkg = (packageName || '').trim();
   const pkgLower = pkg.toLowerCase();
   const appClean = (appName || '').trim();
 
-  if (UPI_APP_PACKAGES[pkg]) return ['upi_app', appClean || UPI_APP_PACKAGES[pkg]];
-  if (SMS_APP_PACKAGES[pkg]) return ['sms', appClean || SMS_APP_PACKAGES[pkg]];
-  if (BANK_APP_PACKAGES[pkg]) return ['bank_app', appClean || BANK_APP_PACKAGES[pkg]];
+  // Deny-by-default: only allowlisted packages keep their identity, and the
+  // displayed app name is always our canonical label — never caller-supplied
+  // text, which could itself carry an OTP.
+  if (UPI_APP_PACKAGES[pkg]) return ['upi_app', UPI_APP_PACKAGES[pkg]];
+  if (SMS_APP_PACKAGES[pkg]) return ['sms', SMS_APP_PACKAGES[pkg]];
+  if (BANK_APP_PACKAGES[pkg]) return ['bank_app', BANK_APP_PACKAGES[pkg]];
 
   const hint = `${pkgLower} ${appClean.toLowerCase()}`.trim();
   if (['sms', 'messaging', 'mms', 'truecaller', 'messages'].some((k) => hint.includes(k))) {
-    return ['sms', appClean || 'SMS'];
+    return ['sms', 'Messages'];
   }
   if (UPI_KEYWORDS.some((k) => hint.includes(k))) {
-    return ['upi_app', appClean || 'UPI App'];
+    return ['upi_app', 'UPI App'];
   }
   if (BANK_KEYWORDS.some((k) => hint.includes(k))) {
-    return ['bank_app', appClean || 'Bank App'];
+    return ['bank_app', 'Bank Alert'];
   }
 
   const combined = `${title} ${text}`.toLowerCase();
   if (['a/c', 'acct', 'account', 'avl bal', 'imps', 'neft'].some((k) => combined.includes(k))) {
-    return ['bank_app', appClean || 'Bank Alert'];
+    return ['bank_app', 'Bank Alert'];
   }
-  const fallbackName = pkg ? pkg.split('.').pop() || 'Notification' : 'Notification';
-  return ['other', appClean || fallbackName[0].toUpperCase() + fallbackName.slice(1)];
+  return ['other', 'Notification'];
 }
 
 export function computeFingerprint(packageName: string, title: string, rawText: string): string {
@@ -202,6 +229,74 @@ export function normalizeOtpDigits(raw: string | null | undefined): string {
     const base = bases.find((b) => code >= b && code <= b + 9) ?? 48;
     return String(code - base);
   });
+}
+
+
+// ---------------------------------------------------------------------------
+// Deny-by-default digit stripping for derived/stored fields.
+//
+// Instead of chasing OTP phrasings ("code hai", "कोड निम्नलिखित है", ...),
+// any standalone 4+ digit sequence (Latin/Devanagari, spaced, hyphenated or
+// glued to letters) is removed from derived fields regardless of the words
+// around it. Only clearly legitimate numeric contexts are preserved: dates,
+// currency amounts, pincodes, fees, decimals, percentages, times and masked
+// tails (****1234). The amount itself lives in its own numeric field, so a
+// derived description/counterparty never needs a long digit sequence.
+// ---------------------------------------------------------------------------
+const PROTECTED_NUMERIC_PATTERNS: RegExp[] = [
+  /\*{2,}\d{4}\b/g,
+  /\b\d{4}[-/]\d{1,2}[-/]\d{1,2}\b/g,
+  /\b\d{1,2}[-/]\d{1,2}[-/]\d{2,4}\b/g,
+  /\b\d{1,2}\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\s+\d{4}\b/gi,
+  /\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\s+\d{1,2},?\s+\d{4}\b/gi,
+  /\b(?:pin\s*code|pincode|postal\s*code)\s*[:#-]?\s*\d{6}\b/gi,
+  /(?:₹|rs\.?|inr)\s*\d[\d,]*(?:\.\d{1,2})?/gi,
+  /\b\d[\d,]*(?:\.\d{1,2})?\s*(?:₹|rs\.?|inr)\b/gi,
+  /\b(?:verification\s+)?fee\s*(?:is|:|=)?\s*\d[\d,]*(?:\.\d{1,2})?/gi,
+  /\b\d+\.\d{2}\b/g,
+  /\b\d+(?:\.\d+)?%/g,
+  /\b\d{1,2}:\d{2}(?::\d{2})?\b/g,
+  /\b(?:order|invoice|booking|ticket)\s*#?\s*\d{4,9}\b/gi,
+  /^\s*(?:19|20)\d{2}\s*$/g,
+];
+
+function protectLegitNumerics(text: string): { text: string; restore: (t: string) => string } {
+  const saved: string[] = [];
+  let out = text;
+  for (const pat of PROTECTED_NUMERIC_PATTERNS) {
+    pat.lastIndex = 0;
+    out = out.replace(pat, (m) => {
+      saved.push(m);
+      return `\uE000${saved.length - 1}\uE001`;
+    });
+  }
+  return {
+    text: out,
+    restore: (t: string) => t.replace(/\uE000(\d+)\uE001/g, (_, i: string) => saved[Number(i)] ?? ''),
+  };
+}
+
+/** Remove standalone 4+ digit sequences (any script/spacing/gluing). */
+export function stripStoredDigitSequences(raw: string | null | undefined): string {
+  const normalized = normalizeOtpDigits(raw);
+  if (!normalized) return '';
+  const { text, restore } = protectLegitNumerics(normalized);
+  const stripped = text
+    .replace(/(?<![\d.,])\d(?:[ -]\d){3,}(?!\d)/g, ' ')
+    .replace(/(?<![\d.,])\d{2,4}(?:[ -]\d{2,4})+(?!\d)/g, ' ')
+    .replace(/\d{1,3}(?:,\d{2,3})+(?:\.\d+)?/g, ' ')
+    .replace(/\d{4,}/g, ' ');
+  return restore(stripped)
+    .replace(/\s+/g, ' ')
+    .replace(/\s+([,.;:!?])/g, '$1')
+    .trim();
+}
+
+/** True when a derived/stored field still carries a 4+ digit sequence. */
+export function hasStoredDigitSequence(raw: string | null | undefined): boolean {
+  const normalized = normalizeOtpDigits(raw).replace(/\s+/g, ' ').trim();
+  if (!normalized) return false;
+  return stripStoredDigitSequences(normalized) !== normalized;
 }
 
 // Digit patterns covering 3-9 digit compact OTPs, 9-digit OTPs, and spaced/hyphenated groups
@@ -299,9 +394,17 @@ export function hasOtpSignal(raw: string): boolean {
   );
 }
 
+const AUTH_KEYWORD_RE =
+  /(?<![A-Za-z])(?:otp|o[\s.-]*t[\s.-]*p|one[\s-]?time[\s-]?password|verification|auth(?:entication)?[\s-]?code|security[\s-]?code|passcode|mpin|tpin|m-pin|cvv|code|pin)(?![A-Za-z])|ओटीपी|पासकोड|सत्यापन|कोड|पिन/i;
+
 export function hasOtpLeak(raw: string | null | undefined): boolean {
   const s = normalizeOtpDigits(raw);
-  return hasOtpSignal(s) || REDACTED_MARKER_RE.test(s);
+  if (hasOtpSignal(s) || REDACTED_MARKER_RE.test(s)) return true;
+  // Phrasing-independent: an auth keyword anywhere near any 3+ digit
+  // sequence (legit pincode/fee/currency contexts removed first) is a leak,
+  // whatever filler words sit between them.
+  const { text } = protectLegitNumerics(s);
+  return AUTH_KEYWORD_RE.test(text) && /\d{3,}|\d(?:[ -]\d){2,}/.test(text);
 }
 
 const STRIP_KEYWORD_CLAUSE_RE = new RegExp(
@@ -332,7 +435,7 @@ const STRIP_SPACED_OTP_RE = new RegExp(SPACED_OTP_RE.source, 'g');
  */
 export function stripOtpAndSecurityClauses(raw: string): string {
   if (hasBareOtpOnly(raw)) return '';
-  return normalizeOtpDigits(raw)
+  const clauseStripped = normalizeOtpDigits(raw)
     .replace(HINDI_OTP_STRIP_RE, ' ')
     .replace(STRIP_KEYWORD_CLAUSE_RE, ' ')
     .replace(STRIP_USE_ENTER_RE, ' ')
@@ -340,9 +443,9 @@ export function stripOtpAndSecurityClauses(raw: string): string {
     .replace(STRIP_CODE_PIN_RE, ' ')
     .replace(STRIP_BARE_CONTEXT_RE, ' ')
     .replace(STRIP_SPACED_OTP_RE, ' ')
-    .replace(/\b(?:do\s+not|don'?t|never)\s+share\b[^.\n;]*/gi, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
+    .replace(/\b(?:do\s+not|don'?t|never)\s+share\b[^.\n;]*/gi, ' ');
+  // Deny-by-default: whatever phrasing survived, no 4+ digit sequence does.
+  return stripStoredDigitSequences(clauseStripped);
 }
 
 const KNOWN_MERCHANT_BANK_NAMES: Array<[RegExp, string]> = [
@@ -633,7 +736,7 @@ export function redactSensitiveNotificationText(raw: string): string {
     out = out.replace(new RegExp(`(?<![₹\\d.,])${OTP_DIGITS_4_TO_9}(?!\\d)`, 'g'), '[redacted]');
   }
 
-  return out
+  return stripStoredDigitSequences(out
     // Full card numbers, then masked card/account tails ("card XX1234", "a/c ending 1234")
     .replace(/\b(?:\d{4}[\s-]?){3}(\d{4})\b/g, '****-****-****-$1')
     .replace(
@@ -657,8 +760,7 @@ export function redactSensitiveNotificationText(raw: string): string {
     // UPI VPAs / emails keep only a masked local part
     .replace(/\b([A-Za-z0-9._-]{2})[A-Za-z0-9._-]*@([A-Za-z]{2,}[A-Za-z0-9]*)/g, '$1***@$2')
     // Indian mobile numbers
-    .replace(/(?:\+91[\s-]?)?\b[6-9]\d{4}[\s-]?\d{5}\b/g, '******$&'.slice(0, 6) + '****')
-    .slice(0, 600);
+    .replace(/(?:\+91[\s-]?)?\b[6-9]\d{4}[\s-]?\d{5}\b/g, '******$&'.slice(0, 6) + '****')).slice(0, 600);
 }
 
 export function redactNotificationTitle(title: string): string | null {
@@ -676,8 +778,9 @@ export function sanitizeStoredOtpText(raw: string | null | undefined, fallback =
     .replace(/\s+/g, ' ')
     .replace(/^[\s.,:;\-|/\\]+|[\s.,:;\-|/\\]+$/g, '')
     .trim();
-  if (!cleaned || hasOtpLeak(cleaned)) return fallback;
-  return cleaned;
+  const digitStripped = stripStoredDigitSequences(cleaned);
+  if (!digitStripped || hasOtpLeak(digitStripped) || hasStoredDigitSequence(digitStripped)) return fallback;
+  return digitStripped;
 }
 
 export interface OtpScrubReport {
@@ -718,7 +821,7 @@ export function scrubOtpLeaksInStore(
   let watchlistUpdated = 0;
 
   for (const u of db.users || []) {
-    if (u.name && hasOtpLeak(u.name)) {
+    if (u.name && (hasOtpLeak(u.name) || hasStoredDigitSequence(u.name))) {
       u.name = sanitizeStoredOtpText(u.name, 'User').slice(0, 100) || 'User';
       usersUpdated += 1;
     }
@@ -726,43 +829,27 @@ export function scrubOtpLeaksInStore(
 
   for (const n of db.notifications) {
     let changed = false;
-    if (n.app_name && hasOtpLeak(n.app_name)) {
-      n.app_name = sanitizeStoredOtpText(n.app_name, 'Notification').slice(0, 100) || 'Notification';
-      changed = true;
-    }
-    if (n.package_name && hasOtpLeak(n.package_name)) {
-      const cleanedPkg = sanitizeStoredOtpText(n.package_name, '')
-        .replace(/[^A-Za-z0-9._-]/g, '')
-        .slice(0, 150);
-      n.package_name = cleanedPkg && !hasOtpLeak(cleanedPkg) ? cleanedPkg : 'unknown';
-      changed = true;
-    }
-    const safeRaw =
-      n.status === 'ignored'
-        ? '[Redacted non-transaction alert]'
-        : redactSensitiveNotificationText(n.raw_text || '');
-    if (safeRaw !== n.raw_text) {
-      n.raw_text = safeRaw;
-      changed = true;
-    }
-    const safeTitle = n.title ? redactNotificationTitle(n.title) : null;
-    if (safeTitle !== n.title) {
-      n.title = safeTitle;
+    // Allowlist identity only; caller-supplied app/package text is dropped.
+    const canonicalPkg = canonicalAutoTrackPackage(n.package_name);
+    const canonicalApp = canonicalAutoTrackApp(n.package_name, n.source_kind);
+    if (n.package_name !== canonicalPkg) { n.package_name = canonicalPkg; changed = true; }
+    if (n.app_name !== canonicalApp) { n.app_name = canonicalApp; changed = true; }
+    // Raw notification text/title are never retained.
+    if (n.raw_text !== AUTO_TRACK_RAW_PLACEHOLDER) { n.raw_text = AUTO_TRACK_RAW_PLACEHOLDER; changed = true; }
+    if (n.title !== null) { n.title = null; changed = true; }
+    if (n.dedup_reason && (hasOtpLeak(n.dedup_reason) || hasStoredDigitSequence(n.dedup_reason))) {
+      n.dedup_reason = sanitizeStoredOtpText(n.dedup_reason, 'Deduplicated alert').slice(0, 255);
       changed = true;
     }
     if (n.counterparty) {
       const safeCp = sanitizeStoredOtpText(n.counterparty, n.app_name || 'Bank Alert').slice(0, 150);
-      if (safeCp !== n.counterparty) {
-        n.counterparty = safeCp;
-        changed = true;
-      }
+      if (safeCp !== n.counterparty) { n.counterparty = safeCp; changed = true; }
     }
-    if (n.category && hasOtpLeak(n.category)) {
-      const safeCat = n.tx_type === 'income' ? 'Other' : 'other';
-      if (safeCat !== n.category) {
-        n.category = safeCat;
-        changed = true;
-      }
+    if (n.category && (hasOtpLeak(n.category) || hasStoredDigitSequence(n.category))) {
+      const safeCat = hasOtpLeak(n.category)
+        ? (n.tx_type === 'income' ? 'Other' : 'other')
+        : sanitizeStoredOtpText(n.category, n.tx_type === 'income' ? 'Other' : 'other').slice(0, 100);
+      if (safeCat !== n.category) { n.category = safeCat; changed = true; }
     }
     if (changed) notificationsUpdated += 1;
   }
@@ -770,13 +857,13 @@ export function scrubOtpLeaksInStore(
   const autoSuffixRe = /(\s*\(via [^)]+\)(?:\s*\[Auto\])?)$/i;
   for (const exp of db.expenses) {
     let expChanged = false;
-    if (exp.category && hasOtpLeak(exp.category)) {
-      exp.category = 'other';
+    if (exp.category && (hasOtpLeak(exp.category) || hasStoredDigitSequence(exp.category))) {
+      exp.category = hasOtpLeak(exp.category) ? 'other' : sanitizeStoredOtpText(exp.category, 'other').slice(0, 100);
       expChanged = true;
       expenseCategoriesUpdated += 1;
     }
     const desc = exp.description || '';
-    if (desc && hasOtpLeak(desc)) {
+    if (desc && (hasOtpLeak(desc) || hasStoredDigitSequence(desc))) {
       const suffixMatch = desc.match(autoSuffixRe);
       const suffix = suffixMatch ? suffixMatch[1] : '';
       const head = suffix ? desc.slice(0, desc.length - suffix.length) : desc;
@@ -794,11 +881,11 @@ export function scrubOtpLeaksInStore(
 
   for (const inc of db.incomes) {
     let changed = false;
-    if (inc.source && hasOtpLeak(inc.source)) {
-      inc.source = 'Other';
+    if (inc.source && (hasOtpLeak(inc.source) || hasStoredDigitSequence(inc.source))) {
+      inc.source = hasOtpLeak(inc.source) ? 'Other' : sanitizeStoredOtpText(inc.source, 'Other').slice(0, 100);
       changed = true;
     }
-    if (inc.note && hasOtpLeak(inc.note)) {
+    if (inc.note && (hasOtpLeak(inc.note) || hasStoredDigitSequence(inc.note))) {
       inc.note = sanitizeStoredOtpText(inc.note, 'Auto-tracked payment').slice(0, 255);
       changed = true;
     }
@@ -810,9 +897,16 @@ export function scrubOtpLeaksInStore(
     if (Array.isArray(b.custom_categories)) {
       const nextCustom: string[] = [];
       for (const cat of b.custom_categories) {
-        if (hasOtpLeak(cat)) {
+        if (hasOtpLeak(cat) || hasStoredDigitSequence(cat)) {
           changed = true;
           budgetCategoriesCleaned += 1;
+          continue;
+        }
+        if (hasStoredDigitSequence(cat)) {
+          const cleaned = sanitizeStoredOtpText(cat, '');
+          changed = true;
+          budgetCategoriesCleaned += 1;
+          if (cleaned && !nextCustom.includes(cleaned)) nextCustom.push(cleaned.slice(0, 100));
           continue;
         }
         nextCustom.push(cat);
@@ -825,7 +919,13 @@ export function scrubOtpLeaksInStore(
     if (b.category_limits && typeof b.category_limits === 'object') {
       const nextLimits: Record<string, number | null> = { ...b.category_limits };
       for (const [key, val] of Object.entries(b.category_limits)) {
-        if (hasOtpLeak(key)) {
+        if (!hasOtpLeak(key) && hasStoredDigitSequence(key)) {
+          const cleaned = sanitizeStoredOtpText(key, 'other').slice(0, 100) || 'other';
+          delete nextLimits[key];
+          if (nextLimits[cleaned] === undefined) nextLimits[cleaned] = val;
+          changed = true;
+          budgetLimitsCleaned += 1;
+        } else if (hasOtpLeak(key) || hasStoredDigitSequence(key)) {
           if (val !== null && val !== undefined && nextLimits.other === undefined) {
             nextLimits.other = val;
           }
@@ -847,14 +947,14 @@ export function scrubOtpLeaksInStore(
 
   for (const h of db.holdings || []) {
     let changed = false;
-    if (h.asset_symbol && hasOtpLeak(h.asset_symbol)) {
+    if (h.asset_symbol && (hasOtpLeak(h.asset_symbol) || hasStoredDigitSequence(h.asset_symbol))) {
       const cleanedSym = sanitizeStoredOtpText(h.asset_symbol, 'ASSET')
         .replace(/[^A-Za-z0-9._-]/g, '')
         .slice(0, 30);
       h.asset_symbol = cleanedSym && !hasOtpLeak(cleanedSym) ? cleanedSym : 'ASSET';
       changed = true;
     }
-    if (h.asset_name && hasOtpLeak(h.asset_name)) {
+    if (h.asset_name && (hasOtpLeak(h.asset_name) || hasStoredDigitSequence(h.asset_name))) {
       const safeFallback = h.asset_symbol && !hasOtpLeak(h.asset_symbol) ? h.asset_symbol : 'Asset';
       h.asset_name = sanitizeStoredOtpText(h.asset_name, safeFallback).slice(0, 150);
       changed = true;
@@ -863,14 +963,14 @@ export function scrubOtpLeaksInStore(
   }
   for (const w of db.watchlist || []) {
     let changed = false;
-    if (w.asset_symbol && hasOtpLeak(w.asset_symbol)) {
+    if (w.asset_symbol && (hasOtpLeak(w.asset_symbol) || hasStoredDigitSequence(w.asset_symbol))) {
       const cleanedSym = sanitizeStoredOtpText(w.asset_symbol, '')
         .replace(/[^A-Za-z0-9._-]/g, '')
         .slice(0, 30);
       w.asset_symbol = cleanedSym && !hasOtpLeak(cleanedSym) ? cleanedSym : null;
       changed = true;
     }
-    if (w.asset_name && hasOtpLeak(w.asset_name)) {
+    if (w.asset_name && (hasOtpLeak(w.asset_name) || hasStoredDigitSequence(w.asset_name))) {
       const safeFallback = w.asset_symbol && !hasOtpLeak(w.asset_symbol) ? w.asset_symbol : 'Asset';
       w.asset_name = sanitizeStoredOtpText(w.asset_name, safeFallback).slice(0, 100);
       changed = true;
@@ -910,28 +1010,28 @@ export function scanOtpLeaksInExports(
   const findings: ExportOtpFinding[] = [];
 
   for (const u of snap.users || []) {
-    if (hasOtpLeak(u.name)) findings.push({ table: 'users', field: 'name', id: String(u.id) });
+    if (hasOtpLeak(u.name) || hasStoredDigitSequence(u.name)) findings.push({ table: 'users', field: 'name', id: String(u.id) });
   }
   for (const exp of snap.expenses) {
     const id = String(exp.id);
-    if (hasOtpLeak(exp.category)) findings.push({ table: 'expenses', field: 'category', id });
-    if (hasOtpLeak(exp.description)) findings.push({ table: 'expenses', field: 'description', id });
+    if (hasOtpLeak(exp.category) || hasStoredDigitSequence(exp.category)) findings.push({ table: 'expenses', field: 'category', id });
+    if (hasOtpLeak(exp.description) || hasStoredDigitSequence(exp.description)) findings.push({ table: 'expenses', field: 'description', id });
   }
   for (const inc of snap.incomes) {
     const id = String(inc.id);
-    if (hasOtpLeak(inc.source)) findings.push({ table: 'incomes', field: 'source', id });
-    if (hasOtpLeak(inc.note)) findings.push({ table: 'incomes', field: 'note', id });
+    if (hasOtpLeak(inc.source) || hasStoredDigitSequence(inc.source)) findings.push({ table: 'incomes', field: 'source', id });
+    if (hasOtpLeak(inc.note) || hasStoredDigitSequence(inc.note)) findings.push({ table: 'incomes', field: 'note', id });
   }
   for (const b of snap.budgets) {
     const id = String(b.id);
     for (const cat of b.custom_categories || []) {
-      if (hasOtpLeak(cat)) {
+      if (hasOtpLeak(cat) || hasStoredDigitSequence(cat)) {
         findings.push({ table: 'budgets', field: 'custom_categories', id });
         break;
       }
     }
     for (const key of Object.keys(b.category_limits || {})) {
-      if (hasOtpLeak(key)) {
+      if (hasOtpLeak(key) || hasStoredDigitSequence(key)) {
         findings.push({ table: 'budgets', field: 'category_limits', id });
         break;
       }
@@ -939,44 +1039,42 @@ export function scanOtpLeaksInExports(
   }
   for (const n of snap.notifications) {
     const id = String(n.id);
-    const exportedRaw = n.status === 'ignored' ? '[Redacted non-transaction alert]' : redactSensitiveNotificationText(n.raw_text || '');
-    if (hasUnredactedOtpInRaw(exportedRaw)) {
-      findings.push({ table: 'notifications', field: 'raw_text', id });
-    }
-    if (hasUnredactedOtpInRaw(n.raw_text || '')) {
+    // Any retained raw text/title is a finding: neither is stored any more.
+    if (n.raw_text && n.raw_text !== AUTO_TRACK_RAW_PLACEHOLDER) {
       findings.push({ table: 'notifications', field: 'stored_raw_text', id });
     }
-    if (hasOtpLeak(n.title) && hasUnredactedOtpInRaw(n.title || '')) {
-      findings.push({ table: 'notifications', field: 'title', id });
-    }
-    if (hasOtpLeak(n.counterparty)) {
+    if (n.title) findings.push({ table: 'notifications', field: 'title', id });
+    if (hasOtpLeak(n.counterparty) || hasStoredDigitSequence(n.counterparty)) {
       findings.push({ table: 'notifications', field: 'counterparty', id });
     }
-    if (hasOtpLeak(n.category)) {
+    if (hasOtpLeak(n.category) || hasStoredDigitSequence(n.category)) {
       findings.push({ table: 'notifications', field: 'category', id });
     }
-    if (hasOtpLeak(n.app_name)) {
+    if (n.app_name !== canonicalAutoTrackApp(n.package_name, n.source_kind)) {
       findings.push({ table: 'notifications', field: 'app_name', id });
     }
-    if (hasOtpLeak(n.package_name)) {
+    if (n.package_name !== canonicalAutoTrackPackage(n.package_name)) {
       findings.push({ table: 'notifications', field: 'package_name', id });
+    }
+    if (hasOtpLeak(n.dedup_reason) || hasStoredDigitSequence(n.dedup_reason)) {
+      findings.push({ table: 'notifications', field: 'dedup_reason', id });
     }
   }
   for (const h of snap.holdings) {
     const id = String(h.id);
-    if (hasOtpLeak(h.asset_name)) {
+    if (hasOtpLeak(h.asset_name) || hasStoredDigitSequence(h.asset_name)) {
       findings.push({ table: 'holdings', field: 'asset_name', id });
     }
-    if (hasOtpLeak(h.asset_symbol)) {
+    if (hasOtpLeak(h.asset_symbol) || hasStoredDigitSequence(h.asset_symbol)) {
       findings.push({ table: 'holdings', field: 'asset_symbol', id });
     }
   }
   for (const w of snap.watchlist) {
     const id = String(w.id);
-    if (hasOtpLeak(w.asset_name)) {
+    if (hasOtpLeak(w.asset_name) || hasStoredDigitSequence(w.asset_name)) {
       findings.push({ table: 'watchlist', field: 'asset_name', id });
     }
-    if (hasOtpLeak(w.asset_symbol)) {
+    if (hasOtpLeak(w.asset_symbol) || hasStoredDigitSequence(w.asset_symbol)) {
       findings.push({ table: 'watchlist', field: 'asset_symbol', id });
     }
   }
@@ -1053,8 +1151,10 @@ export function processAndIngestNotification(
     }
   }
   const parsed = parseNotificationPayload(packageName, appName, title, rawText);
-  const redactedRaw = redactSensitiveNotificationText(rawText);
-  const redactedTitle = redactNotificationTitle(title);
+  // Deny-by-default storage: raw notification text and title are used only
+  // in-memory for parsing and are never persisted or returned.
+  const storedPackage = canonicalAutoTrackPackage(packageName);
+  const safeCategory = parsed.category ? sanitizeStoredOtpText(parsed.category, 'other').slice(0, 100) : parsed.category;
   const nowIso = new Date(safeEventMs).toISOString();
 
   const userNotifications = db.notifications
@@ -1099,11 +1199,11 @@ export function processAndIngestNotification(
     const capture: CapturedNotificationRecord = {
       id: db.nextId('notification'),
       user_id: userId,
-      package_name: (packageName || 'unknown').slice(0, 150),
+      package_name: storedPackage,
       app_name: parsed.app_name.slice(0, 100),
       source_kind: parsed.source_kind.slice(0, 30),
       title: null,
-      raw_text: '[Redacted non-transaction alert]',
+      raw_text: AUTO_TRACK_RAW_PLACEHOLDER,
       fingerprint: parsed.fingerprint,
       utr_ref: null,
       tx_type: 'ignored',
@@ -1155,7 +1255,7 @@ export function processAndIngestNotification(
         continue;
       }
       const crossChannel =
-        prev.source_kind !== parsed.source_kind || prev.package_name !== (packageName || 'unknown');
+        prev.source_kind !== parsed.source_kind || prev.package_name !== storedPackage;
       if (crossChannel) {
         matchedPrimary = prev;
         dedupReason = `Merged dual notification (${prev.app_name} + ${parsed.app_name})`;
@@ -1181,21 +1281,22 @@ export function processAndIngestNotification(
         },
       };
     }
+    dedupReason = dedupReason ? sanitizeStoredOtpText(dedupReason, 'Deduplicated alert').slice(0, 255) : dedupReason;
     enrichExistingTransaction(db, matchedPrimary, parsed.counterparty, parsed.app_name);
     const dedupLog: CapturedNotificationRecord = {
       id: db.nextId('notification'),
       user_id: userId,
-      package_name: (packageName || 'unknown').slice(0, 150),
+      package_name: storedPackage,
       app_name: parsed.app_name.slice(0, 100),
       source_kind: parsed.source_kind.slice(0, 30),
-      title: redactedTitle,
-      raw_text: redactedRaw,
+      title: null,
+      raw_text: AUTO_TRACK_RAW_PLACEHOLDER,
       fingerprint: parsed.fingerprint,
       utr_ref: parsed.utr_ref,
       tx_type: parsed.tx_type,
       amount: parsed.amount,
-      category: parsed.category,
-      counterparty: parsed.counterparty,
+      category: safeCategory,
+      counterparty: sanitizeStoredOtpText(parsed.counterparty, parsed.app_name).slice(0, 150),
       status: 'deduplicated',
       dedup_reason: dedupReason,
       linked_tx_id: matchedPrimary.linked_tx_id,
@@ -1268,7 +1369,7 @@ export function processAndIngestNotification(
       id: db.nextId('income'),
       user_id: userId,
       amount: amt,
-      source: parsed.category.slice(0, 100),
+      source: (safeCategory || 'Other').slice(0, 100),
       note: `Auto-tracked via ${parsed.app_name}`.slice(0, 255),
       created_at: nowIso,
     };
@@ -1295,7 +1396,7 @@ export function processAndIngestNotification(
       id: db.nextId('expense'),
       user_id: userId,
       amount: amt,
-      category: parsed.category.slice(0, 100),
+      category: (safeCategory || 'other').slice(0, 100),
       description: desc,
       created_at: nowIso,
     };
@@ -1309,16 +1410,16 @@ export function processAndIngestNotification(
   const capture: CapturedNotificationRecord = {
     id: db.nextId('notification'),
     user_id: userId,
-    package_name: (packageName || 'unknown').slice(0, 150),
+    package_name: storedPackage,
     app_name: parsed.app_name.slice(0, 100),
     source_kind: parsed.source_kind.slice(0, 30),
-    title: redactedTitle,
-    raw_text: redactedRaw,
+    title: null,
+    raw_text: AUTO_TRACK_RAW_PLACEHOLDER,
     fingerprint: parsed.fingerprint,
     utr_ref: parsed.utr_ref,
     tx_type: parsed.tx_type,
     amount: amt,
-    category: parsed.category,
+    category: safeCategory,
     counterparty: cp.slice(0, 150),
     status: 'created',
     dedup_reason: null,

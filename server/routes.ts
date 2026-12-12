@@ -60,9 +60,10 @@ import {
   hasOtpLeak,
   maskUtrForDisplay,
   processAndIngestNotification,
-  redactNotificationTitle,
-  redactSensitiveNotificationText,
   sanitizeStoredOtpText,
+  canonicalAutoTrackPackage,
+  canonicalAutoTrackApp,
+  AUTO_TRACK_RAW_PLACEHOLDER,
 } from './notifications.ts';
 
 const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
@@ -1394,18 +1395,18 @@ export function createApiRouter(): Router {
             .filter((n) => n.user_id === userId)
             .map((n) => ({
               id: n.id,
-              package_name: n.package_name,
-              app_name: n.app_name,
+              package_name: canonicalAutoTrackPackage(n.package_name),
+              app_name: canonicalAutoTrackApp(n.package_name, n.source_kind),
               source_kind: n.source_kind,
-              title: redactNotificationTitle(n.title || ''),
-              raw_text: hideBalances ? '[hidden]' : redactSensitiveNotificationText(n.raw_text || ''),
+              title: null,
+              raw_text: hideBalances ? '[hidden]' : AUTO_TRACK_RAW_PLACEHOLDER,
               utr_ref: maskUtrForDisplay(n.utr_ref),
               tx_type: n.tx_type,
               amount: hideBalances ? null : n.amount,
-              category: n.category,
-              counterparty: n.counterparty,
+              category: n.category ? sanitizeStoredOtpText(n.category, n.category) : n.category,
+              counterparty: n.counterparty ? sanitizeStoredOtpText(n.counterparty, canonicalAutoTrackApp(n.package_name, n.source_kind)) : n.counterparty,
               status: n.status,
-              dedup_reason: n.dedup_reason,
+              dedup_reason: n.dedup_reason ? sanitizeStoredOtpText(n.dedup_reason, 'Deduplicated alert') : n.dedup_reason,
               linked_tx_id: n.linked_tx_id,
               received_at: n.received_at,
             }))
@@ -3484,13 +3485,11 @@ export function createApiRouter(): Router {
       const exists = linkedExists(row);
       return {
         id: row.id,
-        package_name: row.package_name,
-        app_name: row.app_name,
+        package_name: canonicalAutoTrackPackage(row.package_name),
+        app_name: canonicalAutoTrackApp(row.package_name, row.source_kind),
         source_kind: row.source_kind,
-        title: hideBalances ? null : redactNotificationTitle(row.title || ''),
-        raw_text: hideBalances
-          ? '[hidden]'
-          : redactSensitiveNotificationText(row.raw_text || ''),
+        title: null,
+        raw_text: hideBalances ? '[hidden]' : AUTO_TRACK_RAW_PLACEHOLDER,
         utr_ref: maskUtrForDisplay(row.utr_ref),
         tx_type: row.tx_type,
         amount: hideBalances ? null : row.amount,
@@ -3505,7 +3504,7 @@ export function createApiRouter(): Router {
             : sanitizeStoredOtpText(row.counterparty, row.app_name)
           : null,
         status: row.status,
-        dedup_reason: row.dedup_reason,
+        dedup_reason: row.dedup_reason ? sanitizeStoredOtpText(row.dedup_reason, 'Deduplicated alert') : row.dedup_reason,
         linked_tx_id: row.linked_tx_id,
         linked_tx_exists: exists,
         reconciled: row.status !== 'created' ? null : exists === true,
