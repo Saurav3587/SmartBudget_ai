@@ -5,7 +5,6 @@ import {
   authFetch,
   clearAutoTrackToken,
   fetchScopedAutoTrackToken,
-  getAccessToken,
   getAutoTrackToken,
   getAutoTrackTokenExpiresAtMs,
 } from '../services/authSession';
@@ -179,14 +178,24 @@ export const AutoTrackModal: React.FC<AutoTrackModalProps> = ({
     if (toggling) return;
     setToggling(true);
     const next = !enabled;
-    setEnabled(next);
-    setAutoTrackEnabledPref(next);
     if (androidNative) {
       if (next) {
-        const token = (await fetchScopedAutoTrackToken()) || getAccessToken() || '';
+        const token = await fetchScopedAutoTrackToken();
+        if (!token) {
+          setEnabled(false);
+          setAutoTrackEnabledPref(false);
+          await clearNativeAutoTrack();
+          onShowToast('Could not mint scoped Auto-Track token. Please try again.');
+          setToggling(false);
+          return;
+        }
+        setEnabled(true);
+        setAutoTrackEnabledPref(true);
         const updated = await syncNativeAutoTrack(true, token, undefined, getAutoTrackTokenExpiresAtMs() ?? undefined);
         if (updated) setNativeStatus(updated);
       } else {
+        setEnabled(false);
+        setAutoTrackEnabledPref(false);
         const atToken = getAutoTrackToken();
         clearAutoTrackToken();
         await authFetch('/api/auth/autotrack-token', {
@@ -197,6 +206,9 @@ export const AutoTrackModal: React.FC<AutoTrackModalProps> = ({
         const updated = await syncNativeAutoTrack(false, '');
         if (updated) setNativeStatus(updated);
       }
+    } else {
+      setEnabled(next);
+      setAutoTrackEnabledPref(next);
     }
     onShowToast(next ? 'Auto-Track enabled' : 'Auto-Track paused');
     setToggling(false);
@@ -303,14 +315,24 @@ export const AutoTrackModal: React.FC<AutoTrackModalProps> = ({
     const saved = setSavedServerUrl(cleaned);
     setServerUrlInput(saved);
     if (androidNative) {
-      const token = enabled ? (await fetchScopedAutoTrackToken()) || getAccessToken() || '' : '';
-      const st = await syncNativeAutoTrack(
-        enabled,
-        token,
-        saved,
-        enabled ? (getAutoTrackTokenExpiresAtMs() ?? undefined) : undefined,
-      );
-      if (st) setNativeStatus(st);
+      if (enabled) {
+        const token = await fetchScopedAutoTrackToken();
+        if (!token) {
+          await clearNativeAutoTrack();
+          onShowToast('Trusted server URL updated, but scoped Auto-Track token could not be minted. Re-enable Auto-Track to sync.');
+          return;
+        }
+        const st = await syncNativeAutoTrack(
+          true,
+          token,
+          saved,
+          getAutoTrackTokenExpiresAtMs() ?? undefined,
+        );
+        if (st) setNativeStatus(st);
+      } else {
+        const st = await syncNativeAutoTrack(false, '', saved);
+        if (st) setNativeStatus(st);
+      }
     }
     onShowToast('Trusted server URL updated');
   };

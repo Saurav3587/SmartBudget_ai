@@ -15,13 +15,28 @@ export interface UserRecord {
   phone: string | null;
   email_verified?: boolean;
   pending_email?: string | null;
+  pending_email_expires_at?: string | null;
+  phone_verified?: boolean;
+  pending_phone?: string | null;
+  pending_phone_expires_at?: string | null;
   password_hash: string;
   profile_photo: string | null;
   token_version?: number;
   refresh_sessions?: unknown[];
   refresh_used_jtis?: unknown[];
   revoked_access_jtis?: unknown[];
-  active_autotrack_jti?: { jti_hash: string; expires_at: string } | null;
+  active_autotrack_jti?: {
+    jti_hash: string;
+    expires_at: string;
+    family?: string | null;
+    access_jti_hash?: string | null;
+  } | null;
+  active_autotrack_jtis?: Array<{
+    jti_hash: string;
+    expires_at: string;
+    family?: string | null;
+    access_jti_hash?: string | null;
+  }>;
   otp_budget?: unknown;
   ai_usage?: unknown;
   created_at: string;
@@ -321,6 +336,8 @@ export function toPublicUser(user: UserRecord, opts: { includePhoto?: boolean } 
     phone: user.phone,
     email_verified: Boolean(user.email_verified),
     pending_email: user.pending_email ?? null,
+    phone_verified: Boolean(user.phone_verified),
+    pending_phone: user.pending_phone ?? null,
     has_profile_photo: Boolean(user.profile_photo),
     ...(opts.includePhoto ? { profile_photo: user.profile_photo } : {}),
     created_at: user.created_at,
@@ -777,6 +794,11 @@ function authStateOf(u: UserRecord): Record<string, unknown> {
     refresh_used_jtis: u.refresh_used_jtis ?? [],
     revoked_access_jtis: u.revoked_access_jtis ?? [],
     active_autotrack_jti: u.active_autotrack_jti ?? null,
+    active_autotrack_jtis: u.active_autotrack_jtis ?? [],
+    pending_email_expires_at: u.pending_email_expires_at ?? null,
+    phone_verified: Boolean(u.phone_verified),
+    pending_phone: u.pending_phone ?? null,
+    pending_phone_expires_at: u.pending_phone_expires_at ?? null,
     otp_budget: u.otp_budget ?? {},
     ai_usage: u.ai_usage ?? {},
   };
@@ -870,19 +892,35 @@ function recordSnapshotHashes(
 function parseAuthState(raw: unknown): Partial<UserRecord> {
   try {
     const o = typeof raw === 'string' && raw ? JSON.parse(raw) : {};
+    const parseAutoTrackRec = (rec: unknown) => {
+      if (!rec || typeof rec !== 'object') return null;
+      const r = rec as Record<string, unknown>;
+      if (typeof r.jti_hash !== 'string' || !r.jti_hash) return null;
+      return {
+        jti_hash: String(r.jti_hash),
+        expires_at: String(r.expires_at || ''),
+        family: typeof r.family === 'string' ? r.family : null,
+        access_jti_hash: typeof r.access_jti_hash === 'string' ? r.access_jti_hash : null,
+      };
+    };
+    const legacySingle = parseAutoTrackRec(o.active_autotrack_jti);
+    const parsedList = Array.isArray(o.active_autotrack_jtis)
+      ? (o.active_autotrack_jtis as unknown[])
+          .map(parseAutoTrackRec)
+          .filter((v): v is NonNullable<ReturnType<typeof parseAutoTrackRec>> => v !== null)
+      : legacySingle
+        ? [legacySingle]
+        : [];
     return {
       refresh_sessions: Array.isArray(o.refresh_sessions) ? o.refresh_sessions : [],
       refresh_used_jtis: Array.isArray(o.refresh_used_jtis) ? o.refresh_used_jtis : [],
       revoked_access_jtis: Array.isArray(o.revoked_access_jtis) ? o.revoked_access_jtis : [],
-      active_autotrack_jti:
-        o.active_autotrack_jti &&
-        typeof o.active_autotrack_jti === 'object' &&
-        typeof o.active_autotrack_jti.jti_hash === 'string'
-          ? {
-              jti_hash: String(o.active_autotrack_jti.jti_hash),
-              expires_at: String(o.active_autotrack_jti.expires_at || ''),
-            }
-          : null,
+      active_autotrack_jti: legacySingle,
+      active_autotrack_jtis: parsedList,
+      pending_email_expires_at: typeof o.pending_email_expires_at === 'string' ? o.pending_email_expires_at : null,
+      phone_verified: Boolean(o.phone_verified),
+      pending_phone: typeof o.pending_phone === 'string' ? o.pending_phone : null,
+      pending_phone_expires_at: typeof o.pending_phone_expires_at === 'string' ? o.pending_phone_expires_at : null,
       otp_budget: o.otp_budget && typeof o.otp_budget === 'object' ? o.otp_budget : {},
       ai_usage: o.ai_usage && typeof o.ai_usage === 'object' ? o.ai_usage : {},
     };

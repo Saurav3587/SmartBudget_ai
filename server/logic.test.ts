@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
+import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import {
   createAccessToken,
@@ -392,12 +393,28 @@ test('express server enforces hardened auth, HttpOnly refresh cookies, OTP race 
     assert.equal(expList.headers.get('x-total-count'), '1');
     assert.equal(expList.headers.get('x-has-more'), 'false');
 
-    // Email verification flow (#2)
-    const reqVerify = await fetch(`${base}/api/auth/verify-contact/request`, {
+    // Email verification flow (#2): fails closed 503 when Brevo is unconfigured, succeeds 200 when configured
+    const reqVerifyUnconfigured = await fetch(`${base}/api/auth/verify-contact/request`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${token}` },
     });
-    assert.equal(reqVerify.status, 200);
+    assert.equal(reqVerifyUnconfigured.status, 503);
+    const prevKey = process.env.BREVO_API_KEY;
+    const prevSender = process.env.BREVO_SENDER_EMAIL;
+    process.env.BREVO_API_KEY = 'test-key-present';
+    process.env.BREVO_SENDER_EMAIL = 'noreply@example.com';
+    try {
+      const reqVerify = await fetch(`${base}/api/auth/verify-contact/request`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      assert.equal(reqVerify.status, 200);
+    } finally {
+      if (prevKey === undefined) delete process.env.BREVO_API_KEY;
+      else process.env.BREVO_API_KEY = prevKey;
+      if (prevSender === undefined) delete process.env.BREVO_SENDER_EMAIL;
+      else process.env.BREVO_SENDER_EMAIL = prevSender;
+    }
     // Inject a known verification OTP for confirmation check
     const userId = store.users.find((u) => u.email === 'e2e@example.com')!.user_id;
     store.emailVerificationOtps.push({
@@ -802,7 +819,7 @@ test('CSV export gate matches email verification + no-store, single active Auto-
     assert.equal(jsonOk.status, 200);
     assert.equal(jsonOk.headers.get('cache-control'), 'no-store');
 
-    // 2. Single active Auto-Track JTI: minting B immediately invalidates A; DELETE / logout clears active record
+    // 2. Multi-device Auto-Track JTIs: minting on device B keeps device A active; per-device DELETE revokes only that token
     const mintA = await fetch(`${base}/api/auth/autotrack-token`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${token}` },
@@ -817,15 +834,30 @@ test('CSV export gate matches email verification + no-store, single active Auto-
     assert.equal(mintB.status, 200);
     const tokenB = ((await mintB.json()) as { autotrack_token: string }).autotrack_token;
 
-    // Old token A must be rejected immediately with 401
+    // Device A stays active after Device B mints its own token
     const useA = await fetch(`${base}/api/notifications/ingest`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tokenA}` },
       body: JSON.stringify({ app_name: 'GPay', text: 'Rs. 120 paid to Tea Stall', timestamp_ms: Date.now() }),
     });
-    assert.equal(useA.status, 401);
+    assert.equal(useA.status, 200);
 
-    // Token B works cleanly and safely strips OTP patterns from counterparty & description
+    // Revoking token A explicitly leaves token B active (and DELETE sets Cache-Control: no-store)
+    const delA = await fetch(`${base}/api/auth/autotrack-token`, {
+      method: 'DELETE',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ autotrack_token: tokenA }),
+    });
+    assert.equal(delA.status, 200);
+    assert.equal(delA.headers.get('cache-control'), 'no-store');
+    const useAAfterDel = await fetch(`${base}/api/notifications/ingest`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tokenA}` },
+      body: JSON.stringify({ app_name: 'GPay', text: 'Rs. 130 paid to Tea Stall', timestamp_ms: Date.now() }),
+    });
+    assert.equal(useAAfterDel.status, 401);
+
+    // Token B still works cleanly and safely strips OTP patterns from counterparty & description
     const useB = await fetch(`${base}/api/notifications/ingest`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tokenB}` },
@@ -1002,15 +1034,24 @@ test('CSV export gate matches email verification + no-store, single active Auto-
         'utf8',
       );
       const beforeText = fs.readFileSync(dryFile, 'utf8');
-      const dryOut = execFileSync(
-        process.execPath,
-        [path.resolve('node_modules/tsx/dist/cli.mjs'), 'server/cleanup-otp-leaks.ts', '--dry-run'],
-        {
-          cwd: process.cwd(),
-          env: { ...process.env, KUBERIX_PERSIST: '1', KUBERIX_DATA_FILE: dryFile, DATABASE_URL: '' },
-          encoding: 'utf8',
-        },
-      );
+      let dryOut = '';
+      let dryExit = 0;
+      try {
+        dryOut = execFileSync(
+          process.execPath,
+          [path.resolve('node_modules/tsx/dist/cli.mjs'), 'server/cleanup-otp-leaks.ts', '--dry-run'],
+          {
+            cwd: process.cwd(),
+            env: { ...process.env, KUBERIX_PERSIST: '1', KUBERIX_DATA_FILE: dryFile, DATABASE_URL: '' },
+            encoding: 'utf8',
+          },
+        );
+      } catch (err) {
+        const e = err as { status?: number; stdout?: string };
+        dryExit = e.status ?? 1;
+        dryOut = String(e.stdout || '');
+      }
+      assert.equal(dryExit, 2);
       assert.match(dryOut, /DRY RUN \(zero writes made\): would update .*\(categories=1, descriptions=1\).*\(custom_categories=1, category_limits=1\)/);
       assert.equal(fs.readFileSync(dryFile, 'utf8'), beforeText);
     } finally {
@@ -1120,3 +1161,487 @@ test('CSV export gate matches email verification + no-store, single active Auto-
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 });
+
+test('cleanup CLI typo guard, asset_symbol scrub, dry-run exit codes, and 0600 backup safety', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kuberix-cleanup-hardening-'));
+  const tsxCli = path.resolve('node_modules/tsx/dist/cli.mjs');
+  const runCli = (args: string[], storeFile: string) => {
+    try {
+      const stdout = execFileSync(process.execPath, [tsxCli, 'server/cleanup-otp-leaks.ts', ...args], {
+        cwd: process.cwd(),
+        env: { ...process.env, KUBERIX_PERSIST: '1', KUBERIX_DATA_FILE: storeFile, DATABASE_URL: '' },
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      return { status: 0, stdout, stderr: '' };
+    } catch (err) {
+      const e = err as { status?: number; stdout?: string; stderr?: string };
+      return { status: e.status ?? 1, stdout: String(e.stdout || ''), stderr: String(e.stderr || '') };
+    }
+  };
+
+  try {
+    const storeFile = path.join(tmpDir, 'store.json');
+    const backupFile = path.join(tmpDir, 'existing-backup.json');
+    fs.writeFileSync(
+      storeFile,
+      JSON.stringify({
+        version: 1,
+        users: [
+          {
+            id: 'u1',
+            user_id: 'SBCLEAN1',
+            name: 'Cleaner',
+            email: 'clean@example.com',
+            phone: null,
+            password_hash: 'h',
+            profile_photo: null,
+            created_at: new Date().toISOString(),
+          },
+        ],
+        expenses: [
+          {
+            id: 'e1',
+            user_id: 'SBCLEAN1',
+            amount: 99,
+            category: 'food',
+            description: 'Glued OTP123456789 and spaced 123 456',
+            created_at: new Date().toISOString(),
+          },
+        ],
+        incomes: [],
+        holdings: [
+          {
+            id: 'h1',
+            user_id: 'SBCLEAN1',
+            asset_name: 'Nifty ETF',
+            asset_symbol: 'OTP123456',
+            asset_type: 'ETF',
+            quantity: 1,
+            average_buy_price: 200,
+            created_at: new Date().toISOString(),
+          },
+        ],
+        watchlist: [
+          {
+            id: 'w1',
+            user_id: 'SBCLEAN1',
+            asset_name: 'Bank Watch',
+            asset_symbol: '458912',
+            asset_type: 'Stock',
+            created_at: new Date().toISOString(),
+          },
+        ],
+        notifications: [],
+        passwordResetOtps: [],
+        emailVerificationOtps: [],
+        budgets: [],
+      }),
+      'utf8',
+    );
+    const originalStore = fs.readFileSync(storeFile, 'utf8');
+
+    // 1. Typo & unknown flags MUST exit 2 without mutating the store
+    for (const badArgs of [['--dryrun'], ['--bogus-flag'], ['positional'], ['--backup']]) {
+      const res = runCli(badArgs, storeFile);
+      assert.equal(res.status, 2, `Expected exit 2 for ${badArgs.join(' ')}`);
+      assert.match(res.stderr, /Unknown or invalid argument|Missing file path/);
+      assert.equal(fs.readFileSync(storeFile, 'utf8'), originalStore);
+    }
+
+    // 2. --help exits 0 without touching the store
+    const helpRes = runCli(['--help'], storeFile);
+    assert.equal(helpRes.status, 0);
+    assert.match(helpRes.stdout, /Usage: tsx server\/cleanup-otp-leaks\.ts/);
+    assert.equal(fs.readFileSync(storeFile, 'utf8'), originalStore);
+
+    // 3. Exact --dry-run on dirty store exits 2 (never false 0) and makes zero writes
+    const dryDirty = runCli(['--dry-run'], storeFile);
+    assert.equal(dryDirty.status, 2);
+    assert.match(dryDirty.stdout, /holdings\.asset_symbol/);
+    assert.match(dryDirty.stdout, /watchlist\.asset_symbol/);
+    assert.match(dryDirty.stdout, /CLEAN \(0 remaining leaks\)/);
+    assert.equal(fs.readFileSync(storeFile, 'utf8'), originalStore);
+
+    // 4. Pre-existing 0644 backup file MUST be tightened to 0600 on real cleanup
+    fs.writeFileSync(backupFile, '{"old":true}\n', { mode: 0o644 });
+    fs.chmodSync(backupFile, 0o644);
+    assert.equal(fs.statSync(backupFile).mode & 0o777, 0o644);
+
+    const realRun = runCli(['--backup', backupFile, '--verify-exports'], storeFile);
+    assert.equal(realRun.status, 0, realRun.stdout + realRun.stderr);
+    assert.match(realRun.stdout, /CLEAN \(0 OTP patterns remaining\)/);
+    assert.equal(fs.statSync(backupFile).mode & 0o777, 0o600);
+
+    // Verify holdings.asset_symbol & watchlist.asset_symbol were scrubbed cleanly
+    const cleanedSnap = JSON.parse(fs.readFileSync(storeFile, 'utf8')) as {
+      holdings: Array<{ asset_symbol: string }>;
+      watchlist: Array<{ asset_symbol: string | null }>;
+    };
+    assert.equal(cleanedSnap.holdings[0].asset_symbol, 'ASSET');
+    assert.equal(cleanedSnap.watchlist[0].asset_symbol, null);
+
+    // 5. Re-running real cleanup on clean store skips creating a new backup, and --dry-run exits 0
+    const noopBackup = path.join(tmpDir, 'should-not-exist.json');
+    const noopRun = runCli(['--backup', noopBackup, '--verify-exports'], storeFile);
+    assert.equal(noopRun.status, 0);
+    assert.match(noopRun.stdout, /Skipping backup and write/);
+    assert.equal(fs.existsSync(noopBackup), false);
+
+    const dryClean = runCli(['--dry-run'], storeFile);
+    assert.equal(dryClean.status, 0);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('strict OTP variants (glued/bare/spaced/9-digit) are detected and bare codes never create false expenses', () => {
+  process.env.KUBERIX_PERSIST = '0';
+  store.reset();
+  const dirtyCases = [
+    'OTP123456',
+    'code:458912',
+    'code458912',
+    'PIN1234',
+    'CVV123',
+    '458912',
+    '123456789',
+    '123 456',
+    '123-456',
+    '1 2 3 4 5 6',
+    '123 456 789',
+    'OTP 123456789',
+    'G-458912',
+    '<#> 458912 AbCdEfGhIjK',
+    'Use 458912 for payment of Rs. 1,299',
+  ];
+  for (const sample of dirtyCases) {
+    const scan = scanOtpLeaksInExports({
+      expenses: [{ id: '1', user_id: 'u1', amount: 10, category: 'food', description: sample, created_at: new Date().toISOString() }],
+      incomes: [],
+      budgets: [],
+      notifications: [],
+      holdings: [],
+      watchlist: [],
+    });
+    assert.equal(scan.clean, false, `Scanner false-CLEAN on "${sample}"`);
+  }
+
+  // Legitimate non-OTP texts must NOT trigger false positives
+  const safeCases = [
+    'Rs. 1,234.56 lunch at cafe',
+    'Rent paid 2026-12-12',
+    'Delivery to pincode 560001',
+    'Order #12345 from Swiggy',
+    '2026',
+    'Laptop stand',
+    'Coffee Shop (via Google Pay) [Auto]',
+  ];
+  for (const safe of safeCases) {
+    const scan = scanOtpLeaksInExports({
+      expenses: [{ id: '1', user_id: 'u1', amount: 10, category: 'food', description: safe, created_at: new Date().toISOString() }],
+      incomes: [],
+      budgets: [],
+      notifications: [],
+      holdings: [],
+      watchlist: [],
+    });
+    assert.equal(scan.clean, true, `False positive on safe text "${safe}"`);
+  }
+
+  // Bare / glued / spaced / 9-digit pre-auth alerts near an amount MUST be ignored (no expense created)
+  const bareAlertTexts = [
+    'Use 458912 for payment of Rs. 1,299 on Flipkart.',
+    'Enter 123 456 to approve Rs. 2,499 spent at Myntra.',
+    '123456789 is valid for 5 mins to authorize Rs. 999 debit on HDFC card.',
+    '458912 - Rs. 750 payment to Amazon.',
+    'G-458912: confirm Rs. 500 payment to Zomato.',
+    'OTP123456789 for Rs. 600 payment at Swiggy.',
+    '458912',
+  ];
+  for (const text of bareAlertTexts) {
+    const res = processAndIngestNotification(
+      store,
+      'SB_BARE_TEST',
+      'com.google.android.apps.messaging',
+      'Messages',
+      'Bank Alert',
+      text,
+      Date.now(),
+    );
+    assert.equal(res.status, 'ignored', `Bare/variant OTP alert wrongly recorded as ${res.status}: "${text}"`);
+  }
+  assert.equal(store.expenses.length, 0);
+});
+
+test('write-side OTP block, pending-email anti-squat, phone verification, Brevo fail-closed, parallel refresh, and DELETE no-store', async () => {
+  process.env.KUBERIX_PERSIST = '0';
+  store.reset();
+  const prevBrevoKey = process.env.BREVO_API_KEY;
+  const prevBrevoSender = process.env.BREVO_SENDER_EMAIL;
+  const prevRealEmail = process.env.KUBERIX_TEST_REAL_EMAIL;
+  const prevBrevoUrl = process.env.KUBERIX_TEST_BREVO_URL;
+  process.env.BREVO_API_KEY = 'test-key-present';
+  process.env.BREVO_SENDER_EMAIL = 'noreply@example.com';
+
+  // Local mock Brevo server we can toggle between 201 and 500
+  let brevoStatus = 201;
+  const brevoServer = http.createServer((_req, res) => {
+    res.writeHead(brevoStatus, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(brevoStatus >= 400 ? { message: 'provider down' } : { messageId: 'ok' }));
+  });
+  await new Promise<void>((resolve) => brevoServer.listen(0, '127.0.0.1', () => resolve()));
+  const brevoAddr = brevoServer.address() as AddressInfo;
+  process.env.KUBERIX_TEST_REAL_EMAIL = '1';
+  process.env.KUBERIX_TEST_BREVO_URL = `http://127.0.0.1:${brevoAddr.port}/v3/smtp/email`;
+
+  const app = await createConfiguredApp({ skipFrontend: true });
+  const server = app.listen(0, '127.0.0.1');
+  await new Promise<void>((resolve) => server.once('listening', () => resolve()));
+  try {
+    const addr = server.address() as AddressInfo;
+    const base = `http://127.0.0.1:${addr.port}`;
+
+    // 1. Brevo failure during register reports verification_email_sent: false (never lies true)
+    brevoStatus = 500;
+    const regFailEmail = await fetch(`${base}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Alice Hardened',
+        email: 'alice.hard@example.com',
+        phone: '+919800112233',
+        password: 'Kuberix@2026!',
+        remember_me: true,
+      }),
+    });
+    assert.equal(regFailEmail.status, 201);
+    const regFailBody = (await regFailEmail.json()) as {
+      access_token: string;
+      verification_email_sent: boolean;
+      user: { user_id: string; phone_verified: boolean };
+    };
+    assert.equal(regFailBody.verification_email_sent, false);
+    assert.equal(regFailBody.user.phone_verified, false);
+    const aliceToken = regFailBody.access_token;
+    const aliceCookie = (regFailEmail.headers.get('set-cookie') || '').split(';')[0];
+
+    // Brevo failure on verify-contact/request, profile contact change, and forgot-password ALL fail closed 502
+    const reqFail = await fetch(`${base}/api/auth/verify-contact/request`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${aliceToken}` },
+    });
+    assert.equal(reqFail.status, 502);
+
+    const forgotFail = await fetch(`${base}/api/auth/forgot-password`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ identifier: 'alice.hard@example.com' }),
+    });
+    assert.equal(forgotFail.status, 502);
+
+    const profileEmailFail = await fetch(`${base}/api/auth/profile`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${aliceToken}` },
+      body: JSON.stringify({
+        name: 'Alice Hardened',
+        email: 'alice.new@example.com',
+        phone: '+919800112233',
+        current_password: 'Kuberix@2026!',
+      }),
+    });
+    assert.equal(profileEmailFail.status, 502);
+    const failProfileBody = (await profileEmailFail.json()) as {
+      access_token?: string;
+      verification_email_sent?: boolean;
+    };
+    assert.equal(failProfileBody.verification_email_sent, false);
+    // Pending email was reverted cleanly on Brevo failure
+    const aliceRec = store.users.find((u) => u.user_id === regFailBody.user.user_id)!;
+    assert.equal(aliceRec.pending_email, null);
+    let currentAliceToken = failProfileBody.access_token || aliceToken;
+
+    // 2. Write-side OTP block rejects OTP payloads with 422 across all write endpoints
+    const blockedWrites = [
+      fetch(`${base}/api/expenses`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${currentAliceToken}` },
+        body: JSON.stringify({ amount: 50, category: 'food', description: 'OTP123456 do not share' }),
+      }),
+      fetch(`${base}/api/income`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${currentAliceToken}` },
+        body: JSON.stringify({ amount: 100, source: 'Salary', note: '123 456' }),
+      }),
+      fetch(`${base}/api/budgets`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${currentAliceToken}` },
+        body: JSON.stringify({ overall_limit: 5000, custom_categories: ['OTP123456'] }),
+      }),
+      fetch(`${base}/api/imports/commit`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${currentAliceToken}` },
+        body: JSON.stringify({
+          transactions: [{ type: 'expense', amount: 120, category: 'food', description: '458912' }],
+        }),
+      }),
+      fetch(`${base}/api/auth/profile`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${currentAliceToken}` },
+        body: JSON.stringify({
+          name: 'OTP123456',
+          email: 'alice.hard@example.com',
+          phone: '+919800112233',
+        }),
+      }),
+    ];
+    for (const resp of await Promise.all(blockedWrites)) {
+      assert.equal(resp.status, 422);
+    }
+
+    // Also test PUT /expenses/:id and PUT /income/:id + DELETE Cache-Control: no-store
+    const goodExp = await (
+      await fetch(`${base}/api/expenses`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${currentAliceToken}` },
+        body: JSON.stringify({ amount: 75, category: 'food', description: 'Chai' }),
+      })
+    ).json() as { id: string };
+    const putOtpExp = await fetch(`${base}/api/expenses/${goodExp.id}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${currentAliceToken}` },
+      body: JSON.stringify({ description: 'code:998877' }),
+    });
+    assert.equal(putOtpExp.status, 422);
+    const delExp = await fetch(`${base}/api/expenses/${goodExp.id}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${currentAliceToken}` },
+    });
+    assert.equal(delExp.status, 200);
+    assert.equal(delExp.headers.get('cache-control'), 'no-store');
+
+    // 3. Pending-email anti-squat + phone verification with Brevo healthy
+    brevoStatus = 201;
+    const changeReq = await fetch(`${base}/api/auth/profile`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${currentAliceToken}` },
+      body: JSON.stringify({
+        name: 'Alice Hardened',
+        email: 'alice.verified@example.com',
+        phone: '+919800998877',
+        current_password: 'Kuberix@2026!',
+      }),
+    });
+    assert.equal(changeReq.status, 200);
+    const changeBody = (await changeReq.json()) as {
+      access_token: string;
+      email: string;
+      phone: string;
+      pending_email: string;
+      pending_phone: string;
+      verification_email_sent: boolean;
+    };
+    assert.equal(changeBody.verification_email_sent, true);
+    assert.equal(changeBody.email, 'alice.hard@example.com');
+    assert.equal(changeBody.phone, '+919800112233'); // phone NOT applied before verification!
+    assert.equal(changeBody.pending_email, 'alice.verified@example.com');
+    assert.equal(changeBody.pending_phone, '+919800998877');
+    currentAliceToken = changeBody.access_token;
+
+    // Attacker trying to squat pending email or pending phone via /register gets 409 (NOT 201)
+    const squatEmail = await fetch(`${base}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Squatter',
+        email: 'alice.verified@example.com',
+        phone: '+919800556677',
+        password: 'Kuberix@2026!',
+      }),
+    });
+    assert.equal(squatEmail.status, 409);
+
+    const squatPhone = await fetch(`${base}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Squatter 2',
+        email: 'squat2@example.com',
+        phone: '+919800998877',
+        password: 'Kuberix@2026!',
+      }),
+    });
+    assert.equal(squatPhone.status, 409);
+
+    // Inject known OTP bound to pending_email and confirm -> applies BOTH email & phone + marks verified
+    store.emailVerificationOtps.push({
+      id: store.nextId('emailOtp'),
+      user_id: aliceRec.user_id,
+      email: 'alice.verified@example.com',
+      otp_hash: hashResetOtp(aliceRec.user_id, '654321'),
+      attempts: 0,
+      used: false,
+      expires_at: new Date(Date.now() + 10 * 60 * 1000).toISOString(),
+      created_at: new Date(Date.now() + 1000).toISOString(),
+    });
+    const confirmChange = await fetch(`${base}/api/auth/verify-contact/confirm`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${currentAliceToken}` },
+      body: JSON.stringify({ otp: '654321' }),
+    });
+    assert.equal(confirmChange.status, 200);
+    const confirmBody = (await confirmChange.json()) as {
+      access_token: string;
+      user: { email: string; phone: string; email_verified: boolean; phone_verified: boolean; pending_email: string | null; pending_phone: string | null };
+    };
+    assert.equal(confirmBody.user.email, 'alice.verified@example.com');
+    assert.equal(confirmBody.user.phone, '+919800998877');
+    assert.equal(confirmBody.user.email_verified, true);
+    assert.equal(confirmBody.user.phone_verified, true);
+    assert.equal(confirmBody.user.pending_email, null);
+    assert.equal(confirmBody.user.pending_phone, null);
+
+    // 4. Parallel multi-tab refresh: two concurrent tabs with the same cookie BOTH get 200 (no logout!)
+    const loginForRefresh = await fetch(`${base}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ identifier: 'alice.verified@example.com', password: 'Kuberix@2026!', remember_me: true }),
+    });
+    assert.equal(loginForRefresh.status, 200);
+    const rt0 = (loginForRefresh.headers.get('set-cookie') || '').split(';')[0];
+    assert.ok(rt0.startsWith('kuberix_rt='));
+
+    const [tab1, tab2] = await Promise.all([
+      fetch(`${base}/api/auth/refresh`, { method: 'POST', headers: { Cookie: rt0 } }),
+      fetch(`${base}/api/auth/refresh`, { method: 'POST', headers: { Cookie: rt0 } }),
+    ]);
+    assert.equal(tab1.status, 200);
+    assert.equal(tab2.status, 200);
+    const rt1 = (tab1.headers.get('set-cookie') || tab2.headers.get('set-cookie') || '').split(';')[0];
+    assert.ok(rt1.startsWith('kuberix_rt='));
+
+    // Rotate rt1 -> rt2, then replaying old ancestor rt0 MUST trigger theft detection (401 + family revoked)
+    const rot2 = await fetch(`${base}/api/auth/refresh`, { method: 'POST', headers: { Cookie: rt1 } });
+    assert.equal(rot2.status, 200);
+    const rt2 = (rot2.headers.get('set-cookie') || '').split(';')[0];
+
+    const stolenReplay = await fetch(`${base}/api/auth/refresh`, { method: 'POST', headers: { Cookie: rt0 } });
+    assert.equal(stolenReplay.status, 401);
+    // Entire family is now revoked, so even rt2 is rejected
+    const afterTheft = await fetch(`${base}/api/auth/refresh`, { method: 'POST', headers: { Cookie: rt2 } });
+    assert.equal(afterTheft.status, 401);
+    assert.ok(aliceCookie.startsWith('kuberix_rt='));
+  } finally {
+    if (prevBrevoKey === undefined) delete process.env.BREVO_API_KEY;
+    else process.env.BREVO_API_KEY = prevBrevoKey;
+    if (prevBrevoSender === undefined) delete process.env.BREVO_SENDER_EMAIL;
+    else process.env.BREVO_SENDER_EMAIL = prevBrevoSender;
+    if (prevRealEmail === undefined) delete process.env.KUBERIX_TEST_REAL_EMAIL;
+    else process.env.KUBERIX_TEST_REAL_EMAIL = prevRealEmail;
+    if (prevBrevoUrl === undefined) delete process.env.KUBERIX_TEST_BREVO_URL;
+    else process.env.KUBERIX_TEST_BREVO_URL = prevBrevoUrl;
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await new Promise<void>((resolve) => brevoServer.close(() => resolve()));
+  }
+});
+

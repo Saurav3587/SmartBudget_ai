@@ -214,6 +214,19 @@ export function installApiBaseInterceptor(): void {
   }
 }
 
+function isScopedAutoTrackJwt(token: string): boolean {
+  const parts = token.split('.');
+  if (parts.length !== 3) return false;
+  try {
+    const base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const padded = base64.padEnd(Math.ceil(base64.length / 4) * 4, '=');
+    const decoded = JSON.parse(atob(padded)) as { purpose?: unknown };
+    return decoded?.purpose === 'autotrack';
+  } catch {
+    return false;
+  }
+}
+
 export async function syncNativeAutoTrack(
   enabled: boolean,
   token: string,
@@ -227,7 +240,7 @@ export async function syncNativeAutoTrack(
     await clearNativeAutoTrack();
     return null;
   }
-  if (!token) {
+  if (!token || !isScopedAutoTrackJwt(token)) {
     if (!enabled) {
       try {
         return await KuberixAutoTrack.syncConfig({
@@ -240,6 +253,7 @@ export async function syncNativeAutoTrack(
         return null;
       }
     }
+    // Never pass a full interactive access token or malformed token to native background prefs.
     await clearNativeAutoTrack();
     return null;
   }

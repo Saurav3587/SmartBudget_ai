@@ -195,8 +195,8 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       onUserUpdated(nextUser, access_token);
       setContactPassword('');
       onShowToast(
-        nextUser.pending_email
-          ? 'Profile saved — verify your new email below to finalize the change'
+        nextUser.pending_email || nextUser.pending_phone
+          ? 'Profile saved — verify the 6-digit code below to finalize your contact change'
           : 'Profile updated',
       );
     } catch {
@@ -469,7 +469,9 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     }
   };
 
-  const needsEmailVerification = Boolean(user.email && (!user.email_verified || user.pending_email));
+  const needsEmailVerification = Boolean(
+    (user.email && (!user.email_verified || user.pending_email)) || user.pending_phone,
+  );
 
   return (
     <div className="app-page profile-page">
@@ -486,7 +488,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
             <h1>{user.name}</h1>
             <p>{user.email || user.phone || 'Kuberix Ledger Member'}</p>
             <div className="profile-status-badges">
-              {user.email_verified && !user.pending_email ? (
+              {user.email_verified && !user.pending_email && !user.pending_phone ? (
                 <span className="status-chip verified">
                   <CheckCircle2 size={12} />
                   <span>Email Verified</span>
@@ -495,7 +497,11 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                 <span className="status-chip pending">
                   <MailCheck size={12} />
                   <span>
-                    {user.pending_email ? `Verify ${user.pending_email}` : 'Email Unverified'}
+                    {user.pending_email
+                      ? `Verify ${user.pending_email}`
+                      : user.pending_phone
+                        ? `Verify phone ${user.pending_phone}`
+                        : 'Email Unverified'}
                   </span>
                 </span>
               )}
@@ -549,9 +555,13 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
             <span className="muted-tag">Identity Protection</span>
           </div>
           <p className="profile-helper-text">
-            {user.pending_email
-              ? `Confirm ownership of ${user.pending_email} with a 6-digit code to switch your login email.`
-              : `Verify ${user.email} to protect password recovery and account ownership.`}
+            {user.pending_email && user.pending_phone
+              ? `Confirm ownership of ${user.pending_email} with a 6-digit code to finalize your new email and phone number (${user.pending_phone}).`
+              : user.pending_email
+                ? `Confirm ownership of ${user.pending_email} with a 6-digit code to switch your login email.`
+                : user.pending_phone
+                  ? `Confirm the 6-digit code sent to ${user.email} to apply your new phone number (${user.pending_phone}).`
+                  : `Verify ${user.email} to protect password recovery and account ownership.`}
           </p>
           {verifyingStep === 'idle' ? (
             <button

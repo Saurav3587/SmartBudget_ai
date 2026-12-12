@@ -7,6 +7,8 @@ export interface User {
   phone?: string | null;
   email_verified?: boolean;
   pending_email?: string | null;
+  phone_verified?: boolean;
+  pending_phone?: string | null;
   has_profile_photo?: boolean;
   profile_photo?: string | null;
   user_id: string;

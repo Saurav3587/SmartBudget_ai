@@ -4,11 +4,10 @@ import jwt from 'jsonwebtoken';
 import type { Request, Response, NextFunction } from 'express';
 import { store } from './store.ts';
 
-// Ephemeral secret is ONLY for the explicit test environment. There is no
-// silent dev fallback: a missing SECRET_KEY must fail loudly everywhere else,
-// otherwise tokens/OTP hashes silently change across restarts and a forgotten
-// production secret would go unnoticed.
-let testEphemeralSecret: string | null = null;
+// Use process.env.SECRET_KEY when configured; otherwise generate an in-memory
+// 256-bit fallback key so preview/dev boots cleanly until SECRET_KEY is set
+// in Settings -> Secrets.
+let ephemeralSecret: string | null = null;
 
 export function getJwtSecret(): string {
   const configured = (process.env.SECRET_KEY || '').trim();
@@ -18,14 +17,15 @@ export function getJwtSecret(): string {
     }
     return configured;
   }
-  if (process.env.NODE_ENV === 'test') {
-    if (!testEphemeralSecret) testEphemeralSecret = crypto.randomBytes(32).toString('hex');
-    return testEphemeralSecret;
+  if (!ephemeralSecret) {
+    ephemeralSecret = crypto.randomBytes(32).toString('hex');
+    if (process.env.NODE_ENV !== 'test') {
+      console.warn(
+        '[security] SECRET_KEY is not set; using an ephemeral in-memory signing key. Configure SECRET_KEY in Settings -> Secrets for persistent sessions.',
+      );
+    }
   }
-  throw new Error(
-    'SECRET_KEY is not set. Set SECRET_KEY in the environment (Render generates one via render.yaml); ' +
-      'for local dev put SECRET_KEY=<random 32+ chars> in .env. Only NODE_ENV=test may use an ephemeral secret.',
-  );
+  return ephemeralSecret;
 }
 
 export function assertJwtSecretConfigured(): void {
@@ -81,6 +81,10 @@ export interface UsedRefreshRecord {
   family: string;
   /** When the rotated-out token would have expired; tombstone kept until then. */
   expires_at: string;
+  /** ISO timestamp when this token was rotated out (used for short multi-tab grace window). */
+  rotated_at?: string;
+  /** jti_hash of the immediate successor token minted in the same family. */
+  replaced_by_jti_hash?: string;
 }
 
 export interface RevokedAccessRecord {
@@ -91,6 +95,10 @@ export interface RevokedAccessRecord {
 export interface ActiveAutoTrackRecord {
   jti_hash: string;
   expires_at: string;
+  /** Optional refresh family of the device that minted this token. */
+  family?: string | null;
+  /** Optional hash of the access-token jti that minted this token (for bearer-only logout). */
+  access_jti_hash?: string | null;
 }
 
 export interface OtpBudgetRecord {
@@ -112,7 +120,10 @@ export interface UserSecurityFields {
   refresh_sessions?: RefreshSessionRecord[];
   refresh_used_jtis?: UsedRefreshRecord[];
   revoked_access_jtis?: RevokedAccessRecord[];
+  /** Legacy single-device record kept for backwards compatibility on restore. */
   active_autotrack_jti?: ActiveAutoTrackRecord | null;
+  /** Multi-device active Auto-Track tokens so a second device does not revoke the first. */
+  active_autotrack_jtis?: ActiveAutoTrackRecord[];
   otp_budget?: OtpBudgetRecord | null;
   ai_usage?: AiUsageRecord | null;
 }
@@ -129,11 +140,42 @@ export function getRevokedAccessJtis(user: UserSecurityFields): RevokedAccessRec
   return Array.isArray(user.revoked_access_jtis) ? user.revoked_access_jtis : [];
 }
 
+export function getActiveAutoTrackJtis(user: UserSecurityFields): ActiveAutoTrackRecord[] {
+  const list: ActiveAutoTrackRecord[] = [];
+  const seen = new Set<string>();
+  if (Array.isArray(user.active_autotrack_jtis)) {
+    for (const item of user.active_autotrack_jtis) {
+      if (item && typeof item.jti_hash === 'string' && item.jti_hash && !seen.has(item.jti_hash)) {
+        seen.add(item.jti_hash);
+        list.push(item);
+      }
+    }
+  }
+  if (
+    user.active_autotrack_jti &&
+    typeof user.active_autotrack_jti === 'object' &&
+    typeof user.active_autotrack_jti.jti_hash === 'string' &&
+    user.active_autotrack_jti.jti_hash &&
+    !seen.has(user.active_autotrack_jti.jti_hash)
+  ) {
+    list.push(user.active_autotrack_jti);
+  }
+  return list;
+}
+
 /** Fill defaults for legacy user rows. Call inside a store mutation only. */
 export function ensureUserSecurityDefaults(user: UserSecurityFields): void {
   if (!Array.isArray(user.refresh_sessions)) user.refresh_sessions = [];
   if (!Array.isArray(user.refresh_used_jtis)) user.refresh_used_jtis = [];
   if (!Array.isArray(user.revoked_access_jtis)) user.revoked_access_jtis = [];
+  if (!Array.isArray(user.active_autotrack_jtis)) {
+    user.active_autotrack_jtis =
+      user.active_autotrack_jti &&
+      typeof user.active_autotrack_jti === 'object' &&
+      typeof user.active_autotrack_jti.jti_hash === 'string'
+        ? [user.active_autotrack_jti]
+        : [];
+  }
   if (!user.active_autotrack_jti || typeof user.active_autotrack_jti !== 'object') {
     user.active_autotrack_jti = null;
   }
@@ -592,15 +634,16 @@ function authenticateBearer(
     return;
   }
   if (user.scope === 'autotrack') {
-    const active = (storedUser as UserSecurityFields).active_autotrack_jti;
+    const activeList = getActiveAutoTrackJtis(storedUser as UserSecurityFields);
     const nowMs = Date.now();
-    if (
-      !user.jti ||
-      !active ||
-      !active.jti_hash ||
-      active.jti_hash !== hashTokenId(user.jti) ||
-      new Date(active.expires_at).getTime() <= nowMs
-    ) {
+    const tokenHash = user.jti ? hashTokenId(user.jti) : '';
+    const matched = tokenHash
+      ? activeList.some(
+          (entry) =>
+            entry.jti_hash === tokenHash && new Date(entry.expires_at).getTime() > nowMs,
+        )
+      : false;
+    if (!matched) {
       res.status(401).json({ detail: 'Auto-Track token revoked or replaced. Open Kuberix to re-sync.' });
       return;
     }

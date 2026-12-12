@@ -33,14 +33,18 @@ async function sendBrevoEmail(
   if (!(apiKey && senderEmail)) {
     throw new Error('Email service is not configured.');
   }
-  if (process.env.NODE_ENV === 'test') {
+  if (process.env.NODE_ENV === 'test' && process.env.KUBERIX_TEST_REAL_EMAIL !== '1') {
     return;
   }
 
+  const targetUrl =
+    process.env.NODE_ENV === 'test' && process.env.KUBERIX_TEST_BREVO_URL
+      ? process.env.KUBERIX_TEST_BREVO_URL
+      : BREVO_API_URL;
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 10_000);
   try {
-    const resp = await fetch(BREVO_API_URL, {
+    const resp = await fetch(targetUrl, {
       method: 'POST',
       headers: {
         accept: 'application/json',

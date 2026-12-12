@@ -20,6 +20,7 @@ import {
   createRefreshToken,
   ensureUserSecurityDefaults,
   generateUserId,
+  getActiveAutoTrackJtis,
   getRefreshSessions,
   getRevokedAccessJtis,
   getUsedRefreshJtis,
@@ -56,6 +57,7 @@ import {
   parseBankStatement,
 } from './imports.ts';
 import {
+  hasOtpLeak,
   maskUtrForDisplay,
   processAndIngestNotification,
   redactNotificationTitle,
@@ -423,7 +425,78 @@ function revokeAllRefreshSessions(user: UserRecord): void {
   ensureUserSecurityDefaults(ext);
   ext.refresh_sessions = [];
   ext.active_autotrack_jti = null;
+  ext.active_autotrack_jtis = [];
   // Keep used-jti tombstones so replaying an old token is still recognised.
+}
+
+const REFRESH_CONCURRENCY_GRACE_MS = 10_000;
+const refreshGraceCache = new Map<string, { issued: IssuedRefreshToken; expiresAtMs: number }>();
+
+function pruneRefreshGraceCache(nowMs = Date.now()): void {
+  for (const [k, v] of refreshGraceCache.entries()) {
+    if (nowMs >= v.expiresAtMs) refreshGraceCache.delete(k);
+  }
+  if (refreshGraceCache.size > 1000) {
+    for (const k of refreshGraceCache.keys()) {
+      if (refreshGraceCache.size <= 1000) break;
+      refreshGraceCache.delete(k);
+    }
+  }
+}
+
+const PENDING_CONTACT_TTL_MS = 15 * 60 * 1000;
+
+function hasActivePendingEmail(user: UserRecord, nowMs = Date.now()): boolean {
+  if (!user.pending_email) return false;
+  if (user.pending_email_expires_at) {
+    const expMs = new Date(user.pending_email_expires_at).getTime();
+    return Number.isFinite(expMs) && expMs > nowMs;
+  }
+  // Legacy rows without pending_email_expires_at stay active only while an unexpired OTP exists.
+  const pendingLower = user.pending_email.trim().toLowerCase();
+  return store.emailVerificationOtps.some(
+    (o) =>
+      o.user_id === user.user_id &&
+      !o.used &&
+      o.email.trim().toLowerCase() === pendingLower &&
+      new Date(o.expires_at).getTime() > nowMs,
+  );
+}
+
+function hasActivePendingPhone(user: UserRecord, nowMs = Date.now()): boolean {
+  if (!user.pending_phone) return false;
+  if (user.pending_phone_expires_at) {
+    const expMs = new Date(user.pending_phone_expires_at).getTime();
+    return Number.isFinite(expMs) && expMs > nowMs;
+  }
+  return false;
+}
+
+/** Lazily clear expired pending email/phone claims so stale pending requests never squat addresses. Call inside a mutation. */
+function pruneExpiredPendingContacts(nowMs = Date.now()): void {
+  for (const u of store.users) {
+    if (u.pending_email && !hasActivePendingEmail(u, nowMs)) {
+      u.pending_email = null;
+      u.pending_email_expires_at = null;
+    }
+    if (u.pending_phone && !hasActivePendingPhone(u, nowMs)) {
+      u.pending_phone = null;
+      u.pending_phone_expires_at = null;
+    }
+  }
+}
+
+const OTP_WRITE_BLOCK_DETAIL =
+  'Sensitive OTP, PIN, or verification-code text cannot be saved in ledger or profile fields.';
+
+function rejectIfOtpLeak(res: Response, ...values: Array<string | null | undefined>): boolean {
+  for (const val of values) {
+    if (val && hasOtpLeak(val)) {
+      res.status(422).json({ detail: OTP_WRITE_BLOCK_DETAIL, code: 'otp_content_blocked' });
+      return true;
+    }
+  }
+  return false;
 }
 
 /** Denylist an access or Auto-Track token (per-device logout). Call inside a mutation. */
@@ -629,6 +702,14 @@ export function createApiRouter(): Router {
   const router = Router();
   const forgotCooldownMap = new Map<string, number>();
 
+  // Ensure every DELETE response disables caching (sensitive mutations / revocations).
+  router.use((req: Request, res: Response, next: NextFunction) => {
+    if (req.method === 'DELETE') {
+      res.setHeader('Cache-Control', 'no-store');
+    }
+    next();
+  });
+
   // =========================================================
   // HEALTH (minimal payload — no backend or commit SHA leakage)
   // =========================================================
@@ -658,6 +739,7 @@ export function createApiRouter(): Router {
       res.status(400).json({ detail: 'Name is required' });
       return;
     }
+    if (rejectIfOtpLeak(res, name)) return;
     if (!isValidEmail(emailRaw)) {
       res.status(400).json({ detail: 'Please enter a valid email address (max 150 chars)' });
       return;
@@ -677,11 +759,22 @@ export function createApiRouter(): Router {
     const passwordHash = await hashPassword(password);
     const createdAt = new Date().toISOString();
     const otpCode = String(crypto.randomInt(100000, 1000000));
+    const emailConfigured = isEmailServiceConfigured();
 
     const saved = await persistOrFail(res, () => {
+      const nowMs = Date.now();
+      pruneExpiredPendingContacts(nowMs);
       if (
-        store.users.some((u) => u.email === emailRaw) ||
-        store.users.some((u) => phoneEquals(u.phone, phoneNorm.value))
+        store.users.some(
+          (u) =>
+            u.email === emailRaw ||
+            (hasActivePendingEmail(u, nowMs) && u.pending_email === emailRaw),
+        ) ||
+        store.users.some(
+          (u) =>
+            phoneEquals(u.phone, phoneNorm.value) ||
+            (hasActivePendingPhone(u, nowMs) && phoneEquals(u.pending_phone, phoneNorm.value)),
+        )
       ) {
         return { conflict: true as const };
       }
@@ -697,6 +790,10 @@ export function createApiRouter(): Router {
         phone: phoneNorm.value,
         email_verified: false,
         pending_email: null,
+        pending_email_expires_at: null,
+        phone_verified: false,
+        pending_phone: null,
+        pending_phone_expires_at: null,
         password_hash: passwordHash,
         profile_photo: null,
         token_version: 1,
@@ -704,22 +801,24 @@ export function createApiRouter(): Router {
       };
       store.users.push(created);
       ensureUserSecurityDefaults(extUser(created));
-      // Registration starts the email-verification flow immediately: an OTP
-      // bound to this exact address, counted against the account OTP budget.
-      spendOtpBudget(created, 'verify');
-      if (extUser(created).otp_budget) extUser(created).otp_budget!.last_verify_sent_at = null;
-      store.emailVerificationOtps.push({
-        id: store.nextId('emailOtp'),
-        user_id: userId,
-        email: emailRaw,
-        otp_hash: hashOtpForTarget(userId, emailRaw, otpCode),
-        attempts: 0,
-        used: false,
-        expires_at: new Date(Date.now() + 15 * 60 * 1000).toISOString(),
-        created_at: createdAt,
-      });
+      let otpId: number | string | null = null;
+      if (emailConfigured) {
+        spendOtpBudget(created, 'verify', nowMs);
+        if (extUser(created).otp_budget) extUser(created).otp_budget!.last_verify_sent_at = null;
+        otpId = store.nextId('emailOtp');
+        store.emailVerificationOtps.push({
+          id: otpId,
+          user_id: userId,
+          email: emailRaw,
+          otp_hash: hashOtpForTarget(userId, emailRaw, otpCode),
+          attempts: 0,
+          used: false,
+          expires_at: new Date(nowMs + PENDING_CONTACT_TTL_MS).toISOString(),
+          created_at: createdAt,
+        });
+      }
       const tokens = mintTokens(created, rememberMe);
-      return { user: created, ...tokens };
+      return { user: created, otpId, ...tokens };
     });
     if (!saved.ok) return;
     if ('conflict' in saved.value) {
@@ -734,16 +833,35 @@ export function createApiRouter(): Router {
     const newUser = saved.value.user;
     setIssuedRefreshCookie(req, res, saved.value.issued);
 
-    // Deliver the verification code without blocking registration on Brevo
-    // latency/failure; the user can resend via /auth/verify-contact/request.
-    const emailConfigured = isEmailServiceConfigured();
+    // Await Brevo delivery so verification_email_sent is always truthful (never fail-open).
+    let verificationEmailSent = false;
+    let verificationEmailError: string | undefined;
     if (emailConfigured) {
-      void sendContactVerificationEmail(emailRaw, name, otpCode).catch((err) => {
+      try {
+        await sendContactVerificationEmail(emailRaw, name, otpCode);
+        verificationEmailSent = true;
+      } catch (err) {
         console.error(
           '[auth] Registration verification email failed:',
           err instanceof Error ? err.message : err,
         );
-      });
+        verificationEmailSent = false;
+        verificationEmailError = 'Verification email could not be delivered right now. Please resend from Profile.';
+        const failedOtpId = saved.value.otpId;
+        await commitMutation(() => {
+          if (failedOtpId !== null) {
+            const row = store.emailVerificationOtps.find((o) => String(o.id) === String(failedOtpId));
+            if (row) row.used = true;
+          }
+          const target = store.users.find((u) => u.user_id === newUser.user_id);
+          if (target) {
+            const budget = otpBudgetForToday(target);
+            budget.verify_sent = Math.max(0, budget.verify_sent - 1);
+            budget.last_verify_sent_at = null;
+            extUser(target).otp_budget = budget;
+          }
+        }).catch(() => {});
+      }
     }
     await ensureMinimumElapsed(startedAt, 300);
     res.status(201).json({
@@ -751,7 +869,8 @@ export function createApiRouter(): Router {
       token_type: 'bearer',
       user: toPublicUser(newUser),
       email_verification_required: true,
-      verification_email_sent: emailConfigured,
+      verification_email_sent: verificationEmailSent,
+      ...(verificationEmailError ? { verification_email_error: verificationEmailError } : {}),
     });
   });
 
@@ -823,6 +942,7 @@ export function createApiRouter(): Router {
     const jtiHash = hashTokenId(verified.jti);
     type RefreshOutcome =
       | { kind: 'rotated'; user: UserRecord; accessToken: string; issued: IssuedRefreshToken }
+      | { kind: 'grace'; user: UserRecord; accessToken: string; issued: IssuedRefreshToken | null }
       | { kind: 'reuse' }
       | { kind: 'invalid' };
     const saved = await persistOrFail(res, (): RefreshOutcome => {
@@ -831,12 +951,47 @@ export function createApiRouter(): Router {
       const ext = extUser(user);
       ensureUserSecurityDefaults(ext);
       const nowMs = Date.now();
+      pruneRefreshGraceCache(nowMs);
       const sessions = getRefreshSessions(ext);
       const session = sessions.find((sess) => sess.jti_hash === jtiHash);
       const usedEntry = getUsedRefreshJtis(ext).find((u) => u.jti_hash === jtiHash);
 
       if (!session && usedEntry) {
-        // REUSE of a rotated-out token: treat as theft, revoke the whole family.
+        // Short multi-tab concurrent refresh grace window: if two tabs send the same
+        // just-rotated token within 10s AND the immediate successor is still the live
+        // head of the family (no subsequent rotation occurred), serve a fresh access
+        // token without logging out all tabs. Any replay outside this window or of an
+        // older ancestor is treated as theft and revokes the entire family.
+        const rotatedAtMs = usedEntry.rotated_at ? new Date(usedEntry.rotated_at).getTime() : NaN;
+        const withinGrace =
+          Number.isFinite(rotatedAtMs) &&
+          nowMs - rotatedAtMs >= 0 &&
+          nowMs - rotatedAtMs <= REFRESH_CONCURRENCY_GRACE_MS;
+        const liveHead = usedEntry.replaced_by_jti_hash
+          ? sessions.find(
+              (sess) =>
+                sess.family === usedEntry.family &&
+                sess.jti_hash === usedEntry.replaced_by_jti_hash &&
+                new Date(sess.absolute_expires_at).getTime() > nowMs,
+            )
+          : undefined;
+        if (withinGrace && liveHead) {
+          const cached = refreshGraceCache.get(`${user.user_id}:${jtiHash}`);
+          const accessToken = createAccessToken({
+            sub: user.user_id,
+            email: user.email,
+            phone: user.phone,
+            tv: user.token_version ?? 1,
+            rm: liveHead.rm,
+          });
+          return {
+            kind: 'grace',
+            user,
+            accessToken,
+            issued: cached && cached.expiresAtMs > nowMs ? cached.issued : null,
+          };
+        }
+        // REUSE of a rotated-out token outside grace: treat as theft, revoke the whole family.
         ext.refresh_sessions = sessions.filter((sess) => sess.family !== usedEntry.family);
         return { kind: 'reuse' };
       }
@@ -867,10 +1022,6 @@ export function createApiRouter(): Router {
       // (legacy family-less tokens are enrolled into a fresh family once).
       const family = session ? session.family : crypto.randomBytes(12).toString('hex');
       const tombstoneExpiry = verified.expires_at || new Date(absoluteMs).toISOString();
-      ext.refresh_used_jtis = [
-        ...getUsedRefreshJtis(ext).filter((u) => new Date(u.expires_at).getTime() > nowMs),
-        { jti_hash: jtiHash, family, expires_at: tombstoneExpiry },
-      ].slice(-100);
       const accessToken = createAccessToken({
         sub: user.user_id,
         email: user.email,
@@ -885,7 +1036,22 @@ export function createApiRouter(): Router {
         family,
         absoluteExpiresAtMs: absoluteMs,
       });
+      const nextJtiHash = hashTokenId(issued.jti);
+      ext.refresh_used_jtis = [
+        ...getUsedRefreshJtis(ext).filter((u) => new Date(u.expires_at).getTime() > nowMs),
+        {
+          jti_hash: jtiHash,
+          family,
+          expires_at: tombstoneExpiry,
+          rotated_at: new Date(nowMs).toISOString(),
+          replaced_by_jti_hash: nextJtiHash,
+        },
+      ].slice(-100);
       registerRefreshSession(user, issued);
+      refreshGraceCache.set(`${user.user_id}:${jtiHash}`, {
+        issued,
+        expiresAtMs: nowMs + REFRESH_CONCURRENCY_GRACE_MS,
+      });
       return { kind: 'rotated', user, accessToken, issued };
     });
     if (!saved.ok) return;
@@ -896,12 +1062,14 @@ export function createApiRouter(): Router {
       });
       return;
     }
-    if (saved.value.kind !== 'rotated') {
+    if (saved.value.kind !== 'rotated' && saved.value.kind !== 'grace') {
       clearRefreshCookie(req, res);
       res.status(401).json({ detail: 'Session expired or revoked. Please sign in again.' });
       return;
     }
-    setIssuedRefreshCookie(req, res, saved.value.issued);
+    if (saved.value.issued) {
+      setIssuedRefreshCookie(req, res, saved.value.issued);
+    }
     res.json({
       access_token: saved.value.accessToken,
       token_type: 'bearer',
@@ -909,9 +1077,8 @@ export function createApiRouter(): Router {
     });
   });
 
-  // Per-device logout: revokes only this device's refresh family and the
-  // presented access token. Works with an expired access token as long as
-  // the refresh cookie is present, and is idempotent when already signed out.
+  // Per-device logout: revokes only this device's refresh family, presented access
+  // token, and this device's Auto-Track token (leaving other devices active).
   router.post('/auth/logout', async (req: Request, res: Response) => {
     const cookies = parseCookies(req);
     const rawRefresh = cookies[REFRESH_COOKIE_NAME];
@@ -934,16 +1101,19 @@ export function createApiRouter(): Router {
         if (!target) return;
         const ext = extUser(target);
         ensureUserSecurityDefaults(ext);
+        let logoutFamily: string | null = null;
         if (verifiedRefresh?.jti) {
           const jtiHash = hashTokenId(verifiedRefresh.jti);
           const session = getRefreshSessions(ext).find((sess) => sess.jti_hash === jtiHash);
-          const family = session?.family || verifiedRefresh.family;
-          if (family) {
-            ext.refresh_sessions = getRefreshSessions(ext).filter((sess) => sess.family !== family);
+          logoutFamily = session?.family || verifiedRefresh.family || null;
+          if (logoutFamily) {
+            ext.refresh_sessions = getRefreshSessions(ext).filter((sess) => sess.family !== logoutFamily);
           }
         }
+        let logoutAccessHash: string | null = null;
         if (verifiedAccess && verifiedAccess.user_id === userId) {
           if (verifiedAccess.jti) {
+            logoutAccessHash = hashTokenId(verifiedAccess.jti);
             revokeAccessJti(target, verifiedAccess.jti, verifiedAccess.exp);
           } else {
             // Legacy access token without a jti cannot be denylisted alone.
@@ -951,9 +1121,23 @@ export function createApiRouter(): Router {
             revokeAllRefreshSessions(target);
           }
         }
+        const nowMs = Date.now();
+        let activeAt = getActiveAutoTrackJtis(ext).filter(
+          (rec) => new Date(rec.expires_at).getTime() > nowMs,
+        );
         if (verifiedAutoTrack && verifiedAutoTrack.user_id === userId && verifiedAutoTrack.jti) {
+          const atHash = hashTokenId(verifiedAutoTrack.jti);
           revokeAccessJti(target, verifiedAutoTrack.jti, verifiedAutoTrack.exp);
+          activeAt = activeAt.filter((rec) => rec.jti_hash !== atHash);
         }
+        if (logoutFamily || logoutAccessHash) {
+          activeAt = activeAt.filter((rec) => {
+            if (logoutFamily && rec.family === logoutFamily) return false;
+            if (logoutAccessHash && rec.access_jti_hash === logoutAccessHash) return false;
+            return true;
+          });
+        }
+        ext.active_autotrack_jtis = activeAt;
         ext.active_autotrack_jti = null;
       });
       if (!saved.ok) return;
@@ -965,21 +1149,41 @@ export function createApiRouter(): Router {
   router.post('/auth/autotrack-token', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
     const userId = req.currentUser!.user_id;
     const rememberMe = req.currentUser?.rm === true;
+    const cookies = parseCookies(req);
+    const rawRefresh = cookies[REFRESH_COOKIE_NAME];
+    const verifiedRefresh = rawRefresh ? verifyRefreshToken(rawRefresh) : null;
+    const deviceFamily =
+      verifiedRefresh && verifiedRefresh.user_id === userId ? verifiedRefresh.family : null;
+    const accessJtiHash = req.currentUser?.jti ? hashTokenId(req.currentUser.jti) : null;
+
     const saved = await persistOrFail(res, () => {
       const target = store.users.find((u) => u.user_id === userId);
       if (!target) return null;
       const ext = extUser(target);
       ensureUserSecurityDefaults(ext);
+      const nowMs = Date.now();
       const issued = createAutoTrackToken({
         sub: target.user_id,
         tv: target.token_version ?? 1,
         rm: rememberMe,
       });
-      // Replace any prior active Auto-Track record so only 1 token stays valid.
-      ext.active_autotrack_jti = {
-        jti_hash: hashTokenId(issued.jti),
-        expires_at: issued.expires_at,
-      };
+      // Multi-device support: keep other devices' Auto-Track tokens active.
+      // Replace only a previous token from this same refresh family (same device re-syncing).
+      const kept = getActiveAutoTrackJtis(ext).filter((rec) => {
+        if (new Date(rec.expires_at).getTime() <= nowMs) return false;
+        if (deviceFamily && rec.family === deviceFamily) return false;
+        return true;
+      });
+      ext.active_autotrack_jtis = [
+        ...kept,
+        {
+          jti_hash: hashTokenId(issued.jti),
+          expires_at: issued.expires_at,
+          family: deviceFamily,
+          access_jti_hash: accessJtiHash,
+        },
+      ].slice(-10);
+      ext.active_autotrack_jti = null;
       return issued;
     });
     if (!saved.ok) return;
@@ -1004,15 +1208,41 @@ export function createApiRouter(): Router {
           ? req.headers['x-kuberix-autotrack-token'].trim()
           : '';
     const verified = rawAutoTrack ? verifyAutoTrackToken(rawAutoTrack) : null;
+    const revokeAll = req.query.all === '1' || req.query.all === 'true' || req.body?.all === true;
+    const cookies = parseCookies(req);
+    const rawRefresh = cookies[REFRESH_COOKIE_NAME];
+    const verifiedRefresh = rawRefresh ? verifyRefreshToken(rawRefresh) : null;
+    const deviceFamily =
+      verifiedRefresh && verifiedRefresh.user_id === userId ? verifiedRefresh.family : null;
+    const accessJtiHash = req.currentUser?.jti ? hashTokenId(req.currentUser.jti) : null;
+
     const saved = await persistOrFail(res, () => {
       const target = store.users.find((u) => u.user_id === userId);
       if (!target) return;
       const ext = extUser(target);
       ensureUserSecurityDefaults(ext);
-      ext.active_autotrack_jti = null;
-      if (verified && verified.user_id === userId && verified.jti) {
+      const nowMs = Date.now();
+      let activeAt = getActiveAutoTrackJtis(ext).filter(
+        (rec) => new Date(rec.expires_at).getTime() > nowMs,
+      );
+      if (revokeAll) {
+        activeAt = [];
+      } else if (verified && verified.user_id === userId && verified.jti) {
+        const atHash = hashTokenId(verified.jti);
         revokeAccessJti(target, verified.jti, verified.exp);
+        activeAt = activeAt.filter((rec) => rec.jti_hash !== atHash);
+      } else if (deviceFamily || accessJtiHash) {
+        // Scope revocation to this device/session so other devices remain unaffected.
+        activeAt = activeAt.filter((rec) => {
+          if (deviceFamily && rec.family === deviceFamily) return false;
+          if (accessJtiHash && rec.access_jti_hash === accessJtiHash) return false;
+          return true;
+        });
+      } else {
+        activeAt = [];
       }
+      ext.active_autotrack_jtis = activeAt;
+      ext.active_autotrack_jti = null;
     });
     if (!saved.ok) return;
     res.json({ message: 'Auto-Track background token revoked' });
@@ -1140,27 +1370,42 @@ export function createApiRouter(): Router {
       res.status(400).json({ detail: 'No email address associated with this account' });
       return;
     }
-    if (user.email_verified && !user.pending_email) {
-      res.json({ message: 'Your email address is already verified.', already_verified: true });
+    const nowMs = Date.now();
+    const activePendingEmail = hasActivePendingEmail(user, nowMs) ? user.pending_email : null;
+    const activePendingPhone = hasActivePendingPhone(user, nowMs) ? user.pending_phone : null;
+    if (user.email_verified && !activePendingEmail && !activePendingPhone) {
+      res.json({ message: 'Your contact details are already verified.', already_verified: true });
+      return;
+    }
+
+    // Fail closed whenever Brevo email delivery is not configured (never claim 200 sent).
+    if (!isEmailServiceConfigured()) {
+      res.status(503).json({
+        detail: 'Email verification service is temporarily unavailable.',
+        verification_email_sent: false,
+      });
       return;
     }
 
     // The code is always sent to (and bound to) the address being verified:
-    // the pending new address when a contact change is in flight.
-    const targetEmail = (user.pending_email || user.email)!;
-    const nowMs = Date.now();
+    // the pending new address when an email change is in flight.
+    const targetEmail = (activePendingEmail || user.email)!;
     const otpCode = String(crypto.randomInt(100000, 1000000));
 
     type ReserveOutcome =
-      | { kind: 'reserved'; otpId: number | string }
+      | { kind: 'reserved'; otpId: number | string; pendingEmail: string | null; pendingPhone: string | null }
       | { kind: 'wait'; waitSec: number }
       | { kind: 'budget' };
     const reserved = await persistOrFail(res, (): ReserveOutcome => {
+      pruneExpiredPendingContacts(nowMs);
       const target = store.users.find((u) => u.user_id === user.user_id);
       if (!target) return { kind: 'budget' };
       const spend = spendOtpBudget(target, 'verify', nowMs);
       if (spend && 'waitSec' in spend) return { kind: 'wait', waitSec: spend.waitSec };
       if (spend && 'budgetExhausted' in spend) return { kind: 'budget' };
+      const nextExpIso = new Date(nowMs + PENDING_CONTACT_TTL_MS).toISOString();
+      if (target.pending_email) target.pending_email_expires_at = nextExpIso;
+      if (target.pending_phone) target.pending_phone_expires_at = nextExpIso;
       store.emailVerificationOtps
         .filter((o) => o.user_id === user.user_id && !o.used)
         .forEach((o) => {
@@ -1174,10 +1419,15 @@ export function createApiRouter(): Router {
         otp_hash: hashOtpForTarget(user.user_id, targetEmail, otpCode),
         attempts: 0,
         used: false,
-        expires_at: new Date(nowMs + 15 * 60 * 1000).toISOString(),
+        expires_at: nextExpIso,
         created_at: new Date(nowMs).toISOString(),
       });
-      return { kind: 'reserved', otpId };
+      return {
+        kind: 'reserved',
+        otpId,
+        pendingEmail: target.pending_email ?? null,
+        pendingPhone: target.pending_phone ?? null,
+      };
     });
     if (!reserved.ok) return;
     if (reserved.value.kind === 'wait') {
@@ -1207,36 +1457,24 @@ export function createApiRouter(): Router {
       });
     };
 
-    if (isEmailServiceConfigured()) {
-      try {
-        await sendContactVerificationEmail(targetEmail, user.name, otpCode);
-      } catch {
-        await refundAndInvalidate();
-        if (!res.headersSent) {
-          res.status(502).json({ detail: 'Could not deliver verification email. Please try again shortly.' });
-        }
-        return;
-      }
-      res.json({
-        message: 'Verification code sent to your email address.',
-        expires_in_minutes: 15,
-        pending_email: user.pending_email ?? null,
-      });
-      return;
-    }
-
-    if (process.env.NODE_ENV === 'production') {
+    try {
+      await sendContactVerificationEmail(targetEmail, user.name, otpCode);
+    } catch {
       await refundAndInvalidate();
       if (!res.headersSent) {
-        res.status(503).json({ detail: 'Email verification service is temporarily unavailable.' });
+        res.status(502).json({
+          detail: 'Could not deliver verification email. Please try again shortly.',
+          verification_email_sent: false,
+        });
       }
       return;
     }
-
     res.json({
-      message: 'Verification code generated (email delivery is not configured in local dev).',
+      message: 'Verification code sent to your email address.',
       expires_in_minutes: 15,
-      pending_email: user.pending_email ?? null,
+      pending_email: reserved.value.pendingEmail,
+      pending_phone: reserved.value.pendingPhone,
+      verification_email_sent: true,
     });
   });
 
@@ -1252,13 +1490,15 @@ export function createApiRouter(): Router {
       | { kind: 'error'; error: string; status: 400 | 404 | 409 }
       | { kind: 'verified'; user: UserRecord; accessToken?: string; issued?: IssuedRefreshToken };
     const saved = await persistOrFail(res, (): ConfirmOutcome => {
+      const nowMs = Date.now();
+      pruneExpiredPendingContacts(nowMs);
       const target = store.users.find((u) => u.user_id === userId);
       if (!target) return { kind: 'error', error: 'Account not found', status: 404 };
       const expectedTarget = target.pending_email || target.email;
       const row = store.emailVerificationOtps
         .filter((o) => o.user_id === userId && !o.used)
         .sort((a, b) => b.created_at.localeCompare(a.created_at) || String(b.id).localeCompare(String(a.id)))[0];
-      if (!row || !expectedTarget || Date.now() > new Date(row.expires_at).getTime() || row.attempts >= 5) {
+      if (!row || !expectedTarget || nowMs > new Date(row.expires_at).getTime() || row.attempts >= 5) {
         if (row) row.used = true;
         return { kind: 'error', error: 'Invalid or expired verification code.', status: 400 };
       }
@@ -1277,22 +1517,50 @@ export function createApiRouter(): Router {
         if (row.attempts >= 5) row.used = true;
         return { kind: 'error', error: 'Invalid or expired verification code.', status: 400 };
       }
+
+      const applyingPendingEmail = Boolean(
+        target.pending_email && target.pending_email.trim().toLowerCase() === row.email.trim().toLowerCase(),
+      );
+      const applyingPendingPhone = Boolean(target.pending_phone);
+
+      // Check uniqueness conflicts BEFORE marking row.used = true so a conflict
+      // never silently burns a valid OTP into a spurious 400 on retry.
+      if (
+        applyingPendingEmail &&
+        store.users.some((u) => u.email === target.pending_email && u.user_id !== target.user_id)
+      ) {
+        return { kind: 'error', error: 'Unable to verify this email address.', status: 409 };
+      }
+      if (
+        applyingPendingPhone &&
+        store.users.some((u) => phoneEquals(u.phone, target.pending_phone) && u.user_id !== target.user_id)
+      ) {
+        return { kind: 'error', error: 'Unable to verify this phone number.', status: 409 };
+      }
+
       row.used = true;
-      if (target.pending_email && target.pending_email === row.email) {
-        if (store.users.some((u) => u.email === target.pending_email && u.user_id !== target.user_id)) {
-          return { kind: 'error', error: 'Unable to verify this email address.', status: 409 };
-        }
-        // Apply the new address only now that ownership is proven. Revoke
-        // other devices and hand this device fresh tokens.
+      if (applyingPendingEmail && target.pending_email) {
         target.email = target.pending_email;
         target.pending_email = null;
+        target.pending_email_expires_at = null;
         target.email_verified = true;
+      } else {
+        target.email_verified = true;
+      }
+      if (applyingPendingPhone && target.pending_phone) {
+        target.phone = target.pending_phone;
+        target.pending_phone = null;
+        target.pending_phone_expires_at = null;
+        target.phone_verified = true;
+      }
+      if (applyingPendingEmail || applyingPendingPhone) {
+        // Apply contact changes only now that verification is proven. Revoke
+        // other devices and hand this device fresh tokens.
         target.token_version = (target.token_version ?? 1) + 1;
         revokeAllRefreshSessions(target);
         const tokens = mintTokens(target, rememberMe);
         return { kind: 'verified', user: target, ...tokens };
       }
-      target.email_verified = true;
       return { kind: 'verified', user: target };
     });
     if (!saved.ok) return;
@@ -1302,7 +1570,7 @@ export function createApiRouter(): Router {
     }
     if (saved.value.issued) setIssuedRefreshCookie(req, res, saved.value.issued);
     res.json({
-      message: 'Email verified successfully.',
+      message: 'Contact details verified successfully.',
       user: toPublicUser(saved.value.user),
       ...(saved.value.accessToken ? { access_token: saved.value.accessToken } : {}),
     });
@@ -1323,6 +1591,7 @@ export function createApiRouter(): Router {
       res.status(400).json({ detail: 'Name is required (max 100 chars)' });
       return;
     }
+    if (rejectIfOtpLeak(res, name)) return;
     if (!isValidEmail(email)) {
       res.status(400).json({ detail: 'Please enter a valid email address (max 150 chars)' });
       return;
@@ -1332,10 +1601,16 @@ export function createApiRouter(): Router {
       return;
     }
 
-    const emailChanging = user.email !== email && user.pending_email !== email;
-    const cancellingPending = user.email === email && Boolean(user.pending_email);
-    const phoneChanging = !phoneEquals(user.phone, phoneNorm.value);
-    const contactChanging = emailChanging || cancellingPending || phoneChanging;
+    const nowMs = Date.now();
+    const activePendingEmail = hasActivePendingEmail(user, nowMs) ? user.pending_email : null;
+    const activePendingPhone = hasActivePendingPhone(user, nowMs) ? user.pending_phone : null;
+
+    const emailChanging = user.email !== email && activePendingEmail !== email;
+    const cancellingPendingEmail = user.email === email && Boolean(user.pending_email);
+    const phoneChanging = !phoneEquals(user.phone, phoneNorm.value) && !phoneEquals(activePendingPhone, phoneNorm.value);
+    const cancellingPendingPhone = phoneEquals(user.phone, phoneNorm.value) && Boolean(user.pending_phone);
+    const contactChanging =
+      emailChanging || cancellingPendingEmail || phoneChanging || cancellingPendingPhone;
     if (contactChanging) {
       const currentPassword = String(body.current_password || '');
       if (!currentPassword) {
@@ -1350,72 +1625,160 @@ export function createApiRouter(): Router {
       }
     }
 
+    const needsVerification = emailChanging || phoneChanging;
+    if (needsVerification && !isEmailServiceConfigured()) {
+      res.status(503).json({
+        detail: 'Email verification service is temporarily unavailable. Contact changes require verification.',
+        verification_email_sent: false,
+      });
+      return;
+    }
+
     const rememberMe = req.currentUser?.rm === true;
     const otpCode = String(crypto.randomInt(100000, 1000000));
     type ProfileOutcome =
       | { kind: 'notFound' }
       | { kind: 'conflict' }
+      | { kind: 'rateLimited'; detail: string }
       | {
           kind: 'ok';
           user: UserRecord;
           accessToken?: string;
           issued?: IssuedRefreshToken;
-          verificationEmailQueued: boolean;
+          verifyTargetEmail: string | null;
+          otpId: number | string | null;
+          prevPendingEmail: string | null;
+          prevPendingEmailExp: string | null;
+          prevPendingPhone: string | null;
+          prevPendingPhoneExp: string | null;
         };
     const saved = await persistOrFail(res, (): ProfileOutcome => {
+      const mutNowMs = Date.now();
+      pruneExpiredPendingContacts(mutNowMs);
       const target = store.users.find((u) => u.user_id === req.currentUser?.user_id);
       if (!target) return { kind: 'notFound' };
-      if (store.users.some((u) => u.email === email && u.user_id !== target.user_id)) {
+      if (
+        store.users.some(
+          (u) =>
+            u.user_id !== target.user_id &&
+            (u.email === email || (hasActivePendingEmail(u, mutNowMs) && u.pending_email === email)),
+        )
+      ) {
         return { kind: 'conflict' };
       }
-      if (store.users.some((u) => phoneEquals(u.phone, phoneNorm.value) && u.user_id !== target.user_id)) {
+      if (
+        store.users.some(
+          (u) =>
+            u.user_id !== target.user_id &&
+            (phoneEquals(u.phone, phoneNorm.value) ||
+              (hasActivePendingPhone(u, mutNowMs) && phoneEquals(u.pending_phone, phoneNorm.value))),
+        )
+      ) {
         return { kind: 'conflict' };
       }
-      target.name = name;
-      if (phoneChanging) target.phone = phoneNorm.value;
-      let verificationEmailQueued = false;
-      if (emailChanging) {
-        // Do NOT apply the new email yet: park it as pending and verify
-        // ownership of the new address first. The current email (and its
-        // verified status) stays in force until confirmation.
-        target.pending_email = email;
-        const spend = spendOtpBudget(target, 'verify');
-        if (!spend) {
-          if (extUser(target).otp_budget) extUser(target).otp_budget!.last_verify_sent_at = null;
-          store.emailVerificationOtps
-            .filter((o) => o.user_id === target.user_id && !o.used)
-            .forEach((o) => {
-              o.used = true;
-            });
-          store.emailVerificationOtps.push({
-            id: store.nextId('emailOtp'),
-            user_id: target.user_id,
-            email,
-            otp_hash: hashOtpForTarget(target.user_id, email, otpCode),
-            attempts: 0,
-            used: false,
-            expires_at: new Date(Date.now() + 15 * 60 * 1000).toISOString(),
-            created_at: new Date().toISOString(),
-          });
-          verificationEmailQueued = isEmailServiceConfigured();
+
+      const prevPendingEmail = target.pending_email ?? null;
+      const prevPendingEmailExp = target.pending_email_expires_at ?? null;
+      const prevPendingPhone = target.pending_phone ?? null;
+      const prevPendingPhoneExp = target.pending_phone_expires_at ?? null;
+
+      let verifyTargetEmail: string | null = null;
+      let otpId: number | string | null = null;
+      const nextExpIso = new Date(mutNowMs + PENDING_CONTACT_TTL_MS).toISOString();
+
+      if (needsVerification) {
+        const spend = spendOtpBudget(target, 'verify', mutNowMs);
+        if (spend && 'waitSec' in spend) {
+          return {
+            kind: 'rateLimited',
+            detail: `Please wait ${spend.waitSec}s before requesting another verification code.`,
+          };
         }
-      } else if (cancellingPending) {
+        if (spend && 'budgetExhausted' in spend) {
+          return {
+            kind: 'rateLimited',
+            detail: 'Daily verification-code limit reached for this account. Please try again tomorrow.',
+          };
+        }
+        if (extUser(target).otp_budget) extUser(target).otp_budget!.last_verify_sent_at = null;
+      }
+
+      target.name = name;
+
+      if (emailChanging) {
+        // Park the new email as pending (with 15m TTL) until ownership is proven via OTP.
+        target.pending_email = email;
+        target.pending_email_expires_at = nextExpIso;
+      } else if (cancellingPendingEmail) {
         target.pending_email = null;
+        target.pending_email_expires_at = null;
+      }
+
+      if (phoneChanging) {
+        // Park the new phone as pending (with 15m TTL) until verified via OTP — never apply unverified!
+        target.pending_phone = phoneNorm.value;
+        target.pending_phone_expires_at = nextExpIso;
+      } else if (cancellingPendingPhone) {
+        target.pending_phone = null;
+        target.pending_phone_expires_at = null;
+      }
+
+      if (needsVerification) {
+        verifyTargetEmail = (target.pending_email || target.email)!;
         store.emailVerificationOtps
           .filter((o) => o.user_id === target.user_id && !o.used)
           .forEach((o) => {
             o.used = true;
           });
+        otpId = store.nextId('emailOtp');
+        store.emailVerificationOtps.push({
+          id: otpId,
+          user_id: target.user_id,
+          email: verifyTargetEmail,
+          otp_hash: hashOtpForTarget(target.user_id, verifyTargetEmail, otpCode),
+          attempts: 0,
+          used: false,
+          expires_at: nextExpIso,
+          created_at: new Date(mutNowMs).toISOString(),
+        });
+      } else if (cancellingPendingEmail || cancellingPendingPhone) {
+        if (!target.pending_email && !target.pending_phone) {
+          store.emailVerificationOtps
+            .filter((o) => o.user_id === target.user_id && !o.used)
+            .forEach((o) => {
+              o.used = true;
+            });
+        }
       }
+
       if (!contactChanging) {
-        return { kind: 'ok', user: target, verificationEmailQueued };
+        return {
+          kind: 'ok',
+          user: target,
+          verifyTargetEmail,
+          otpId,
+          prevPendingEmail,
+          prevPendingEmailExp,
+          prevPendingPhone,
+          prevPendingPhoneExp,
+        };
       }
       // Contact change revokes other devices; this device gets fresh tokens
       // with its original remember-me preference (never silently escalated).
       target.token_version = (target.token_version ?? 1) + 1;
       revokeAllRefreshSessions(target);
       const tokens = mintTokens(target, rememberMe);
-      return { kind: 'ok', user: target, ...tokens, verificationEmailQueued };
+      return {
+        kind: 'ok',
+        user: target,
+        ...tokens,
+        verifyTargetEmail,
+        otpId,
+        prevPendingEmail,
+        prevPendingEmailExp,
+        prevPendingPhone,
+        prevPendingPhoneExp,
+      };
     });
     if (!saved.ok) return;
     if (saved.value.kind === 'notFound') {
@@ -1426,24 +1789,60 @@ export function createApiRouter(): Router {
       res.status(409).json({ detail: 'Unable to update contact details with those values.' });
       return;
     }
-    const updatedUser = saved.value.user;
-    if (saved.value.verificationEmailQueued && updatedUser.pending_email) {
-      void sendContactVerificationEmail(updatedUser.pending_email, updatedUser.name, otpCode).catch(
-        (err) => {
-          console.error(
-            '[auth] Pending-email verification send failed:',
-            err instanceof Error ? err.message : err,
-          );
-        },
-      );
+    if (saved.value.kind === 'rateLimited') {
+      res.status(429).json({ detail: saved.value.detail });
+      return;
     }
+
+    const updatedUser = saved.value.user;
+    let verificationEmailSent = false;
+    if (saved.value.verifyTargetEmail) {
+      try {
+        await sendContactVerificationEmail(saved.value.verifyTargetEmail, updatedUser.name, otpCode);
+        verificationEmailSent = true;
+      } catch (err) {
+        console.error(
+          '[auth] Contact-change verification email failed:',
+          err instanceof Error ? err.message : err,
+        );
+        const failedOtpId = saved.value.otpId;
+        const { prevPendingEmail, prevPendingEmailExp, prevPendingPhone, prevPendingPhoneExp } = saved.value;
+        await commitMutation(() => {
+          if (failedOtpId !== null) {
+            const row = store.emailVerificationOtps.find((o) => String(o.id) === String(failedOtpId));
+            if (row) row.used = true;
+          }
+          const target = store.users.find((u) => u.user_id === updatedUser.user_id);
+          if (target) {
+            target.pending_email = prevPendingEmail;
+            target.pending_email_expires_at = prevPendingEmailExp;
+            target.pending_phone = prevPendingPhone;
+            target.pending_phone_expires_at = prevPendingPhoneExp;
+            const budget = otpBudgetForToday(target);
+            budget.verify_sent = Math.max(0, budget.verify_sent - 1);
+            budget.last_verify_sent_at = null;
+            extUser(target).otp_budget = budget;
+          }
+        }).catch(() => {});
+        if (saved.value.issued && saved.value.accessToken) {
+          setIssuedRefreshCookie(req, res, saved.value.issued);
+        }
+        res.status(502).json({
+          detail: 'Could not deliver verification email. Contact change was not applied; please try again shortly.',
+          verification_email_sent: false,
+          ...(saved.value.accessToken ? { access_token: saved.value.accessToken } : {}),
+        });
+        return;
+      }
+    }
+
     if (saved.value.issued && saved.value.accessToken) {
       setIssuedRefreshCookie(req, res, saved.value.issued);
       res.json({
         ...toPublicUser(updatedUser),
         access_token: saved.value.accessToken,
-        pending_verification: Boolean(updatedUser.pending_email),
-        verification_email_sent: saved.value.verificationEmailQueued,
+        pending_verification: Boolean(updatedUser.pending_email || updatedUser.pending_phone),
+        verification_email_sent: verificationEmailSent,
       });
       return;
     }
@@ -1613,19 +2012,32 @@ export function createApiRouter(): Router {
     if (!reserved.ok) return;
 
     if (reserved.value.sent) {
-      // Fire-and-forget: awaiting Brevo would make existing-account responses
-      // measurably slower than unknown-account ones (timing enumeration).
       const otpId = reserved.value.otpId;
-      void sendPasswordResetEmail(targetEmail, user.name, otpCode).catch((err) => {
+      try {
+        await sendPasswordResetEmail(targetEmail, user.name, otpCode);
+      } catch (err) {
         console.error(
           '[auth] Password reset email delivery failed:',
           err instanceof Error ? err.message : err,
         );
-        void commitMutation(() => {
+        forgotCooldownMap.delete(identHash);
+        await commitMutation(() => {
           const row = store.passwordResetOtps.find((o) => String(o.id) === String(otpId));
           if (row) row.used = true;
+          const target = store.users.find((u) => u.user_id === user.user_id);
+          if (target) {
+            const budget = otpBudgetForToday(target);
+            budget.reset_sent = Math.max(0, budget.reset_sent - 1);
+            budget.last_reset_sent_at = null;
+            extUser(target).otp_budget = budget;
+          }
         }).catch(() => {});
-      });
+        await ensureMinimumElapsed(startedAt, 250);
+        res.status(502).json({
+          detail: 'Could not deliver password reset email. Please try again shortly.',
+        });
+        return;
+      }
     }
 
     await ensureMinimumElapsed(startedAt, 250);
@@ -1781,6 +2193,7 @@ export function createApiRouter(): Router {
         return;
       }
       for (const [rawKey, rawVal] of entries) {
+        if (rejectIfOtpLeak(res, String(rawKey))) return;
         const key = cleanBudgetCategoryName(rawKey);
         if (!key) {
           res.status(422).json({ detail: `Invalid budget category name: "${String(rawKey).slice(0, 40)}"` });
@@ -1807,6 +2220,7 @@ export function createApiRouter(): Router {
       }
       const seen = new Set<string>();
       for (const item of body.custom_categories) {
+        if (rejectIfOtpLeak(res, String(item))) return;
         const cleaned = cleanBudgetCategoryName(item);
         if (!cleaned) {
           res.status(422).json({ detail: `Invalid custom category name: "${String(item).slice(0, 40)}"` });
@@ -1882,6 +2296,7 @@ export function createApiRouter(): Router {
     const source = stripControlChars(req.body?.source || 'Salary').trim().slice(0, 100) || 'Salary';
     const rawNote = req.body?.note;
     const note = rawNote ? stripControlChars(rawNote).trim().slice(0, 255) || null : null;
+    if (rejectIfOtpLeak(res, source, note)) return;
     const userId = req.currentUser!.user_id;
     const createdAt = parsedDate.iso || new Date().toISOString();
 
@@ -1943,6 +2358,7 @@ export function createApiRouter(): Router {
         ? stripControlChars(req.body.note).trim().slice(0, 255) || null
         : null
       : undefined;
+    if (rejectIfOtpLeak(res, nextSource, nextNote)) return;
 
     const saved = await persistOrFail(res, () => {
       const inc = store.incomes.find(
@@ -2024,6 +2440,7 @@ export function createApiRouter(): Router {
     }
     const rawDesc = req.body?.description;
     const description = rawDesc ? stripControlChars(rawDesc).trim().slice(0, 255) || null : null;
+    if (rejectIfOtpLeak(res, category, description)) return;
     const userId = req.currentUser!.user_id;
     const createdAt = parsedDate.iso || new Date().toISOString();
 
@@ -2107,6 +2524,7 @@ export function createApiRouter(): Router {
         ? stripControlChars(req.body.description).trim().slice(0, 255) || null
         : null
       : undefined;
+    if (rejectIfOtpLeak(res, nextCategory, nextDesc)) return;
 
     const saved = await persistOrFail(res, () => {
       const expense = store.expenses.find(
@@ -2660,6 +3078,13 @@ export function createApiRouter(): Router {
     if (items.length === 0 || items.length > 200) {
       res.status(400).json({ detail: 'Provide between 1 and 200 transactions to import' });
       return;
+    }
+
+    // Write-side OTP block: reject any batch containing OTP/verification-code strings verbatim.
+    for (const item of items) {
+      const rawCat = item?.category ? stripControlChars(item.category).trim() : '';
+      const rawDesc = item?.description ? stripControlChars(item.description).trim() : '';
+      if (rejectIfOtpLeak(res, rawCat, rawDesc)) return;
     }
 
     const userId = req.currentUser!.user_id;
