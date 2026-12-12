@@ -193,6 +193,17 @@ export function detectTxType(fullText: string): 'income' | 'expense' | null {
   return null;
 }
 
+
+/** Normalize Indic/fullwidth digits to ASCII for OTP detection only. */
+export function normalizeOtpDigits(raw: string | null | undefined): string {
+  return (raw || '').replace(/[\u0966-\u096F\u09E6-\u09EF\u0A66-\u0A6F\u0AE6-\u0AEF\u0B66-\u0B6F\u0BE6-\u0BEF\u0C66-\u0C6F\u0CE6-\u0CEF\u0D66-\u0D6F\uFF10-\uFF19]/g, (ch) => {
+    const code = ch.codePointAt(0) || 48;
+    const bases = [0x0966,0x09e6,0x0a66,0x0ae6,0x0b66,0x0be6,0x0c66,0x0ce6,0x0d66,0xff10];
+    const base = bases.find((b) => code >= b && code <= b + 9) ?? 48;
+    return String(code - base);
+  });
+}
+
 // Digit patterns covering 3-9 digit compact OTPs, 9-digit OTPs, and spaced/hyphenated groups
 // (e.g. "123 456", "123-456", "1 2 3 4 5 6", "12 34 56", "123 456 789", "123456789").
 const OTP_DIGITS_3_TO_9 = '(?:\\d(?:[\\s-]\\d){3,8}|\\d{2,4}(?:[\\s-]\\d{2,4}){1,2}|\\d{3,9})';
@@ -209,7 +220,7 @@ const SPACED_OTP_RE =
   /(?<![A-Za-z0-9+\-.₹])(?:\d(?:[\s-]\d){3,8}|\d{3}[\s-]\d{3}(?:[\s-]\d{3})?|\d{2}\s\d{2}\s\d{2}(?:\s\d{2})?)(?![A-Za-z0-9-])/;
 
 const BARE_OTP_CONTEXT_RE = new RegExp(
-  `(?:<#>\\s*(?:G-)?${OTP_DIGITS_4_TO_9}|(?<![A-Za-z0-9])G-\\d{4,9}\\b|\\b(?:use|enter|input|type|submit|key\\s+in|verify\\s+with)\\s+(?:G-)?${OTP_DIGITS_4_TO_9}(?!\\d)|(?<![₹\\d.,])(?:G-)?${OTP_DIGITS_4_TO_9}\\s+(?:is\\s+)?(?:valid\\s+for|expires?\\s+in|to\\s+(?:verify|confirm|authori[sz]e|approve|complete|authenticate|proceed|login|log\\s+in|sign\\s+in)|for\\s+(?:your\\s+)?(?:verification|authentication|login|sign[\\s-]?in|payment|purchase|txn|transaction|order))\\b|^\\s*(?:G-)?${OTP_DIGITS_4_TO_9}\\s*(?:[-:|—]\\s*|is\\s+(?:for|your)\\s+))`,
+  `(?:<#>\\s*(?:G-)?${OTP_DIGITS_4_TO_9}|(?<![A-Za-z0-9])G-\\d{4,9}\\b|\\b(?:use|enter|input|type|submit|key\\s+in|verify(?:\\s+with)?|confirm)\\s*(?:G-)?${OTP_DIGITS_4_TO_9}(?!\\d)|(?<![₹\\d.,])(?:G-)?${OTP_DIGITS_4_TO_9}\\s+(?:is\\s+)?(?:valid\\s+for|expires?\\s+in|to\\s+(?:verify|confirm|authori[sz]e|approve|complete|authenticate|proceed|login|log\\s+in|sign\\s+in)|for\\s+(?:your\\s+)?(?:verification|authentication|login|sign[\\s-]?in|payment|purchase|txn|transaction|order))\\b|^\\s*(?:G-)?${OTP_DIGITS_4_TO_9}\\s*(?:[-:|—]\\s*|is\\s+(?:for|your)\\s+))`,
   'i',
 );
 
@@ -219,26 +230,26 @@ const VALID_FOR_WITH_CODE_RE = new RegExp(
 );
 
 const OTP_SIGNAL_RE = new RegExp(
-  `(?<![A-Za-z])(?:otp|one[\\s-]?time[\\s-]?password|verification[\\s-]?code|auth(?:entication)?[\\s-]?code|security[\\s-]?code|passcode|mpin|tpin|m-pin|cvv)(?![A-Za-z])|\\b(?:do\\s+not|don'?t|never)\\s+share\\b|(?<![A-Za-z])(?:code|pin)(?![A-Za-z])(?:[\\s:=#_-]*)(?:is\\s*[:=-]?\\s*)?${OTP_DIGITS_3_TO_9}(?!\\d)|(?<!\\d)${OTP_DIGITS_3_TO_9}(?:[\\s_-]*)(?:is\\s+(?:the\\s+|your\\s+)?|as\\s+(?:the\\s+|your\\s+)?|-\\s*)?(?:otp|one[\\s-]?time[\\s-]?password|verification[\\s-]?code|auth(?:entication)?[\\s-]?code|security[\\s-]?code|passcode|code|pin|mpin|tpin)\\b`,
+  `(?<![A-Za-z])(?:otp|o[\\s.-]*t[\\s.-]*p|one[\\s-]?time[\\s-]?password|verification[\\s-]?code|auth(?:entication)?[\\s-]?code|security[\\s-]?code|passcode|mpin|tpin|m-pin|cvv)(?![A-Za-z])|\\b(?:do\\s+not|don'?t|never)\\s+share\\b|(?<![A-Za-z])(?:code|pin)(?![A-Za-z])(?:[\\s:=#_-]*)(?:is\\s*[:=-]?\\s*)?${OTP_DIGITS_3_TO_9}(?!\\d)|(?<!\\d)${OTP_DIGITS_3_TO_9}(?:[\\s_-]*)(?:is\\s+(?:the\\s+|your\\s+|my\\s+)?|as\\s+(?:the\\s+|your\\s+|my\\s+)?|-\\s*)?(?:otp|o[\\s.-]*t[\\s.-]*p|one[\\s-]?time[\\s-]?password|verification[\\s-]?code|auth(?:entication)?[\\s-]?code|security[\\s-]?code|passcode|code|pin|mpin|tpin)\\b`,
   'i',
 );
 
 const REDACTED_MARKER_RE = /\[(?:redacted|security warning redacted)\]/i;
 
 const UNREDACTED_OTP_IN_RAW_RE = new RegExp(
-  `(?<![A-Za-z])(?:otp|one[\\s-]?time[\\s-]?password|verification[\\s-]?code|auth(?:entication)?[\\s-]?code|security[\\s-]?code|code|passcode|pin|mpin|tpin|m-pin|cvv)(?![A-Za-z])[^0-9.\\n;]{0,24}${OTP_DIGITS_3_TO_9}(?!\\d)|(?<!\\d)${OTP_DIGITS_3_TO_9}(?=(?:[\\s_-]*)(?:is\\s+(?:the\\s+|your\\s+)?|as\\s+(?:the\\s+|your\\s+)?|-\\s*)?(?:otp|verification[\\s-]?code|one[\\s-]?time[\\s-]?password|passcode|code|pin|mpin|tpin)\\b)|\\b(?:do\\s+not|don'?t|never)\\s+share\\b`,
+  `(?<![A-Za-z])(?:otp|o[\\s.-]*t[\\s.-]*p|one[\\s-]?time[\\s-]?password|verification[\\s-]?code|auth(?:entication)?[\\s-]?code|security[\\s-]?code|code|passcode|pin|mpin|tpin|m-pin|cvv)(?![A-Za-z])[^0-9.\\n;]{0,24}${OTP_DIGITS_3_TO_9}(?!\\d)|(?<!\\d)${OTP_DIGITS_3_TO_9}(?=(?:[\\s_-]*)(?:is\\s+(?:the\\s+|your\\s+|my\\s+)?|as\\s+(?:the\\s+|your\\s+|my\\s+)?|-\\s*)?(?:otp|verification[\\s-]?code|one[\\s-]?time[\\s-]?password|passcode|code|pin|mpin|tpin)\\b)|\\b(?:do\\s+not|don'?t|never)\\s+share\\b`,
   'i',
 );
 
 export function hasBareOtpOnly(raw: string | null | undefined): boolean {
-  const trimmed = (raw || '').trim();
+  const trimmed = normalizeOtpDigits(raw).trim();
   if (!trimmed) return false;
   if (FOUR_DIGIT_YEAR_RE.test(trimmed) || DATE_ONLY_RE.test(trimmed)) return false;
   return BARE_OTP_ONLY_RE.test(trimmed);
 }
 
 export function hasUnredactedOtpInRaw(raw: string | null | undefined): boolean {
-  const s = raw || '';
+  const s = normalizeOtpDigits(raw);
   if (!s.trim()) return false;
   return (
     UNREDACTED_OTP_IN_RAW_RE.test(s) ||
@@ -250,7 +261,7 @@ export function hasUnredactedOtpInRaw(raw: string | null | undefined): boolean {
 }
 
 export function hasOtpSignal(raw: string): boolean {
-  const s = raw || '';
+  const s = normalizeOtpDigits(raw);
   if (!s.trim()) return false;
   return (
     OTP_SIGNAL_RE.test(s) ||
@@ -262,20 +273,20 @@ export function hasOtpSignal(raw: string): boolean {
 }
 
 export function hasOtpLeak(raw: string | null | undefined): boolean {
-  const s = raw || '';
+  const s = normalizeOtpDigits(raw);
   return hasOtpSignal(s) || REDACTED_MARKER_RE.test(s);
 }
 
 const STRIP_KEYWORD_CLAUSE_RE = new RegExp(
-  `(?<![A-Za-z])(?:otp|one[\\s-]?time[\\s-]?password|verification[\\s-]?code|auth(?:entication)?[\\s-]?code|security[\\s-]?code|passcode|mpin|tpin|m-pin|cvv)(?![A-Za-z])(?:[\\s:=#_-]*)(?:(?:is|for|to|of)\\b)?[^.\\n;]{0,60}`,
+  `(?<![A-Za-z])(?:otp|o[\\s.-]*t[\\s.-]*p|one[\\s-]?time[\\s-]?password|verification[\\s-]?code|auth(?:entication)?[\\s-]?code|security[\\s-]?code|passcode|mpin|tpin|m-pin|cvv)(?![A-Za-z])(?:[\\s:=#_-]*)(?:(?:is|for|to|of)\\b)?[^.\\n;]{0,60}`,
   'gi',
 );
 const STRIP_USE_ENTER_RE = new RegExp(
-  `\\b(?:use|enter|input|type|submit|key\\s+in|verify\\s+with)\\s+(?:G-)?${OTP_DIGITS_3_TO_9}(?!\\d)(?:\\s+(?:as|to|for)\\b[^.\\n;]*)?`,
+  `\\b(?:use|enter|input|type|submit|key\\s+in|verify(?:\\s+with)?|confirm)\\s*(?:G-)?${OTP_DIGITS_3_TO_9}(?!\\d)(?:\\s+(?:as|to|for)\\b[^.\\n;]*)?`,
   'gi',
 );
 const STRIP_DIGITS_BEFORE_KW_RE = new RegExp(
-  `(?<!\\d)${OTP_DIGITS_3_TO_9}(?:[\\s_-]*)(?:is\\s+(?:the\\s+|your\\s+)?|as\\s+(?:the\\s+|your\\s+)?|-\\s*)?(?:otp|one[\\s-]?time[\\s-]?password|verification[\\s-]?code|auth(?:entication)?[\\s-]?code|security[\\s-]?code|passcode|code|pin|mpin|tpin)\\b[^.\\n;]*`,
+  `(?<!\\d)${OTP_DIGITS_3_TO_9}(?:[\\s_-]*)(?:is\\s+(?:the\\s+|your\\s+|my\\s+)?|as\\s+(?:the\\s+|your\\s+|my\\s+)?|-\\s*)?(?:otp|o[\\s.-]*t[\\s.-]*p|one[\\s-]?time[\\s-]?password|verification[\\s-]?code|auth(?:entication)?[\\s-]?code|security[\\s-]?code|passcode|code|pin|mpin|tpin)\\b[^.\\n;]*`,
   'gi',
 );
 const STRIP_CODE_PIN_RE = new RegExp(
@@ -294,7 +305,7 @@ const STRIP_SPACED_OTP_RE = new RegExp(SPACED_OTP_RE.source, 'g');
  */
 export function stripOtpAndSecurityClauses(raw: string): string {
   if (hasBareOtpOnly(raw)) return '';
-  return (raw || '')
+  return normalizeOtpDigits(raw)
     .replace(STRIP_KEYWORD_CLAUSE_RE, ' ')
     .replace(STRIP_USE_ENTER_RE, ' ')
     .replace(STRIP_DIGITS_BEFORE_KW_RE, ' ')
@@ -421,7 +432,7 @@ export function parseNotificationPayload(
   rawText: string,
 ) {
   const [sourceKind, resolvedApp] = classifySource(packageName, appName, title, rawText);
-  const fullText = title ? `${title} — ${rawText}`.replace(/^[\s—]+|[\s—]+$/g, '') : rawText.trim();
+  const fullText = normalizeOtpDigits(title ? `${title} — ${rawText}`.replace(/^[\s—]+|[\s—]+$/g, '') : rawText.trim());
   const lowered = fullText.toLowerCase();
 
   const fingerprint = computeFingerprint(packageName, title, rawText);
@@ -438,7 +449,7 @@ export function parseNotificationPayload(
     );
   const looksPreAuthOtpPrompt =
     new RegExp(
-      `\\b(?:use|enter|input|type|submit|key\\s+in|verify\\s+with)\\s+(?:otp|the\\s+otp|(?:G-)?${OTP_DIGITS_3_TO_9}(?!\\d))|(?<![A-Za-z])otp(?:[\\s:=#_-]*${OTP_DIGITS_3_TO_9})?\\s+(?:to\\s+(?:complete|verify|confirm|authori[sz]e|approve|proceed)|for\\s+(?:your\\s+)?(?:txn|transaction|payment|purchase|order))|(?<![₹\\d.,])(?:G-)?${OTP_DIGITS_4_TO_9}\\s+(?:is\\s+)?(?:valid\\s+for|expires?\\s+in|to\\s+(?:verify|confirm|authori[sz]e|approve|complete|authenticate|proceed|login|log\\s+in|sign\\s+in)|for\\s+(?:your\\s+)?(?:verification|authentication|payment|purchase|txn|transaction|order))\\b`,
+      `\\b(?:use|enter|input|type|submit|key\\s+in|verify(?:\\s+with)?|confirm)\\s*(?:otp|the\\s+otp|(?:G-)?${OTP_DIGITS_3_TO_9}(?!\\d))|(?<![A-Za-z])otp(?:[\\s:=#_-]*${OTP_DIGITS_3_TO_9})?\\s+(?:to\\s+(?:complete|verify|confirm|authori[sz]e|approve|proceed)|for\\s+(?:your\\s+)?(?:txn|transaction|payment|purchase|order))|(?<![₹\\d.,])(?:G-)?${OTP_DIGITS_4_TO_9}\\s+(?:is\\s+)?(?:valid\\s+for|expires?\\s+in|to\\s+(?:verify|confirm|authori[sz]e|approve|complete|authenticate|proceed|login|log\\s+in|sign\\s+in)|for\\s+(?:your\\s+)?(?:verification|authentication|payment|purchase|txn|transaction|order))\\b`,
       'i',
     ).test(fullText) ||
     BARE_OTP_CONTEXT_RE.test(fullText) ||
@@ -544,7 +555,7 @@ export function parseNotificationPayload(
 }
 
 const REDACT_OTP_AFTER_KW_RE = new RegExp(
-  `(?<![A-Za-z])(otp|one[\\s-]?time[\\s-]?password|verification[\\s-]?code|auth(?:entication)?[\\s-]?code|security[\\s-]?code|passcode|mpin|tpin|m-pin|pin|cvv)(?![A-Za-z])([^0-9.\\n;]{0,24})${OTP_DIGITS_3_TO_9}(?!\\d)`,
+  `(?<![A-Za-z])(otp|o[\\s.-]*t[\\s.-]*p|one[\\s-]?time[\\s-]?password|verification[\\s-]?code|auth(?:entication)?[\\s-]?code|security[\\s-]?code|passcode|mpin|tpin|m-pin|pin|cvv)(?![A-Za-z])([^0-9.\\n;]{0,24})${OTP_DIGITS_3_TO_9}(?!\\d)`,
   'gi',
 );
 const REDACT_CODE_AFTER_KW_RE = new RegExp(
@@ -552,11 +563,11 @@ const REDACT_CODE_AFTER_KW_RE = new RegExp(
   'gi',
 );
 const REDACT_USE_ENTER_RE = new RegExp(
-  `\\b(use|enter|input|type|submit|key\\s+in|verify\\s+with)\\s+(?:G-)?${OTP_DIGITS_4_TO_9}(?!\\d)`,
+  `\\b(use|enter|input|type|submit|key\\s+in|verify(?:\\s+with)?|confirm)\\s*(?:G-)?${OTP_DIGITS_4_TO_9}(?!\\d)`,
   'gi',
 );
 const REDACT_OTP_BEFORE_KW_RE = new RegExp(
-  `(?<!\\d)${OTP_DIGITS_3_TO_9}(?=(?:[\\s_-]*)(?:is\\s+(?:the\\s+|your\\s+)?|as\\s+(?:the\\s+|your\\s+)?|-\\s*)?(?:otp|verification[\\s-]?code|one[\\s-]?time[\\s-]?password|passcode|code|pin|mpin|tpin)\\b)`,
+  `(?<!\\d)${OTP_DIGITS_3_TO_9}(?=(?:[\\s_-]*)(?:is\\s+(?:the\\s+|your\\s+|my\\s+)?|as\\s+(?:the\\s+|your\\s+|my\\s+)?|-\\s*)?(?:otp|verification[\\s-]?code|one[\\s-]?time[\\s-]?password|passcode|code|pin|mpin|tpin)\\b)`,
   'gi',
 );
 const REDACT_BARE_PREFIX_RE = new RegExp(
@@ -573,7 +584,7 @@ const REDACT_BARE_LEADING_RE = new RegExp(
 );
 
 export function redactSensitiveNotificationText(raw: string): string {
-  const input = raw || '';
+  const input = normalizeOtpDigits(raw);
   if (hasBareOtpOnly(input)) {
     return '[redacted]';
   }

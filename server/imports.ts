@@ -350,17 +350,17 @@ function findHeaderIndex(rows: string[][]): { idx: number; colMap: Record<string
   return { idx: -1, colMap: {} };
 }
 
-export function parseCsvStatementText(text: string): ParsedStatementTx[] {
+export function parseCsvStatementTextWithMeta(text: string): { items: ParsedStatementTx[]; truncated: boolean } {
   const sample = text.split(/\r?\n/).slice(0, 15).join('\n');
   const tabCount = (sample.match(/\t/g) || []).length;
   const commaCount = (sample.match(/,/g) || []).length;
   const delimiter = tabCount > commaCount ? '\t' : ',';
 
   const rows = parseDelimitedRows(text, delimiter);
-  if (rows.length === 0) return [];
+  if (rows.length === 0) return { items: [], truncated: false };
 
   const { idx: headerIdx, colMap } = findHeaderIndex(rows);
-  if (headerIdx < 0) return [];
+  if (headerIdx < 0) return { items: [], truncated: false };
 
   const parsed: ParsedStatementTx[] = [];
   for (const row of rows.slice(headerIdx + 1, headerIdx + 1 + 5000)) {
@@ -416,6 +416,9 @@ export function parseCsvStatementText(text: string): ParsedStatementTx[] {
 
     if (!amount || !txType) continue;
 
+    if (parsed.length >= 150) {
+      return { items: parsed, truncated: true };
+    }
     parsed.push({
       type: txType,
       amount,
@@ -423,10 +426,13 @@ export function parseCsvStatementText(text: string): ParsedStatementTx[] {
       description: description.slice(0, 200),
       date: normalizeDateStr(dateRaw),
     });
-    if (parsed.length >= 150) break;
   }
 
-  return parsed;
+  return { items: parsed, truncated: false };
+}
+
+export function parseCsvStatementText(text: string): ParsedStatementTx[] {
+  return parseCsvStatementTextWithMeta(text).items;
 }
 
 async function callGeminiMultimodal(
@@ -507,12 +513,12 @@ async function callGeminiMultimodal(
   throw new Error(lastError);
 }
 
-function normalizeAiStatementItems(raw: unknown): ParsedStatementTx[] {
+function normalizeAiStatementItemsWithMeta(raw: unknown): { items: ParsedStatementTx[]; truncated: boolean } {
   let list: unknown = raw;
   if (raw && typeof raw === 'object' && 'transactions' in raw && Array.isArray((raw as { transactions: unknown }).transactions)) {
     list = (raw as { transactions: unknown[] }).transactions;
   }
-  if (!Array.isArray(list)) return [];
+  if (!Array.isArray(list)) return { items: [], truncated: false };
 
   const result: ParsedStatementTx[] = [];
   for (const entry of list) {
@@ -523,6 +529,7 @@ function normalizeAiStatementItems(raw: unknown): ParsedStatementTx[] {
     if (!amount) continue;
     const description = String(rec.description || '').trim().slice(0, 200) || 'Bank transaction';
     const category = normalizeCategory(String(rec.category || description), txType);
+    if (result.length >= 150) return { items: result, truncated: true };
     result.push({
       type: txType,
       amount,
@@ -530,9 +537,8 @@ function normalizeAiStatementItems(raw: unknown): ParsedStatementTx[] {
       description,
       date: normalizeDateStr(typeof rec.date === 'string' ? rec.date : null),
     });
-    if (result.length >= 150) break;
   }
-  return result;
+  return { items: result, truncated: false };
 }
 
 export async function extractUpiOrReceipt(
@@ -600,6 +606,7 @@ export async function parseBankStatement(
   const ext = extMatch ? extMatch[1] : '';
 
   let items: ParsedStatementTx[] = [];
+  let truncated = false;
   let source = 'csv_parser';
 
   if (
@@ -614,14 +621,18 @@ export async function parseBankStatement(
       throw new Error('Statement file is too large (max 10 MB of text)');
     }
     const text = rawBuffer.toString('utf8').replace(/^\uFEFF/, '');
-    items = parseCsvStatementText(text);
+    const csvParsed = parseCsvStatementTextWithMeta(text);
+    items = csvParsed.items;
+    truncated = csvParsed.truncated;
     if (items.length === 0 && (process.env.GEMINI_API_KEY || '').trim()) {
       const prompt =
         'Extract bank statement transactions from this text. Return a JSON array of objects with keys: ' +
         "date ('YYYY-MM-DD' or null), type ('income' or 'expense'), amount (positive number), category, description. Ignore opening/closing balances.";
       const b64Txt = Buffer.from(text.slice(0, 60000), 'utf8').toString('base64');
       const aiItems = await callGeminiMultimodal(prompt, 'text/plain', b64Txt, 4096, signal, onBeforeAi);
-      items = normalizeAiStatementItems(aiItems);
+      const aiParsed = normalizeAiStatementItemsWithMeta(aiItems);
+      items = aiParsed.items;
+      truncated = aiParsed.truncated;
       source = 'gemini_statement';
     }
   } else if (ext === '.pdf' || mimeType === 'application/pdf') {
@@ -636,7 +647,9 @@ export async function parseBankStatement(
       'Extract all debit and credit transactions from this bank statement PDF. Return a JSON array of objects (up to 100 transactions) with keys: ' +
       "date ('YYYY-MM-DD' or null), type ('income' or 'expense'), amount (positive number), category, description. Skip summary rows.";
     const aiItems = await callGeminiMultimodal(prompt, 'application/pdf', b64Data, 4096, signal, onBeforeAi);
-    items = normalizeAiStatementItems(aiItems);
+    const aiParsed = normalizeAiStatementItemsWithMeta(aiItems);
+    items = aiParsed.items;
+    truncated = aiParsed.truncated;
     source = 'gemini_pdf';
   } else {
     throw new Error('Unsupported file type. Please upload a .csv, .txt, or .pdf bank statement.');
@@ -649,8 +662,8 @@ export async function parseBankStatement(
     file_name: String(fileName || '').slice(0, 150),
     parser_source: source,
     total_found: items.length,
-    // Parser caps at 150 transactions; say so instead of implying completeness.
-    truncated: items.length >= 150,
+    // Exact truncation: true only when valid rows were actually dropped at the 150 cap.
+    truncated,
     total_income: totalIncome,
     total_expenses: totalExpenses,
     transactions: items,

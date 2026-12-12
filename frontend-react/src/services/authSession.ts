@@ -20,7 +20,8 @@ let autoTrackToken: string | null = null;
 let autoTrackTokenExpiresAtMs: number | null = null;
 const HEAVY_UPLOAD_PATHS = ['/api/imports/scan-receipt', '/api/imports/parse-statement'];
 const DEFAULT_TIMEOUT_MS = 20_000;
-const HEAVY_TIMEOUT_MS = 35_000;
+const HEAVY_TIMEOUT_MS = 60_000; // server import worst case ~50s (2 models x 25s)
+const ADVISOR_TIMEOUT_MS = 30_000; // server advisor worst case ~24s (2 models x 12s)
 
 let refreshInFlight: Promise<RefreshOutcome> | null = null;
 const tokenListeners = new Set<(token: string | null) => void>();
@@ -157,7 +158,18 @@ function needsIdempotencyKey(url: string, method: string): boolean {
 
 export function timeoutForUrl(url: string): number {
   const cleanUrl = url.split('?')[0];
+  if (cleanUrl.startsWith('/api/insights/advisor')) return ADVISOR_TIMEOUT_MS;
   return HEAVY_UPLOAD_PATHS.some((p) => cleanUrl.startsWith(p)) ? HEAVY_TIMEOUT_MS : DEFAULT_TIMEOUT_MS;
+}
+
+export function hideBalancesHeader(): Record<string, string> {
+  try {
+    return window.localStorage.getItem('kuberix_hide_balance') === 'true'
+      ? { 'X-Kuberix-Hide-Balances': '1' }
+      : {};
+  } catch {
+    return {};
+  }
 }
 
 /** Combine caller signal with a timeout (AbortSignal.any/timeout, manual fallback). */
@@ -257,6 +269,7 @@ export async function authFetch(url: string, init: AuthFetchInit = {}): Promise<
   const doFetch = async (token: string): Promise<Response> => {
     const headers = new Headers(rest.headers || {});
     headers.set('Authorization', `Bearer ${token}`);
+    for (const [k, v] of Object.entries(hideBalancesHeader())) headers.set(k, v);
     if (resolvedKey && !headers.has('Idempotency-Key')) {
       headers.set('Idempotency-Key', resolvedKey);
     }

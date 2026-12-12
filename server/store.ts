@@ -1452,7 +1452,9 @@ export async function initStorePersistence(): Promise<void> {
 
   const runInit = async (): Promise<void> => {
     const isProd = process.env.NODE_ENV === 'production';
-    const allowFallback = process.env.ALLOW_DB_FALLBACK === '1';
+    // Production never falls back to file/memory, even if ALLOW_DB_FALLBACK=1:
+    // a stale file instance can resurrect deleted users / revert passwords.
+    const allowFallback = !isProd && process.env.ALLOW_DB_FALLBACK === '1';
 
     const persistFlag = (process.env.KUBERIX_PERSIST || '').trim().toLowerCase();
     if (persistFlag === '0' || persistFlag === 'false' || persistFlag === 'off') {

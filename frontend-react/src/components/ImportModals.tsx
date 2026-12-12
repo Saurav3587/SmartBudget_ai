@@ -86,6 +86,7 @@ export const ImportModals: React.FC<ImportModalsProps> = ({
   // Statement state
   const [parsingStmt, setParsingStmt] = useState(false);
   const [stmtRows, setStmtRows] = useState<ParsedStatementTx[]>([]);
+  const [stmtTruncated, setStmtTruncated] = useState(false);
   const [committingStmt, setCommittingStmt] = useState(false);
 
   useEffect(() => {
@@ -207,6 +208,7 @@ export const ImportModals: React.FC<ImportModalsProps> = ({
     }
     setParsingStmt(true);
     setStmtRows([]);
+    setStmtTruncated(false);
     const controller = new AbortController();
     abortRef.current = controller;
 
@@ -227,6 +229,7 @@ export const ImportModals: React.FC<ImportModalsProps> = ({
           category?: string;
           description?: string;
         }>;
+        truncated?: boolean;
         detail?: string;
       };
       if (!res.ok) {
@@ -243,7 +246,8 @@ export const ImportModals: React.FC<ImportModalsProps> = ({
         description: tx.description || '',
       }));
       setStmtRows(parsed);
-      onShowToast(`Extracted ${parsed.length} transactions — select the rows you want to import`);
+      setStmtTruncated(body.truncated === true);
+      onShowToast(body.truncated ? `Extracted first ${parsed.length} transactions — statement had more rows than the 150-row import limit` : `Extracted ${parsed.length} transactions — select the rows you want to import`);
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') return;
       onShowToast('Unable to parse statement right now');
@@ -444,6 +448,12 @@ export const ImportModals: React.FC<ImportModalsProps> = ({
             to extract rows. Select which rows to import below.
           </p>
 
+          {stmtTruncated && (
+            <p className="advisor-disclaimer" role="alert">
+              This statement had more than 150 transactions. Only the first 150 are shown — split the
+              statement into smaller date ranges to import the rest.
+            </p>
+          )}
           {stmtRows.length > 0 && (
             <>
               <div className="modal-actions-dual">

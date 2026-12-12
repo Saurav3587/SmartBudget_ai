@@ -18,7 +18,9 @@
     "typecheck": "tsc --noEmit --strict --allowImportingTsExtensions --target ES2022 --module NodeNext --moduleResolution NodeNext server.ts server/routes.ts server/store.ts server/security.ts server/email.ts server/advisor.ts server/imports.ts server/notifications.ts server/cleanup-otp-leaks.ts server/logic.test.ts",
     "web:build": "npm --prefix frontend-react run build",
     "web:dev": "npm --prefix frontend-react run dev",
-    "audit": "npm audit --audit-level=high"
+    "audit": "npm audit --audit-level=high",
+    "cleanup:otp:dry-run": "tsx server/cleanup-otp-leaks.ts --dry-run --verify-exports",
+    "cleanup:otp": "tsx server/cleanup-otp-leaks.ts --verify-exports"
   },
   "dependencies": {
     "bcryptjs": "^3.0.3",

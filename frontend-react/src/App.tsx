@@ -1042,9 +1042,7 @@ export function App() {
           ? null
           : tx.description);
       const linkage = {
-        ...(tx.linked_tx_id != null ? { linked_tx_id: tx.linked_tx_id } : {}),
-        ...(tx.linked_capture_id != null ? { linked_capture_id: tx.linked_capture_id } : {}),
-        ...(tx.notification_id != null ? { notification_id: tx.notification_id } : {}),
+        ...(tx.notification_id != null ? { restore_notification_id: tx.notification_id } : {}),
       };
       const payload = isIncome
         ? { amount: tx.amount, source: tx.source || tx.title, note, date, ...linkage }
@@ -1188,15 +1186,15 @@ export function App() {
   };
 
   const toggleBalanceHidden = () => {
-    setIsBalanceHidden((prev) => {
-      const next = !prev;
-      try {
-        window.localStorage.setItem('kuberix_hide_balance', next ? 'true' : 'false');
-      } catch {
-        // ignore
-      }
-      return next;
-    });
+    const next = !isBalanceHidden;
+    try {
+      window.localStorage.setItem('kuberix_hide_balance', next ? 'true' : 'false');
+    } catch {
+      // ignore
+    }
+    setIsBalanceHidden(next);
+    // Refetch so the API suppression header takes effect (amounts leave the wire).
+    void loadLedgerData(undefined, false);
   };
 
   const applySwUpdate = () => {

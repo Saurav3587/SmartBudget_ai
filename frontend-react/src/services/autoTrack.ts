@@ -1,5 +1,5 @@
 import { Capacitor, registerPlugin } from '@capacitor/core';
-import { combineWithTimeout, timeoutForUrl } from './authSession';
+import { combineWithTimeout, hideBalancesHeader, timeoutForUrl } from './authSession';
 
 export interface NativeAutoTrackStatus {
   isAndroid: boolean;
@@ -47,9 +47,8 @@ const IS_DEV_BUILD = Boolean((import.meta as { env?: { DEV?: boolean } }).env?.D
 // Matches AutoTrackPrefs.isTrustedApiBaseUrl on Android native.
 const TRUSTED_HTTPS_EXACT_HOSTS = new Set<string>([
   'smartbudget-ai-c8sf.onrender.com',
-  'kuberix.app',
 ]);
-const TRUSTED_HTTPS_HOST_SUFFIXES = ['.kuberix.app'];
+const TRUSTED_HTTPS_HOST_SUFFIXES: string[] = []; // kuberix.app removed until domain ownership is confirmed
 
 let fetchInterceptorInstalled = false;
 
@@ -195,7 +194,9 @@ export function installApiBaseInterceptor(): void {
     // signal disabled the timeout entirely and the request could hang.
     const callerSignal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
     const { signal, cleanup } = combineWithTimeout(callerSignal, timeoutForUrl(urlString));
-    return originalFetch(targetInput, { ...init, signal }).finally(cleanup);
+    const headers = new Headers(init?.headers || {});
+    for (const [k, v] of Object.entries(hideBalancesHeader())) headers.set(k, v);
+    return originalFetch(targetInput, { ...init, headers, signal }).finally(cleanup);
   };
 
   try {

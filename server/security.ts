@@ -4,9 +4,9 @@ import jwt from 'jsonwebtoken';
 import type { Request, Response, NextFunction } from 'express';
 import { store } from './store.ts';
 
-// Use process.env.SECRET_KEY when configured; otherwise generate an in-memory
-// 256-bit fallback key so preview/dev boots cleanly until SECRET_KEY is set
-// in Settings -> Secrets.
+// Production must have a stable SECRET_KEY. An ephemeral fallback is only for
+// explicit local development/test so a misconfigured deploy fails closed
+// instead of silently invalidating every session/OTP hash on restart.
 let ephemeralSecret: string | null = null;
 
 export function getJwtSecret(): string {
@@ -16,6 +16,9 @@ export function getJwtSecret(): string {
       throw new Error('SECRET_KEY is too short. Use at least 16 characters (32+ recommended).');
     }
     return configured;
+  }
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error('SECRET_KEY must be configured in production (at least 32 characters recommended).');
   }
   if (!ephemeralSecret) {
     ephemeralSecret = crypto.randomBytes(32).toString('hex');

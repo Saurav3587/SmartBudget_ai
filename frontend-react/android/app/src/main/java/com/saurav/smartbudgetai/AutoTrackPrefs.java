@@ -78,9 +78,8 @@ public final class AutoTrackPrefs {
             int port = uri.getPort();
             if ("https".equals(scheme)) {
                 if (port != -1 && port != 443) return false;
-                return DEFAULT_TRUSTED_HOST.equals(host)
-                        || "kuberix.app".equals(host)
-                        || host.endsWith(".kuberix.app");
+                // kuberix.app removed until domain ownership is confirmed.
+                return DEFAULT_TRUSTED_HOST.equals(host);
             }
             if (allowDebugHttp && "http".equals(scheme)) {
                 return "10.0.2.2".equals(host) || "127.0.0.1".equals(host) || "localhost".equals(host);

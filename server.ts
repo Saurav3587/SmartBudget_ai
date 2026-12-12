@@ -79,13 +79,12 @@ export async function createConfiguredApp(options: { skipFrontend?: boolean } = 
     "object-src 'none'",
     "base-uri 'self'",
     "form-action 'self'",
+    "frame-ancestors 'none'",
   ].join('; ');
 
   app.use((req: Request, res: Response, next: NextFunction) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
-    if (req.path.startsWith('/api')) {
-      res.setHeader('X-Frame-Options', 'DENY');
-    }
+    res.setHeader('X-Frame-Options', 'DENY');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
     res.setHeader('Permissions-Policy', 'camera=(self), microphone=(self), geolocation=()');
     res.setHeader('Content-Security-Policy', cspHeader);
@@ -217,23 +216,6 @@ export async function createConfiguredApp(options: { skipFrontend?: boolean } = 
   const largeJsonParser = express.json({ limit: '16mb' });
   const photoJsonParser = express.json({ limit: '2mb' });
   const smallUrlParser = express.urlencoded({ extended: true, limit: '100kb' });
-
-  app.use((req: Request, res: Response, next: NextFunction) => {
-    if (req.path === '/api/imports/scan-receipt' || req.path === '/api/imports/parse-statement') {
-      largeJsonParser(req, res, next);
-      return;
-    }
-    if (req.path === '/api/imports/commit') {
-      commitJsonParser(req, res, next);
-      return;
-    }
-    if (req.path === '/api/auth/profile-photo') {
-      photoJsonParser(req, res, next);
-      return;
-    }
-    smallJsonParser(req, res, next);
-  });
-  app.use(smallUrlParser);
 
   const userOrIpKey = (req: Request): string => {
     const uid = (req as { currentUser?: { user_id?: string } }).currentUser?.user_id;
@@ -440,6 +422,30 @@ export async function createConfiguredApp(options: { skipFrontend?: boolean } = 
     next();
   };
 
+  // Authenticate + rate-limit BEFORE parsing large bodies, so an
+  // unauthenticated flood cannot force 16 MB JSON parsing.
+  app.use('/api/imports/scan-receipt', requireAuth, aiLimiter, dailyAiBudget);
+  app.use('/api/imports/parse-statement', requireAuth, aiLimiter, dailyAiBudget);
+  app.use('/api/imports/commit', requireAuth, writeLimiter);
+  app.use('/api/auth/profile-photo', requireAuth, writeLimiter);
+
+  app.use((req: Request, res: Response, next: NextFunction) => {
+    if (req.path === '/api/imports/scan-receipt' || req.path === '/api/imports/parse-statement') {
+      largeJsonParser(req, res, next);
+      return;
+    }
+    if (req.path === '/api/imports/commit') {
+      commitJsonParser(req, res, next);
+      return;
+    }
+    if (req.path === '/api/auth/profile-photo') {
+      photoJsonParser(req, res, next);
+      return;
+    }
+    smallJsonParser(req, res, next);
+  });
+  app.use(smallUrlParser);
+
   app.use('/api/auth/login', loginLimiter);
   app.use('/api/auth/refresh', refreshLimiter);
   app.use('/api/auth/verify-contact/request', requireAuth, verifyRequestLimiter);
@@ -450,18 +456,14 @@ export async function createConfiguredApp(options: { skipFrontend?: boolean } = 
   app.use('/api/auth', authLimiter);
 
   app.use('/api/insights/advisor', requireAuth, aiLimiter, dailyAiBudget);
-  app.use('/api/imports/scan-receipt', requireAuth, aiLimiter, dailyAiBudget);
-  app.use('/api/imports/parse-statement', requireAuth, aiLimiter, dailyAiBudget);
   app.use('/api/income', requireAuth, writeLimiter);
   app.use('/api/expenses', requireAuth, writeLimiter);
   app.use('/api/budgets', requireAuth, writeLimiter);
-  app.use('/api/imports/commit', requireAuth, writeLimiter);
   app.use('/api/notifications/ingest', requireAutoTrackAuth, writeLimiter);
   app.use('/api/notifications/logs', requireAuth, writeLimiter);
   app.use('/api/auth/autotrack-token', requireAuth, writeLimiter);
   app.use('/api/auth/profile', requireAuth, writeLimiter);
   app.use('/api/auth/password', requireAuth, writeLimiter);
-  app.use('/api/auth/profile-photo', requireAuth, writeLimiter);
   app.use('/api/auth/me', requireAuth, writeLimiter);
   app.use('/api/auth/export', requireAuth, writeLimiter);
 

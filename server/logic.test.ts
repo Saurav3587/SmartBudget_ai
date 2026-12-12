@@ -19,9 +19,11 @@ import {
   verifyAutoTrackToken,
   verifyBearerToken,
   verifyPassword,
+  assertJwtSecretConfigured,
 } from './security.ts';
-import { categorizeNarration, MAX_MONEY_AMOUNT, normalizeDateStr, parseCsvStatementText } from './imports.ts';
+import { categorizeNarration, MAX_MONEY_AMOUNT, normalizeDateStr, parseCsvStatementText, parseCsvStatementTextWithMeta } from './imports.ts';
 import {
+  hasOtpLeak,
   maskUtrForDisplay,
   parseNotificationPayload,
   processAndIngestNotification,
@@ -55,11 +57,11 @@ test('bcrypt password hashing, strict boolean parsing, and JWT verification roun
   assert.equal(parseStrictBoolean('1'), false);
   assert.equal(parseStrictBoolean('yes'), false);
 
-  const token = createAccessToken({ sub: 'SB12345678', email: 'test@kuberix.app', phone: '9876543210', rm: true });
+  const token = createAccessToken({ sub: 'SB12345678', email: 'test@example.com', phone: '9876543210', rm: true });
   const decoded = verifyBearerToken(token);
   assert.ok(decoded);
   assert.equal(decoded.user_id, 'SB12345678');
-  assert.equal(decoded.email, 'test@kuberix.app');
+  assert.equal(decoded.email, 'test@example.com');
   assert.equal(decoded.rm, true);
 
   const otpA = hashResetOtp('SBUSER1', '123456');
@@ -68,12 +70,12 @@ test('bcrypt password hashing, strict boolean parsing, and JWT verification roun
 });
 
 test('CORS suffix matcher prevents lookalike domain bypasses and requires HTTPS', () => {
-  assert.equal(isAllowedOriginBySuffix('https://sub.kuberix.app', ['.kuberix.app']), true);
-  assert.equal(isAllowedOriginBySuffix('https://kuberix.app', ['.kuberix.app']), false);
-  assert.equal(isAllowedOriginBySuffix('https://evilkuberix.app', ['.kuberix.app']), false);
-  assert.equal(isAllowedOriginBySuffix('http://sub.kuberix.app', ['.kuberix.app']), false);
-  assert.equal(isAllowedOriginBySuffix('https://kuberix.app.evil.com', ['.kuberix.app']), false);
-  assert.equal(isAllowedOriginBySuffix('not-a-url', ['.kuberix.app']), false);
+  assert.equal(isAllowedOriginBySuffix('https://sub.example.com', ['.example.com']), true);
+  assert.equal(isAllowedOriginBySuffix('https://example.com', ['.example.com']), false);
+  assert.equal(isAllowedOriginBySuffix('https://evilexample.com', ['.example.com']), false);
+  assert.equal(isAllowedOriginBySuffix('http://sub.example.com', ['.example.com']), false);
+  assert.equal(isAllowedOriginBySuffix('https://example.com.evil.com', ['.example.com']), false);
+  assert.equal(isAllowedOriginBySuffix('not-a-url', ['.example.com']), false);
 });
 
 test('phone canonicalization, email length cap, and date calendar validation', () => {
@@ -1597,7 +1599,7 @@ test('write-side OTP block, pending-email anti-squat, phone verification, Brevo 
     assert.equal(confirmBody.user.email, 'alice.verified@example.com');
     assert.equal(confirmBody.user.phone, '+919800998877');
     assert.equal(confirmBody.user.email_verified, true);
-    assert.equal(confirmBody.user.phone_verified, true);
+    assert.equal(confirmBody.user.phone_verified, false); // email OTP never proves phone ownership
     assert.equal(confirmBody.user.pending_email, null);
     assert.equal(confirmBody.user.pending_phone, null);
 
@@ -1645,3 +1647,143 @@ test('write-side OTP block, pending-email anti-squat, phone verification, Brevo 
   }
 });
 
+
+test('15-issue fixes: OTP phrasings, truncation, secret fail-closed, gate, hide-balances, profile, squat reclaim, undo linkage', async () => {
+  // OTP bypass phrasings incl. Devanagari digits
+  for (const phrase of ['123456 is my code', 'Enter123456', 'verify 123456', 'O T P 123456', 'OTP १२३४५६', '१२३४५६ is my code']) {
+    assert.equal(hasOtpLeak(phrase), true, phrase);
+    assert.ok(!redactSensitiveNotificationText(phrase).includes('123456'), phrase);
+    assert.ok(!redactSensitiveNotificationText(phrase).includes('१२३४५६'), phrase);
+  }
+  assert.equal(hasOtpLeak('Paid Rs 123456 to Swiggy'), false);
+
+  // Import truncation is exact: 150 rows is not truncated, 151 is
+  const mkCsv = (n: number) => ['Date,Narration,Debit,Credit', ...Array.from({ length: n }, (_, i) => `15/03/2026,UPI SHOP ${i},100,`)].join('\n');
+  assert.equal(parseCsvStatementTextWithMeta(mkCsv(150)).truncated, false);
+  assert.equal(parseCsvStatementTextWithMeta(mkCsv(151)).truncated, true);
+  assert.equal(parseCsvStatementTextWithMeta(mkCsv(151)).items.length, 150);
+
+  // SECRET_KEY fail-closed in production
+  const prevNodeEnv = process.env.NODE_ENV;
+  const prevSecret = process.env.SECRET_KEY;
+  process.env.NODE_ENV = 'production';
+  delete process.env.SECRET_KEY;
+  assert.throws(() => assertJwtSecretConfigured(), /SECRET_KEY must be configured/);
+  process.env.NODE_ENV = prevNodeEnv;
+  if (prevSecret === undefined) delete process.env.SECRET_KEY; else process.env.SECRET_KEY = prevSecret;
+
+  process.env.KUBERIX_PERSIST = '0';
+  store.reset();
+  const prevBrevoKey = process.env.BREVO_API_KEY;
+  const prevBrevoSender = process.env.BREVO_SENDER_EMAIL;
+  delete process.env.BREVO_API_KEY;
+  delete process.env.BREVO_SENDER_EMAIL;
+  const app = await createConfiguredApp({ skipFrontend: true });
+  const server = app.listen(0, '127.0.0.1');
+  await new Promise<void>((resolve) => server.once('listening', () => resolve()));
+  try {
+    const addr = server.address() as AddressInfo;
+    const base = `http://127.0.0.1:${addr.port}`;
+
+    // Frame headers on API and shell paths
+    const health = await fetch(`${base}/api/health`);
+    assert.equal(health.headers.get('x-frame-options'), 'DENY');
+    assert.ok((health.headers.get('content-security-policy') || '').includes("frame-ancestors 'none'"));
+
+    // Unauthenticated large body is rejected by auth before parsing
+    const bigUnauth = await fetch(`${base}/api/imports/scan-receipt`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ image_data: 'x'.repeat(2_000_000) }),
+    });
+    assert.equal(bigUnauth.status, 401);
+
+    // Old empty unverified squatter (>30d, no data) is reclaimable
+    store.users.push({
+      id: store.nextId('user'), user_id: 'SBSQUATTER', name: 'Squatter', email: 'victim@example.com',
+      phone: '+919800000001', email_verified: false, pending_email: null, pending_email_expires_at: null,
+      phone_verified: false, pending_phone: null, pending_phone_expires_at: null,
+      password_hash: 'x', profile_photo: null, token_version: 1,
+      created_at: new Date(Date.now() - 40 * 24 * 60 * 60 * 1000).toISOString(),
+    } as never);
+
+    const reg = await fetch(`${base}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'Victim Real', email: 'victim@example.com', phone: '+919800000002', password: 'Kuberix@2026!' }),
+    });
+    assert.equal(reg.status, 201);
+    const regBody = (await reg.json()) as { access_token: string; user: { user_id: string; phone_verified: boolean } };
+    assert.equal(regBody.user.phone_verified, false);
+    const token = regBody.access_token;
+    const auth = { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` };
+
+    // Brevo unconfigured: export/delete gate stays closed for unverified user
+    const exp = await fetch(`${base}/api/transactions/export.csv`, { headers: auth });
+    assert.equal(exp.status, 403);
+    const del = await fetch(`${base}/api/auth/me`, { method: 'DELETE', headers: auth });
+    assert.equal(del.status, 403);
+
+    // Write-side OTP phrasing blocked, normal expense saved
+    const bad = await fetch(`${base}/api/expenses/`, {
+      method: 'POST', headers: auth,
+      body: JSON.stringify({ amount: 100, category: 'food', description: '123456 is my code' }),
+    });
+    assert.equal(bad.status, 422);
+    const good = await fetch(`${base}/api/expenses/`, {
+      method: 'POST', headers: auth,
+      body: JSON.stringify({ amount: 250, category: 'food', description: 'Swiggy lunch' }),
+    });
+    assert.equal(good.status, 200);
+    const goodBody = (await good.json()) as { id: number | string };
+
+    // Hide-balances header suppresses amounts on dashboard + transactions
+    const dash = await fetch(`${base}/api/dashboard/`, { headers: { ...auth, 'X-Kuberix-Hide-Balances': '1' } });
+    const dashBody = (await dash.json()) as { total_expenses: number | null; balance: number | null };
+    assert.equal(dashBody.total_expenses, null);
+    assert.equal(dashBody.balance, null);
+    const txs = await fetch(`${base}/api/transactions/`, { headers: { ...auth, 'X-Kuberix-Hide-Balances': '1' } });
+    const txBody = (await txs.json()) as { transactions: Array<{ amount: number | null }> };
+    assert.equal(txBody.transactions[0].amount, null);
+
+    // Profile name-only save preserves pending contact, no password needed
+    const me = store.users.find((u) => u.user_id === regBody.user.user_id)!;
+    me.pending_email = 'victim.new@example.com';
+    me.pending_email_expires_at = new Date(Date.now() + 10 * 60 * 1000).toISOString();
+    const prof = await fetch(`${base}/api/auth/profile`, {
+      method: 'PUT', headers: auth,
+      body: JSON.stringify({ name: 'Victim Renamed', email: 'victim@example.com', phone: '+919800000002' }),
+    });
+    assert.equal(prof.status, 200);
+    const profBody = (await prof.json()) as { name: string; pending_email: string | null };
+    assert.equal(profBody.name, 'Victim Renamed');
+    assert.equal(profBody.pending_email, 'victim.new@example.com');
+
+    // Undo linkage: notification -> expense, delete, recreate with restore id
+    const noteId = store.nextId('notification');
+    store.notifications.push({
+      id: noteId, user_id: regBody.user.user_id, source_kind: 'sms', app_name: 'Messages',
+      package_name: 'com.google.android.apps.messaging', title: 'Bank', raw_text: 'Rs 250 debited',
+      fingerprint: 'fp-undo-test', utr_ref: null, tx_type: 'expense', amount: 250,
+      category: 'food', counterparty: 'Swiggy', status: 'created', dedup_reason: null,
+      linked_tx_id: goodBody.id, linked_capture_id: null, received_at: new Date().toISOString(),
+    } as never);
+    const txList = await fetch(`${base}/api/transactions/`, { headers: auth });
+    const txListBody = (await txList.json()) as { transactions: Array<{ id: number | string; notification_id: number | string | null }> };
+    assert.equal(String(txListBody.transactions[0].notification_id), String(noteId));
+    const delTx = await fetch(`${base}/api/expenses/${goodBody.id}`, { method: 'DELETE', headers: auth });
+    assert.equal(delTx.status, 200);
+    const undo = await fetch(`${base}/api/expenses/`, {
+      method: 'POST', headers: auth,
+      body: JSON.stringify({ amount: 250, category: 'food', description: 'Swiggy lunch', restore_notification_id: noteId }),
+    });
+    assert.equal(undo.status, 200);
+    const undoBody = (await undo.json()) as { id: number | string };
+    const note = store.notifications.find((n) => String(n.id) === String(noteId))!;
+    assert.equal(String(note.linked_tx_id), String(undoBody.id));
+  } finally {
+    if (prevBrevoKey === undefined) delete process.env.BREVO_API_KEY; else process.env.BREVO_API_KEY = prevBrevoKey;
+    if (prevBrevoSender === undefined) delete process.env.BREVO_SENDER_EMAIL; else process.env.BREVO_SENDER_EMAIL = prevBrevoSender;
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});

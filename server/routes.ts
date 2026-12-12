@@ -486,6 +486,29 @@ function pruneExpiredPendingContacts(nowMs = Date.now()): void {
   }
 }
 
+
+const UNVERIFIED_CLAIM_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+
+/** An unverified, empty account older than 30 days does not permanently squat an email/phone. */
+function isReclaimableSquatter(user: UserRecord, nowMs = Date.now()): boolean {
+  if (user.email_verified !== false) return false;
+  const createdMs = new Date(user.created_at).getTime();
+  if (!Number.isFinite(createdMs) || nowMs - createdMs < UNVERIFIED_CLAIM_TTL_MS) return false;
+  const uid = user.user_id;
+  return !store.incomes.some((r) => r.user_id === uid)
+    && !store.expenses.some((r) => r.user_id === uid)
+    && !store.notifications.some((r) => r.user_id === uid)
+    && !store.budgets.some((r) => r.user_id === uid)
+    && !store.holdings.some((r) => r.user_id === uid)
+    && !store.watchlist.some((r) => r.user_id === uid);
+}
+
+function reclaimSquatters(email: string, phone: string | null, nowMs = Date.now()): void {
+  const victims = store.users.filter((u) =>
+    isReclaimableSquatter(u, nowMs) && (u.email === email || (phone !== null && phoneEquals(u.phone, phone))));
+  for (const victim of victims) deleteUserRecords(victim.user_id);
+}
+
 const OTP_WRITE_BLOCK_DETAIL =
   'Sensitive OTP, PIN, or verification-code text cannot be saved in ledger or profile fields.';
 
@@ -662,15 +685,15 @@ function ensureCustomCategorySynced(userId: string, category: string): void {
  * Sensitive-action gate: export/delete require a verified email when the
  * account has one. Legacy rows (email_verified undefined, created before
  * verification existed) are grandfathered; explicitly-unverified accounts
- * must verify first — but only when email delivery is actually configured,
- * otherwise verification would be impossible and the gate would lock users
- * out of deleting their own data.
+ * must verify first. If Brevo is misconfigured the gate stays closed in
+ * production (fail-closed); fixing Brevo is an operator action, and opening
+ * export/delete for unverified accounts would be a security hole.
  */
 function emailVerificationBlocksSensitive(user: UserRecord): boolean {
   if (!user.email) return false;
   if (user.email_verified === undefined) return false; // legacy grandfather
   if (user.email_verified) return false;
-  return isEmailServiceConfigured();
+  return true;
 }
 
 /** Shared route guard for sensitive exports and permanent account deletion. */
@@ -697,6 +720,19 @@ function hideBalancesRequested(req: Request): boolean {
   return q === '1' || q === 'true';
 }
 
+
+
+/** Re-link an Auto-Track notification to a transaction restored via Undo. Inside a mutation. */
+function restoreNotificationLink(userId: string, rawId: unknown, txId: number | string, txType: 'income' | 'expense'): void {
+  if (rawId === null || rawId === undefined || rawId === '') return;
+  const note = store.notifications.find((n) => String(n.id) === String(rawId) && n.user_id === userId);
+  if (!note || note.status !== 'created' || note.tx_type !== txType) return;
+  const linkedExists = note.linked_tx_id !== null && note.linked_tx_id !== undefined && (
+    store.incomes.some((i) => String(i.id) === String(note.linked_tx_id) && i.user_id === userId) ||
+    store.expenses.some((e) => String(e.id) === String(note.linked_tx_id) && e.user_id === userId));
+  if (linkedExists) return;
+  note.linked_tx_id = txId;
+}
 
 export function createApiRouter(): Router {
   const router = Router();
@@ -764,6 +800,7 @@ export function createApiRouter(): Router {
     const saved = await persistOrFail(res, () => {
       const nowMs = Date.now();
       pruneExpiredPendingContacts(nowMs);
+      reclaimSquatters(emailRaw, phoneNorm.value, nowMs);
       if (
         store.users.some(
           (u) =>
@@ -1551,7 +1588,7 @@ export function createApiRouter(): Router {
         target.phone = target.pending_phone;
         target.pending_phone = null;
         target.pending_phone_expires_at = null;
-        target.phone_verified = true;
+        target.phone_verified = false; // Email OTP proves email ownership only; no SMS verification exists yet.
       }
       if (applyingPendingEmail || applyingPendingPhone) {
         // Apply contact changes only now that verification is proven. Revoke
@@ -1606,9 +1643,9 @@ export function createApiRouter(): Router {
     const activePendingPhone = hasActivePendingPhone(user, nowMs) ? user.pending_phone : null;
 
     const emailChanging = user.email !== email && activePendingEmail !== email;
-    const cancellingPendingEmail = user.email === email && Boolean(user.pending_email);
+    const cancellingPendingEmail = body.cancel_pending_email === true && user.email === email && Boolean(user.pending_email);
     const phoneChanging = !phoneEquals(user.phone, phoneNorm.value) && !phoneEquals(activePendingPhone, phoneNorm.value);
-    const cancellingPendingPhone = phoneEquals(user.phone, phoneNorm.value) && Boolean(user.pending_phone);
+    const cancellingPendingPhone = body.cancel_pending_phone === true && phoneEquals(user.phone, phoneNorm.value) && Boolean(user.pending_phone);
     const contactChanging =
       emailChanging || cancellingPendingEmail || phoneChanging || cancellingPendingPhone;
     if (contactChanging) {
@@ -2161,9 +2198,12 @@ export function createApiRouter(): Router {
       });
       return;
     }
+    const hideBalances = hideBalancesRequested(req);
     res.json({
-      overall_limit: existing.overall_limit,
-      category_limits: existing.category_limits,
+      overall_limit: hideBalances ? null : existing.overall_limit,
+      category_limits: hideBalances
+        ? Object.fromEntries(Object.keys(existing.category_limits || {}).map((k) => [k, null]))
+        : existing.category_limits,
       custom_categories: existing.custom_categories,
       updated_at: existing.updated_at,
     });
@@ -2317,6 +2357,7 @@ export function createApiRouter(): Router {
         created_at: createdAt,
       };
       store.incomes.push(record);
+      restoreNotificationLink(userId, req.body?.restore_notification_id ?? req.body?.notification_id, record.id, 'income');
       return { record };
     });
     if (!saved.ok) return;
@@ -2393,10 +2434,10 @@ export function createApiRouter(): Router {
           !q ||
           i.source.toLowerCase().includes(q) ||
           (i.note || '').toLowerCase().includes(q) ||
-          String(i.amount).includes(q),
+          (!hideBalancesRequested(req) && String(i.amount).includes(q)),
       )
       .sort((a, b) => b.created_at.localeCompare(a.created_at) || String(b.id).localeCompare(String(a.id)));
-    sendPaginatedList(req, res, items);
+    sendPaginatedList<unknown>(req, res, hideBalancesRequested(req) ? items.map((i) => ({ ...i, amount: null })) : items);
   });
 
   router.delete('/income/:id', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
@@ -2462,6 +2503,7 @@ export function createApiRouter(): Router {
         created_at: createdAt,
       };
       store.expenses.push(record);
+      restoreNotificationLink(userId, req.body?.restore_notification_id ?? req.body?.notification_id, record.id, 'expense');
       return { record };
     });
     if (!saved.ok) return;
@@ -2486,11 +2528,11 @@ export function createApiRouter(): Router {
           !q ||
           e.category.toLowerCase().includes(q) ||
           (e.description || '').toLowerCase().includes(q) ||
-          String(e.amount).includes(q) ||
+          (!hideBalancesRequested(req) && String(e.amount).includes(q)) ||
           istDateOf(e.created_at).includes(q),
       )
       .sort((a, b) => b.created_at.localeCompare(a.created_at) || String(b.id).localeCompare(String(a.id)));
-    sendPaginatedList(req, res, items);
+    sendPaginatedList<unknown>(req, res, hideBalancesRequested(req) ? items.map((e) => ({ ...e, amount: null })) : items);
   });
 
   router.put('/expenses/:id', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
@@ -2587,7 +2629,7 @@ export function createApiRouter(): Router {
         type: 'Income',
         category: inc.source || 'Income',
         description: inc.note || '',
-        amount: inc.amount.toFixed(2),
+        amount: hideBalancesRequested(req) ? '' : inc.amount.toFixed(2),
         created_at: inc.created_at,
       })),
       ...expenses.map((exp) => ({
@@ -2595,7 +2637,7 @@ export function createApiRouter(): Router {
         type: 'Expense',
         category: exp.category,
         description: exp.description || '',
-        amount: exp.amount.toFixed(2),
+        amount: hideBalancesRequested(req) ? '' : exp.amount.toFixed(2),
         created_at: exp.created_at,
       })),
     ].sort((a, b) => b.created_at.localeCompare(a.created_at));
@@ -2632,22 +2674,35 @@ export function createApiRouter(): Router {
     const incomes = store.incomes.filter((i) => i.user_id === userId && isInDateRange(i.created_at, range));
     const expenses = store.expenses.filter((e) => e.user_id === userId && isInDateRange(e.created_at, range));
 
+    const hideBalances = hideBalancesRequested(req);
+    const notificationByTxId = new Map<string, number | string>();
+    for (const n of store.notifications) {
+      if (n.user_id === userId && n.status === 'created' && n.linked_tx_id !== null && n.linked_tx_id !== undefined) {
+        notificationByTxId.set(String(n.linked_tx_id), n.id);
+      }
+    }
     const transactions = [
       ...incomes.map((inc) => ({
         id: inc.id,
         type: 'income' as const,
         title: inc.source || 'Income',
         description: inc.note || 'Income received',
-        amount: inc.amount,
+        amount: hideBalances ? null : inc.amount,
         created_at: inc.created_at,
+        source: inc.source,
+        note: inc.note,
+        notification_id: notificationByTxId.get(String(inc.id)) ?? null,
       })),
       ...expenses.map((exp) => ({
         id: exp.id,
         type: 'expense' as const,
         title: exp.category,
         description: exp.description || 'No description',
-        amount: exp.amount,
+        amount: hideBalances ? null : exp.amount,
         created_at: exp.created_at,
+        category: exp.category,
+        note: exp.description,
+        notification_id: notificationByTxId.get(String(exp.id)) ?? null,
       })),
     ].sort(
       (a, b) =>
@@ -2665,7 +2720,7 @@ export function createApiRouter(): Router {
       return (
         t.title.toLowerCase().includes(q) ||
         t.description.toLowerCase().includes(q) ||
-        String(t.amount).includes(q) ||
+        (!hideBalances && t.amount !== null && String(t.amount).includes(q)) ||
         istDateOf(t.created_at).includes(q)
       );
     });
@@ -2731,16 +2786,19 @@ export function createApiRouter(): Router {
       curCatMap.set(key, (curCatMap.get(key) || 0) + e.amount);
     });
 
+    const hideBalances = hideBalancesRequested(req);
+    const maskNum = (n: number) => (hideBalances ? null : n);
     res.json({
       month,
-      total_income: totalIncome,
-      total_expenses: totalExpenses,
-      balance,
-      savings: balance,
-      expense_categories: Array.from(catMap.entries()).map(([category, amount]) => ({ category, amount })),
-      all_time_savings: allTimeSavings,
-      current_month_expenses: currentMonthExpensesTotal,
-      current_month_categories: Array.from(curCatMap.entries()).map(([category, amount]) => ({ category, amount })),
+      balances_hidden: hideBalances,
+      total_income: maskNum(totalIncome),
+      total_expenses: maskNum(totalExpenses),
+      balance: maskNum(balance),
+      savings: maskNum(balance),
+      expense_categories: Array.from(catMap.entries()).map(([category, amount]) => ({ category, amount: maskNum(amount) })),
+      all_time_savings: maskNum(allTimeSavings),
+      current_month_expenses: maskNum(currentMonthExpensesTotal),
+      current_month_categories: Array.from(curCatMap.entries()).map(([category, amount]) => ({ category, amount: maskNum(amount) })),
     });
   });
 
@@ -2805,33 +2863,35 @@ export function createApiRouter(): Router {
       }
     }
 
+    const hideBalances = hideBalancesRequested(req);
+    const maskNum = (n: number) => (hideBalances ? null : n);
     res.json({
       month,
-      total_income: totalIncome,
-      total_expenses: totalExpenses,
-      savings: totalIncome - totalExpenses,
+      balances_hidden: hideBalances,
+      total_income: maskNum(totalIncome),
+      total_expenses: maskNum(totalExpenses),
+      savings: maskNum(totalIncome - totalExpenses),
       total_transactions: incomes.length + expenses.length,
       income_transactions: incomes.length,
       expense_transactions: expenses.length,
-      highest_spending_category: categories[0] || null,
-      expense_categories: categories,
+      highest_spending_category: categories[0] ? { category: categories[0].category, amount: maskNum(categories[0].amount) } : null,
+      expense_categories: categories.map((c) => ({ category: c.category, amount: maskNum(c.amount) })),
       categories_truncated: allCategories.length > categories.length,
-      // Cap history payloads at the most recent 24 IST months.
       monthly_income: Array.from(monthlyIncMap.entries())
         .sort(([a], [b]) => a.localeCompare(b))
         .slice(-24)
-        .map(([m, amount]) => ({ month: m, amount })),
+        .map(([m, amount]) => ({ month: m, amount: maskNum(amount) })),
       monthly_expenses: Object.entries(monthlyExpMap)
         .sort(([a], [b]) => a.localeCompare(b))
         .slice(-24)
-        .map(([m, amount]) => ({ month: m, amount })),
+        .map(([m, amount]) => ({ month: m, amount: maskNum(amount) })),
       monthly_comparison: {
         current_month: month,
         previous_month: previousMonth,
-        current_expenses: totalExpenses,
-        previous_expenses: previousExpenses,
-        difference,
-        percentage_change: percentageChange,
+        current_expenses: maskNum(totalExpenses),
+        previous_expenses: maskNum(previousExpenses),
+        difference: maskNum(difference),
+        percentage_change: hideBalances ? null : percentageChange,
       },
     });
   });
@@ -2885,13 +2945,17 @@ export function createApiRouter(): Router {
       }
     }
 
+    const hideBalances = hideBalancesRequested(req);
     res.json({
       month,
-      total_income: totalIncome,
-      total_expenses: totalExpenses,
-      net_savings: netSavings,
-      savings_rate: savingsRate,
-      insights,
+      balances_hidden: hideBalances,
+      total_income: hideBalances ? null : totalIncome,
+      total_expenses: hideBalances ? null : totalExpenses,
+      net_savings: hideBalances ? null : netSavings,
+      savings_rate: hideBalances ? null : savingsRate,
+      insights: hideBalances
+        ? insights.map((i) => ({ ...i, message: 'Balances are hidden. Show balances to view amounts.' }))
+        : insights,
     });
   });
 
