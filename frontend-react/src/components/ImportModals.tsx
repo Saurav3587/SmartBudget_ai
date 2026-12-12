@@ -5,6 +5,7 @@ import { authFetch, createIdempotencyKey } from '../services/authSession';
 import {
   DEFAULT_EXPENSE_CATEGORIES,
   INCOME_SOURCES,
+  dedupeCategoryNames,
   formatApiError,
   maskAmountsInText,
   maskCurrency,
@@ -99,9 +100,10 @@ export const ImportModals: React.FC<ImportModalsProps> = ({
     };
   }, [mode]);
 
-  const expenseCategories = Array.from(
-    new Set([...DEFAULT_EXPENSE_CATEGORIES, ...customCategories]),
-  );
+  const expenseCategories = dedupeCategoryNames([
+    ...DEFAULT_EXPENSE_CATEGORIES,
+    ...customCategories,
+  ]);
 
   const handleReceiptFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -392,12 +394,10 @@ export const ImportModals: React.FC<ImportModalsProps> = ({
                   value={rCategory}
                   onChange={(e) => { receiptIdemKeyRef.current = null; setRCategory(e.target.value); }}
                 >
-                  {Array.from(
-                    new Set([
-                      ...(rType === 'income' ? INCOME_SOURCES : expenseCategories),
-                      ...(rCategory ? [rCategory] : []),
-                    ]),
-                  ).map((opt) => (
+                  {dedupeCategoryNames([
+                    ...(rType === 'income' ? INCOME_SOURCES : expenseCategories),
+                    ...(rCategory ? [rCategory] : []),
+                  ]).map((opt) => (
                     <option key={opt} value={opt}>
                       {isBalanceHidden ? maskAmountsInText(opt) : opt}
                     </option>
@@ -512,7 +512,7 @@ export const ImportModals: React.FC<ImportModalsProps> = ({
               <button
                 type="button"
                 className="primary-action-btn"
-                disabled={committingStmt}
+                disabled={committingStmt || !stmtRows.some((r) => r.selected)}
                 onClick={() => void handleCommitStatement()}
               >
                 {committingStmt ? (

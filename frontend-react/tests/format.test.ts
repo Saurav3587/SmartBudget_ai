@@ -99,6 +99,27 @@ test('hide-balances masked categories never reach the picker', () => {
   assert.equal(isMaskedCategoryName('rent ••••'), true);
   assert.equal(isMaskedCategoryName('rent 5000'), false);
   assert.equal(isMaskedCategoryName('pets'), false);
-  assert.deepEqual(usableCustomCategories(['rent [hidden]', 'pets', '[hidden]', 'किराना']), ['pets', 'किराना']);
+  assert.deepEqual(usableCustomCategories(['rent [hidden]', 'pets', '[hidden]', 'किराना']), ['Pets', 'किराना']);
   assert.deepEqual(usableCustomCategories(undefined), []);
+});
+
+test('live-fix: category case variants dedupe and merge', async () => {
+  const { dedupeCategoryNames, canonicalCategoryName, mergeCategoryAmounts } = await import(
+    '../src/utils/format'
+  );
+  assert.deepEqual(dedupeCategoryNames(['Food', 'food', 'FOOD', 'travel']), ['Food', 'Travel']);
+  assert.equal(canonicalCategoryName('food', ['Food', 'Bills']), 'Food');
+  assert.equal(canonicalCategoryName('pets'), 'Pets');
+  assert.deepEqual(
+    mergeCategoryAmounts([
+      { category: 'food', amount: 100 },
+      { category: 'Food', amount: 50 },
+      { category: 'travel', amount: 20 },
+    ]),
+    [
+      { category: 'Food', amount: 150 },
+      { category: 'Travel', amount: 20 },
+    ],
+  );
+  assert.deepEqual(usableCustomCategories(['rent [hidden]', 'pets', 'PETS']), ['Pets']);
 });

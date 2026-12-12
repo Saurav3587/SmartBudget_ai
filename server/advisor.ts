@@ -26,8 +26,25 @@ function titleCase(str: string): string {
 
 const ADVISOR_DISCLAIMER = '\n\n*Educational estimates only — not registered financial advice.*';
 
+export function wantsBriefReply(query: string): boolean {
+  return /\b(one|single|1)\s+(sentence|line)\b|\bbrief(ly)?\b|\bshort(ly)?\b|\bin\s+brief\b|\btl;?dr\b|एक\s*(लाइन|वाक्य)|संक्षेप/i.test(
+    query || '',
+  );
+}
+
 export function generateFallbackFinancialAdvice(query: string, metrics: AdvisorMetrics): string {
   const q = (query || '').toLowerCase().trim();
+  if (wantsBriefReply(query)) {
+    const inc = Number(metrics.total_income || 0);
+    const exp = Number(metrics.total_expenses || 0);
+    const saved = inc - exp;
+    const rate = inc > 0 ? Math.round((Math.max(0, saved) / inc) * 1000) / 10 : 0;
+    return (
+      `You recorded ${formatInr(inc)} income and ${formatInr(exp)} expenses, ` +
+      `leaving ${saved < 0 ? `-${formatInr(Math.abs(saved))}` : formatInr(saved)} ` +
+      `(${rate}% savings rate) — educational estimate, not financial advice.`
+    );
+  }
   const totalIncome = Number(metrics.total_income || 0);
   const totalExpenses = Number(metrics.total_expenses || 0);
   const netSavings = Math.max(0, totalIncome - totalExpenses);
@@ -227,7 +244,8 @@ export async function queryGeminiAdvisor(
     "2. Directly incorporate the user's live financial data provided below into your answers.\n" +
     '3. Provide actionable, concise advice. Use short paragraphs and clear bullet points.\n' +
     '4. Tone is empowering, respectful, concise, and focused on building sustainable wealth. Never invent missing income/expense figures.\n' +
-    '5. End with a short reminder that outputs are educational suggestions, not licensed financial advice.\n\n' +
+    '5. End with a short reminder that outputs are educational suggestions, not licensed financial advice.\n' +
+    '6. Obey any length/format the user asks for (e.g. "in one sentence" = exactly one sentence before the reminder, no bullets).\n\n' +
     `--- USER'S LIVE FINANCIAL CONTEXT ---\n` +
     `• Monthly Income: ${formatInr(totalIncome)}\n` +
     `• Monthly Expenses: ${formatInr(totalExpenses)}\n` +
@@ -271,7 +289,7 @@ export async function queryGeminiAdvisor(
     systemInstruction: { parts: [{ text: systemInstruction }] },
     generationConfig: {
       temperature: 0.4,
-      maxOutputTokens: 700,
+      maxOutputTokens: wantsBriefReply(userMessage) ? 140 : 700,
     },
   };
 

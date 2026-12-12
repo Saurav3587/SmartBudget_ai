@@ -13,7 +13,13 @@ import {
 } from 'chart.js';
 import { RefreshCw } from 'lucide-react';
 import { authFetch } from '../services/authSession';
-import { formatMonthLabel, isValidMonthKey, maskCurrency } from '../utils/format';
+import {
+  formatMonthLabel,
+  isValidMonthKey,
+  maskCurrency,
+  mergeCategoryAmounts,
+  titleCaseCategory,
+} from '../utils/format';
 
 Chart.register(
   ArcElement,
@@ -131,16 +137,17 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
       donutChartRef.current.destroy();
       donutChartRef.current = null;
     }
-    if (!data || !donutCanvasRef.current || data.expense_categories.length === 0) return;
+    const categories = mergeCategoryAmounts(data?.expense_categories);
+    if (!data || !donutCanvasRef.current || categories.length === 0) return;
 
     donutChartRef.current = new Chart(donutCanvasRef.current, {
       type: 'doughnut',
       data: {
-        labels: data.expense_categories.map((c) => c.category),
+        labels: categories.map((c) => c.category),
         datasets: [
           {
-            data: data.expense_categories.map((c) => c.amount),
-            backgroundColor: data.expense_categories.map((_, idx) => CHART_PALETTE[idx % CHART_PALETTE.length]),
+            data: categories.map((c) => c.amount),
+            backgroundColor: categories.map((_, idx) => CHART_PALETTE[idx % CHART_PALETTE.length]),
             borderColor: '#fdfbf7',
             borderWidth: 2,
           },
@@ -253,6 +260,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
     };
   }, [data, isBalanceHidden]);
 
+  const mergedCategories = mergeCategoryAmounts(data?.expense_categories);
   const savingsRate =
     data && data.total_income > 0 ? Math.round((data.savings / data.total_income) * 100) : null;
 
@@ -330,9 +338,11 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
             </span>
           </div>
           <p className="analytics-compare-text">
-            {data.monthly_comparison.percentage_change === null
-              ? `Spent ${maskCurrency(data.monthly_comparison.current_expenses, isBalanceHidden)} this month (no prior month expenses recorded).`
-              : `${data.monthly_comparison.difference >= 0 ? 'Up' : 'Down'} ${maskCurrency(
+            {data.monthly_comparison.difference === 0
+              ? `No change in spending compared to ${formatMonthLabel(data.monthly_comparison.previous_month)}.`
+              : data.monthly_comparison.percentage_change === null
+                ? `Spent ${maskCurrency(data.monthly_comparison.current_expenses, isBalanceHidden)} this month (no prior month expenses recorded).`
+                : `${data.monthly_comparison.difference > 0 ? 'Up' : 'Down'} ${maskCurrency(
                   Math.abs(data.monthly_comparison.difference),
                   isBalanceHidden,
                 )} (${data.monthly_comparison.percentage_change >= 0 ? '+' : ''}${
@@ -347,10 +357,10 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
           <div className="section-head-row">
             <h2>Spending by Category</h2>
             {data?.highest_spending_category && (
-              <span className="muted-tag">Top: {data.highest_spending_category.category}</span>
+              <span className="muted-tag">Top: {titleCaseCategory(data.highest_spending_category.category)}</span>
             )}
           </div>
-          {data && data.expense_categories.length > 0 ? (
+          {data && mergedCategories.length > 0 ? (
             <div className="chart-canvas-wrap">
               <canvas ref={donutCanvasRef} />
             </div>
@@ -374,14 +384,14 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
         </section>
       </div>
 
-      {data && data.expense_categories.length > 0 && (
+      {data && mergedCategories.length > 0 && (
         <section className="section-card">
           <div className="section-head-row">
             <h2>Category Breakdown</h2>
-            <span className="muted-tag">{data.expense_categories.length} categories</span>
+            <span className="muted-tag">{mergedCategories.length} categories</span>
           </div>
           <div className="category-breakdown-list">
-            {data.expense_categories.map((cat) => {
+            {mergedCategories.map((cat) => {
               const pct =
                 data.total_expenses > 0 ? Math.round((cat.amount / data.total_expenses) * 100) : 0;
               return (

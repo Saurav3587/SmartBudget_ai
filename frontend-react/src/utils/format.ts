@@ -240,7 +240,11 @@ export function titleCaseCategory(raw: string): string {
   // word (which mangled names like "McDonald" / mixed-script labels).
   return clean
     .split(' ')
-    .map((w) => (/^[a-z][a-z'&-]*$/.test(w) ? w.charAt(0).toUpperCase() + w.slice(1) : w))
+    .map((w) =>
+      /^[a-z][a-z'&-]*$/.test(w) || /^[A-Z][A-Z'&-]*$/.test(w)
+        ? w.charAt(0).toUpperCase() + w.slice(1).toLowerCase()
+        : w,
+    )
     .join(' ');
 }
 
@@ -258,7 +262,52 @@ export function isMaskedCategoryName(raw: string | null | undefined): boolean {
 
 /** Custom categories safe to offer/save: drops masked/empty names. */
 export function usableCustomCategories(categories: string[] | null | undefined): string[] {
-  return (categories || []).filter((c) => !isMaskedCategoryName(c));
+  return dedupeCategoryNames((categories || []).filter((c) => !isMaskedCategoryName(c)));
+}
+
+/**
+ * Case-insensitive category dedupe for pickers: "food", "Food" and "FOOD"
+ * are one category. First occurrence wins (pass defaults first so their
+ * canonical spelling is kept); later variants are title-cased for display.
+ */
+export function dedupeCategoryNames(categories: Array<string | null | undefined>): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of categories) {
+    const clean = String(raw ?? '').trim().replace(/\s+/g, ' ');
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(titleCaseCategory(clean));
+  }
+  return out;
+}
+
+/** Canonical spelling for a category against known options (case-insensitive). */
+export function canonicalCategoryName(
+  raw: string | null | undefined,
+  known: readonly string[] = [],
+): string {
+  const clean = String(raw ?? '').trim().replace(/\s+/g, ' ');
+  if (!clean) return 'Other';
+  const match = known.find((c) => c.toLowerCase() === clean.toLowerCase());
+  return match ?? titleCaseCategory(clean);
+}
+
+/** Merge category amounts case-insensitively ("food" + "Food" = one row). */
+export function mergeCategoryAmounts(
+  categories: Array<{ category: string; amount: number }> | null | undefined,
+): Array<{ category: string; amount: number }> {
+  const byKey = new Map<string, { category: string; amount: number }>();
+  for (const entry of categories || []) {
+    const label = titleCaseCategory(String(entry.category || 'Other'));
+    const key = label.toLowerCase();
+    const existing = byKey.get(key);
+    if (existing) existing.amount += Number(entry.amount) || 0;
+    else byKey.set(key, { category: label, amount: Number(entry.amount) || 0 });
+  }
+  return Array.from(byKey.values()).sort((a, b) => b.amount - a.amount);
 }
 
 export function cleanCategoryInput(raw: string, maxLen = 32): string {

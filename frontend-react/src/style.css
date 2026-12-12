@@ -412,17 +412,28 @@ button {
     gap: 8px;
 }
 
+.stat-cell {
+    min-width: 0;
+}
+
 .stat-cell span {
     display: block;
     font-size: 11.5px;
     color: var(--text-muted);
     margin-bottom: 2px;
+    white-space: nowrap;
 }
 
 .stat-cell strong {
+    display: block;
     font-family: var(--font-mono);
-    font-size: 14px;
+    /* Shrink instead of wrapping so a negative sign can never be
+       displaced/clipped under the neighbouring cell at ~1024px. */
+    font-size: clamp(12px, 1.35vw, 14px);
     font-weight: 600;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
 }
 
 .amt-in { color: var(--income-green); }
@@ -436,13 +447,20 @@ button {
 
 .ledger-action-btn {
     min-height: 46px;
+    min-width: 0;
+    padding: 0 10px;
     border-radius: var(--radius-control);
     display: inline-flex;
     align-items: center;
     justify-content: center;
     gap: 6px;
     font-weight: 700;
-    font-size: 13.5px;
+    font-size: clamp(12.5px, 1.3vw, 13.5px);
+    white-space: nowrap;
+}
+
+.ledger-action-btn svg {
+    flex-shrink: 0;
 }
 
 .ledger-action-btn.expense {
@@ -1713,6 +1731,8 @@ textarea.ledger-input {
     transform: translateX(-50%);
     width: calc(100% - 32px);
     max-width: 440px;
+    max-height: 40vh;
+    overflow: hidden;
     z-index: 3000;
     pointer-events: none;
 }

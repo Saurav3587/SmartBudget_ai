@@ -59,7 +59,9 @@ import {
   DEFAULT_EXPENSE_CATEGORIES,
   INCOME_SOURCES,
   buildMonthOptions,
+  canonicalCategoryName,
   cleanCategoryInput,
+  dedupeCategoryNames,
   currentMonthKey,
   downloadTransactionsCsv,
   firstNameOf,
@@ -178,8 +180,12 @@ export function App() {
 
   // Toast with optional Undo action (#21)
   const [toasts, setToasts] = useState<ToastState[]>([]);
+  const toastsRef = useRef<ToastState[]>([]);
   const toastTimersRef = useRef<Map<number, number>>(new Map());
   const toastIdRef = useRef(0);
+  useEffect(() => {
+    toastsRef.current = toasts;
+  }, [toasts]);
 
   // Ledger state
   const [summary, setSummary] = useState<DashboardSummary>({
@@ -205,6 +211,7 @@ export function App() {
   const [activityTotal, setActivityTotal] = useState(0);
   const [activityHasMore, setActivityHasMore] = useState(false);
   const [activityLoading, setActivityLoading] = useState(false);
+  const [activityLoadedKey, setActivityLoadedKey] = useState<string | null>(null);
   const activitySeqRef = useRef(0);
   const [refreshNonce, setRefreshNonce] = useState(0);
 
@@ -270,6 +277,15 @@ export function App() {
   // a second delete never overwrites the first delete's Undo token.
   const showToast = useCallback(
     (message: string, undoTx?: Transaction | null, undoToken?: string | null) => {
+      // Dedupe identical plain toasts: refresh the existing one's timer
+      // instead of stacking copies that cover page controls.
+      if (!undoTx) {
+        const existing = toastsRef.current.find((t) => !t.undoTx && t.message === message);
+        if (existing) {
+          scheduleToastDismiss(existing.id, 3500);
+          return existing.id;
+        }
+      }
       toastIdRef.current += 1;
       const next: ToastState = {
         id: toastIdRef.current,
@@ -281,7 +297,8 @@ export function App() {
       setToasts((prev) => {
         // Cap plain toasts, but never drop a pending Undo to make room.
         const undos = prev.filter((t) => t.undoTx);
-        const plains = prev.filter((t) => !t.undoTx).slice(-3);
+        // At most 2 plain toasts visible; Undo toasts are never dropped.
+        const plains = prev.filter((t) => !t.undoTx).slice(-1);
         return [...undos, ...plains, next];
       });
       scheduleToastDismiss(next.id, undoTx ? 30000 : 3500);
@@ -630,6 +647,7 @@ export function App() {
           return [...prev, ...chunk.filter((t) => !seen.has(`${t.type}:${t.id}`))];
         });
         setActivityTotal(Number(data.total ?? chunk.length));
+        setActivityLoadedKey(`${selectedMonth}|${q}|${txFilter}`);
         setActivityHasMore(Boolean(data.has_more));
       } catch {
         if (seq === activitySeqRef.current) showToast('Unable to search transactions right now');
@@ -968,7 +986,12 @@ export function App() {
     setEditingTx(tx);
     setEntryModalType(tx.type);
     setEntryAmount(tx.amount === null || tx.amount === undefined ? '' : String(tx.amount));
-    setEntryCategory(tx.title || 'Other');
+    setEntryCategory(
+      canonicalCategoryName(
+        tx.title || 'Other',
+        tx.type === 'income' ? INCOME_SOURCES : allExpenseCategories,
+      ),
+    );
     setEntryDesc(
       tx.note ??
         (tx.description === 'No description' || tx.description === 'Income received'
@@ -992,13 +1015,13 @@ export function App() {
       const payload = isIncome
         ? {
             amount,
-            source: entryCategory.trim() || 'Other',
+            source: canonicalCategoryName(entryCategory, INCOME_SOURCES),
             note: entryDesc.trim() || null,
             date: entryDate,
           }
         : {
             amount,
-            category: entryCategory.trim() || 'Other',
+            category: canonicalCategoryName(entryCategory, allExpenseCategories),
             description: entryDesc.trim() || null,
             date: entryDate,
           };
@@ -1300,6 +1323,23 @@ export function App() {
     window.setTimeout(reloadOnce, 3000); // fallback if controllerchange never fires
   };
 
+  // Screen-reader labels distinguish same-category entries by
+  // description, date and (unless hidden) amount.
+  const txActionLabel = (action: string, tx: Transaction): string => {
+    const desc = (tx.description || '').trim();
+    const parts = [
+      `${action} ${titleCaseCategory(tx.title || tx.type)}`,
+      desc && desc !== 'No description' && desc !== 'Income received'
+        ? isBalanceHidden
+          ? maskAmountsInText(desc)
+          : desc
+        : null,
+      formatDate(tx.created_at),
+      isBalanceHidden ? null : maskCurrency(tx.amount, false),
+    ].filter(Boolean);
+    return parts.join(', ');
+  };
+
   const filteredTransactions = useMemo(() => {
     const q = txSearch.trim().toLowerCase();
     const source = activitySearchActive && activityTx ? activityTx : transactions;
@@ -1341,7 +1381,8 @@ export function App() {
   const categorySpendMap = useMemo(() => {
     const map: Record<string, number> = {};
     for (const c of budgetCategories) {
-      map[c.category.toLowerCase()] = c.amount;
+      const key = c.category.toLowerCase();
+      map[key] = (map[key] || 0) + c.amount;
     }
     return map;
   }, [budgetCategories]);
@@ -1804,7 +1845,7 @@ export function App() {
                                     className="tx-confirm-del"
                                     disabled={deletingTxKey !== null}
                                     onClick={() => void handleDeleteTx(tx)}
-                                    aria-label={`Confirm delete ${tx.title}`}
+                                    aria-label={txActionLabel('Confirm delete', tx)}
                                   >
                                     {deletingTxKey === `${tx.type}:${tx.id}` ? 'Deleting…' : 'Delete'}
                                   </button>
@@ -1823,7 +1864,7 @@ export function App() {
                                     type="button"
                                     className="tx-icon-btn"
                                     onClick={() => openEditEntry(tx)}
-                                    aria-label={`Edit ${tx.title}`}
+                                    aria-label={txActionLabel('Edit', tx)}
                                   >
                                     <Pencil size={14} />
                                   </button>
@@ -1831,7 +1872,7 @@ export function App() {
                                     type="button"
                                     className="tx-icon-btn danger"
                                     onClick={() => setConfirmDeleteTxId(`${tx.type}:${tx.id}`)}
-                                    aria-label={`Delete ${tx.title}`}
+                                    aria-label={txActionLabel('Delete', tx)}
                                   >
                                     <Trash2 size={14} />
                                   </button>
@@ -1857,7 +1898,10 @@ export function App() {
                 <h1 className="page-title">
                   Activity (
                   {activitySearchActive
-                    ? `${filteredTransactions.length} of ${activityTotal} matching`
+                    ? activityLoadedKey ===
+                      `${selectedMonth}|${txSearch.trim()}|${txFilter}`
+                      ? `${filteredTransactions.length} of ${Math.max(activityTotal, filteredTransactions.length)} matching`
+                      : `${filteredTransactions.length} matching`
                     : `${transactions.length} of ${totalTxCount}`}
                   )
                 </h1>
@@ -1954,7 +1998,7 @@ export function App() {
                                   className="tx-confirm-del"
                                   disabled={deletingTxKey !== null}
                                   onClick={() => void handleDeleteTx(tx)}
-                                  aria-label={`Confirm delete ${tx.title}`}
+                                  aria-label={txActionLabel('Confirm delete', tx)}
                                 >
                                   {deletingTxKey === key ? 'Deleting…' : 'Delete'}
                                 </button>
@@ -1973,7 +2017,7 @@ export function App() {
                                   type="button"
                                   className="tx-icon-btn"
                                   onClick={() => openEditEntry(tx)}
-                                  aria-label={`Edit ${tx.title}`}
+                                  aria-label={txActionLabel('Edit', tx)}
                                 >
                                   <Pencil size={14} />
                                 </button>
@@ -1981,7 +2025,7 @@ export function App() {
                                   type="button"
                                   className="tx-icon-btn danger"
                                   onClick={() => setConfirmDeleteTxId(key)}
-                                  aria-label={`Delete ${tx.title}`}
+                                  aria-label={txActionLabel('Delete', tx)}
                                 >
                                   <Trash2 size={14} />
                                 </button>
@@ -2231,12 +2275,10 @@ export function App() {
               value={entryCategory}
               onChange={(e) => { entryIdemKeyRef.current = null; setEntryCategory(e.target.value); }}
             >
-              {Array.from(
-                new Set([
-                  ...(entryModalType === 'income' ? INCOME_SOURCES : allExpenseCategories),
-                  entryCategory,
-                ]),
-              ).map((opt) => (
+              {dedupeCategoryNames([
+                ...(entryModalType === 'income' ? INCOME_SOURCES : allExpenseCategories),
+                entryCategory,
+              ]).map((opt) => (
                 <option key={opt} value={opt}>
                   {opt}
                 </option>

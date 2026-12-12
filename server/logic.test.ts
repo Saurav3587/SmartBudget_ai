@@ -2355,3 +2355,17 @@ test('major fixes: TiDB UPDATE columns, dot OTP, bare-code strip, dedup scan, to
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 });
+
+test('live-fix: advisor honours one-sentence brevity in fallback', () => {
+  const reply = generateFallbackFinancialAdvice('Summarise my month in one sentence', {
+    total_income: 10000,
+    total_expenses: 12000,
+    top_category: 'food',
+    top_category_amount: 5000,
+    overall_budget_limit: 0,
+    categories_breakdown: { food: 5000 },
+  });
+  assert.ok(!reply.includes('\n'));
+  assert.ok(reply.endsWith('not financial advice.')); assert.ok(!reply.includes('. '));
+  assert.ok(reply.includes('-₹2,000.00'));
+});
