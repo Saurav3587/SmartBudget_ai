@@ -31,7 +31,7 @@ import {
   scanOtpLeaksInExports,
   scrubOtpLeaksInStore,
 } from './notifications.ts';
-import { generateFallbackFinancialAdvice } from './advisor.ts';
+import { generateFallbackFinancialAdvice, queryGeminiAdvisor } from './advisor.ts';
 import { InMemoryStore, store } from './store.ts';
 import { createConfiguredApp, isAllowedOriginBySuffix } from '../server.ts';
 
@@ -1428,7 +1428,7 @@ test('write-side OTP block, pending-email anti-squat, phone verification, Brevo 
     const aliceToken = regFailBody.access_token;
     const aliceCookie = (regFailEmail.headers.get('set-cookie') || '').split(';')[0];
 
-    // Brevo failure on verify-contact/request, profile contact change, and forgot-password ALL fail closed 502
+    // Brevo failure: verify-contact/profile fail closed 502; forgot-password stays uniform 200 (no enumeration oracle)
     const reqFail = await fetch(`${base}/api/auth/verify-contact/request`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${aliceToken}` },
@@ -1440,13 +1440,13 @@ test('write-side OTP block, pending-email anti-squat, phone verification, Brevo 
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ identifier: 'alice.hard@example.com' }),
     });
-    assert.equal(forgotFail.status, 502);
+    assert.equal(forgotFail.status, 200);
 
     const profileEmailFail = await fetch(`${base}/api/auth/profile`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${aliceToken}` },
       body: JSON.stringify({
-        name: 'Alice Hardened',
+        name: 'Alice Renamed On Failure',
         email: 'alice.new@example.com',
         phone: '+919800112233',
         current_password: 'Kuberix@2026!',
@@ -1461,6 +1461,7 @@ test('write-side OTP block, pending-email anti-squat, phone verification, Brevo 
     // Pending email was reverted cleanly on Brevo failure
     const aliceRec = store.users.find((u) => u.user_id === regFailBody.user.user_id)!;
     assert.equal(aliceRec.pending_email, null);
+    assert.equal(aliceRec.name, 'Alice Hardened'); // name rolled back on 502
     let currentAliceToken = failProfileBody.access_token || aliceToken;
 
     // 2. Write-side OTP block rejects OTP payloads with 422 across all write endpoints
@@ -1784,6 +1785,119 @@ test('15-issue fixes: OTP phrasings, truncation, secret fail-closed, gate, hide-
   } finally {
     if (prevBrevoKey === undefined) delete process.env.BREVO_API_KEY; else process.env.BREVO_API_KEY = prevBrevoKey;
     if (prevBrevoSender === undefined) delete process.env.BREVO_SENDER_EMAIL; else process.env.BREVO_SENDER_EMAIL = prevBrevoSender;
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+
+test('fix5: hide-balances budget/advisor/undo, analytics trend, Hindi OTP', async () => {
+  // Hindi / bare-verification OTP phrasings blocked + redacted; legit amounts safe
+  for (const phrase of ['कोड १२३४५६', 'सत्यापन कोड 123456', 'verification 123456', '123456 कोड', 'ओटीपी 123456']) {
+    assert.equal(hasOtpLeak(phrase), true, phrase);
+    assert.ok(!redactSensitiveNotificationText(phrase).includes('123456'), phrase);
+    assert.ok(!redactSensitiveNotificationText(phrase).includes('१२३४५६'), phrase);
+  }
+  assert.equal(hasOtpLeak('Paid Rs 123456 to Swiggy'), false);
+  assert.equal(hasOtpLeak('verification fee 500'), false);
+  const hindiScan = scanOtpLeaksInExports({
+    expenses: [{ id: 1, category: 'food', description: 'कोड १२३४५६' }],
+    incomes: [], budgets: [], notifications: [], holdings: [], watchlist: [],
+  } as never);
+  assert.equal(hindiScan.clean, false);
+
+  // Advisor hidden: no amounts/percent/metrics anywhere
+  const hiddenAdvice = await queryGeminiAdvisor('how to save more?', [], {
+    total_income: 987654, total_expenses: 876543, top_category: 'food',
+    top_category_amount: 765432, overall_budget_limit: 654321,
+    categories_breakdown: { food: 765432 },
+  }, undefined, undefined, { hideBalances: true });
+  assert.equal(hiddenAdvice.metrics_summary.income, null);
+  assert.ok(!hiddenAdvice.reply.includes('987'));
+  assert.ok(!hiddenAdvice.reply.includes('%'));
+
+  process.env.KUBERIX_PERSIST = '0';
+  store.reset();
+  const app = await createConfiguredApp({ skipFrontend: true });
+  const server = app.listen(0, '127.0.0.1');
+  await new Promise<void>((resolve) => server.once('listening', () => resolve()));
+  try {
+    const addr = server.address() as AddressInfo;
+    const base = `http://127.0.0.1:${addr.port}`;
+    const reg = await fetch(`${base}/api/auth/register`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'Fix Five', email: 'fix5@example.com', phone: '+919800000099', password: 'Kuberix@2026!' }),
+    });
+    assert.equal(reg.status, 201);
+    const regBody = (await reg.json()) as { access_token: string; user: { user_id: string } };
+    const auth = { 'Content-Type': 'application/json', Authorization: `Bearer ${regBody.access_token}` };
+    const hidden = { ...auth, 'X-Kuberix-Hide-Balances': '1' };
+
+    // Budget set visible, hidden save rejected, limits preserved
+    const setBudget = await fetch(`${base}/api/budgets`, {
+      method: 'PUT', headers: auth,
+      body: JSON.stringify({ overall_limit: 35000, category_limits: { food: 8000 }, custom_categories: [] }),
+    });
+    assert.equal(setBudget.status, 200);
+    const hiddenSave = await fetch(`${base}/api/budgets`, {
+      method: 'PUT', headers: hidden,
+      body: JSON.stringify({ overall_limit: null, category_limits: {}, custom_categories: [] }),
+    });
+    assert.equal(hiddenSave.status, 409);
+    const budgetAfter = await (await fetch(`${base}/api/budgets`, { headers: auth })).json() as { overall_limit: number; category_limits: Record<string, number> };
+    assert.equal(budgetAfter.overall_limit, 35000);
+    assert.equal(budgetAfter.category_limits.food, 8000);
+
+    // Hindi OTP write blocked
+    const badHindi = await fetch(`${base}/api/expenses/`, {
+      method: 'POST', headers: auth,
+      body: JSON.stringify({ amount: 100, category: 'food', description: 'कोड १२३४५६' }),
+    });
+    assert.equal(badHindi.status, 422);
+
+    const good = await fetch(`${base}/api/expenses/`, {
+      method: 'POST', headers: auth,
+      body: JSON.stringify({ amount: 4321, category: 'food', description: 'Paid Rs 4321 rent share' }),
+    });
+    assert.equal(good.status, 200);
+    const goodBody = (await good.json()) as { id: number | string };
+
+    // Analytics monthly_expenses populated (Map bug)
+    const analytics = await (await fetch(`${base}/api/analytics/`, { headers: auth })).json() as { monthly_expenses: Array<{ month: string; amount: number }> };
+    assert.ok(analytics.monthly_expenses.length >= 1);
+    assert.equal(analytics.monthly_expenses[analytics.monthly_expenses.length - 1].amount, 4321);
+
+    // Advisor hidden endpoint leaks no amount
+    const adv = await fetch(`${base}/api/insights/advisor/chat`, {
+      method: 'POST', headers: hidden, body: JSON.stringify({ message: 'snapshot please' }),
+    });
+    assert.equal(adv.status, 200);
+    const advText = await adv.text();
+    assert.ok(!advText.includes('4321'), advText);
+
+    // Hidden delete -> server undo token restores same id, amount stays hidden
+    const noteId = store.nextId('notification');
+    store.notifications.push({
+      id: noteId, user_id: regBody.user.user_id, source_kind: 'sms', app_name: 'Messages',
+      package_name: 'com.google.android.apps.messaging', title: 'Bank', raw_text: 'Rs 4321 debited',
+      fingerprint: 'fp-fix5', utr_ref: null, tx_type: 'expense', amount: 4321,
+      category: 'food', counterparty: 'Rent', status: 'created', dedup_reason: null,
+      linked_tx_id: goodBody.id, linked_capture_id: null, received_at: new Date().toISOString(),
+    } as never);
+    const del = await fetch(`${base}/api/expenses/${goodBody.id}`, { method: 'DELETE', headers: hidden });
+    assert.equal(del.status, 200);
+    const delBody = (await del.json()) as { undo_token?: string };
+    assert.ok(delBody.undo_token);
+    const undo = await fetch(`${base}/api/transactions/undo`, {
+      method: 'POST', headers: hidden, body: JSON.stringify({ undo_token: delBody.undo_token }),
+    });
+    assert.equal(undo.status, 200);
+    const undoBody = (await undo.json()) as { transaction: { id: number | string; amount: number | null } };
+    assert.equal(String(undoBody.transaction.id), String(goodBody.id));
+    assert.equal(undoBody.transaction.amount, null);
+    const note = store.notifications.find((n) => String(n.id) === String(noteId))!;
+    assert.equal(String(note.linked_tx_id), String(goodBody.id));
+    assert.equal(store.expenses.filter((e) => e.user_id === regBody.user.user_id).length, 1);
+  } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 });

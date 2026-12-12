@@ -102,6 +102,7 @@ interface DashboardSummary {
 interface ToastState {
   message: string;
   undoTx?: Transaction | null;
+  undoToken?: string | null;
   undoIdempotencyKey?: string;
 }
 
@@ -237,11 +238,12 @@ export function App() {
 
   const monthOptions = useMemo(() => buildMonthOptions(), []);
 
-  const showToast = useCallback((message: string, undoTx?: Transaction | null) => {
+  const showToast = useCallback((message: string, undoTx?: Transaction | null, undoToken?: string | null) => {
     if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
     setToast({
       message,
       undoTx: undoTx ?? null,
+      undoToken: undoToken ?? null,
       undoIdempotencyKey: undoTx ? createIdempotencyKey() : undefined,
     });
     toastTimerRef.current = window.setTimeout(() => {
@@ -918,10 +920,14 @@ export function App() {
   };
 
   const openEditEntry = (tx: Transaction) => {
+    if (isBalanceHidden || tx.amount === null || tx.amount === undefined) {
+      showToast('Show balances before editing a transaction amount');
+      return;
+    }
     entryIdemKeyRef.current = createIdempotencyKey();
     setEditingTx(tx);
     setEntryModalType(tx.type);
-    setEntryAmount(String(tx.amount));
+    setEntryAmount(tx.amount === null || tx.amount === undefined ? '' : String(tx.amount));
     setEntryCategory(tx.title || 'Other');
     setEntryDesc(
       tx.note ??
@@ -1007,6 +1013,7 @@ export function App() {
         showToast('Could not delete transaction');
         return;
       }
+      const deleteBody = (await res.json().catch(() => ({}))) as { undo_token?: string };
       setConfirmDeleteTxId(null);
       await loadLedgerData(undefined, false);
       if (activitySearchActive) void loadActivityPage(false);
@@ -1016,6 +1023,7 @@ export function App() {
           ? `Deleted ${tx.title} (${tx.type})`
           : `Deleted ${tx.title} (${maskCurrency(tx.amount, false)})`,
         tx,
+        deleteBody.undo_token ?? null,
       );
     } catch {
       showToast('Unable to delete transaction right now');
@@ -1028,9 +1036,30 @@ export function App() {
     const tx = toast?.undoTx;
     if (!tx || undoing) return;
     const undoKey = toast?.undoIdempotencyKey;
+    const undoToken = toast?.undoToken;
     setUndoing(true);
     setToast(null);
     try {
+      if (undoToken) {
+        const res = await authFetch('/api/transactions/undo', {
+          method: 'POST',
+          idempotencyKey: undoKey,
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ undo_token: undoToken }),
+        });
+        if (!res || !res.ok) {
+          showToast('Could not restore deleted transaction', tx, undoToken);
+          return;
+        }
+        await loadLedgerData(undefined, false);
+        if (activitySearchActive) void loadActivityPage(false);
+        showToast('Transaction restored');
+        return;
+      }
+      if (tx.amount === null || tx.amount === undefined) {
+        showToast('Undo window expired — show balances and re-add the transaction');
+        return;
+      }
       const isIncome = tx.type === 'income';
       const url = isIncome ? '/api/income/' : '/api/expenses/';
       // Recreate with FULL original metadata (date, category/source,
@@ -1075,6 +1104,10 @@ export function App() {
 
   // Budget & Custom Categories Modal (#19, #20)
   const openBudgetModal = () => {
+    if (isBalanceHidden) {
+      showToast('Show balances before editing budget limits');
+      return;
+    }
     setBudgetOverallInput(
       budgetConfig.overall_limit !== null && budgetConfig.overall_limit !== undefined
         ? String(budgetConfig.overall_limit)
@@ -1119,6 +1152,11 @@ export function App() {
   const handleSaveBudgets = async (e: React.FormEvent) => {
     e.preventDefault();
     if (savingBudget) return;
+    if (isBalanceHidden) {
+      showToast('Show balances before editing budget limits');
+      setBudgetModalOpen(false);
+      return;
+    }
     const parseOptBudget = (raw: string): number | null | 'invalid' => {
       const t = raw.trim();
       if (!t) return null;
@@ -1193,6 +1231,7 @@ export function App() {
       // ignore
     }
     setIsBalanceHidden(next);
+    if (next) setBudgetModalOpen(false);
     // Refetch so the API suppression header takes effect (amounts leave the wire).
     void loadLedgerData(undefined, false);
   };

@@ -720,6 +720,13 @@ function hideBalancesRequested(req: Request): boolean {
   return q === '1' || q === 'true';
 }
 
+/** Mask currency amounts embedded in free text (descriptions/notes) when hidden. */
+function maskFreeTextAmounts(text: string | null | undefined): string {
+  return String(text || '')
+    .replace(/(?:₹|rs\.?|inr)\s*[0-9][0-9,]*(?:\.[0-9]{1,2})?/gi, '[hidden]')
+    .replace(/\b[0-9][0-9,]*(?:\.[0-9]{1,2})?\s*(?:₹|rs\.?|inr)\b/gi, '[hidden]');
+}
+
 
 
 /** Re-link an Auto-Track notification to a transaction restored via Undo. Inside a mutation. */
@@ -737,6 +744,31 @@ function restoreNotificationLink(userId: string, rawId: unknown, txId: number | 
 export function createApiRouter(): Router {
   const router = Router();
   const forgotCooldownMap = new Map<string, number>();
+  // Server-side Undo: DELETE stashes the exact record behind a single-use
+  // token so restore works in hide-balances mode (client amount is null)
+  // and preserves id/date/notification linkage exactly.
+  type UndoEntry = {
+    userId: string;
+    type: 'income' | 'expense';
+    record: Record<string, unknown>;
+    expiresAt: number;
+  };
+  const undoTokens = new Map<string, UndoEntry>();
+  const issueUndoToken = (userId: string, type: 'income' | 'expense', record: object): string => {
+    const nowMs = Date.now();
+    for (const [k, v] of undoTokens.entries()) {
+      if (v.expiresAt <= nowMs) undoTokens.delete(k);
+    }
+    if (undoTokens.size > 5000) undoTokens.clear();
+    const token = crypto.randomBytes(24).toString('base64url');
+    undoTokens.set(token, {
+      userId,
+      type,
+      record: { ...(record as Record<string, unknown>) },
+      expiresAt: nowMs + 10 * 60 * 1000,
+    });
+    return token;
+  };
 
   // Ensure every DELETE response disables caching (sensitive mutations / revocations).
   router.use((req: Request, res: Response, next: NextFunction) => {
@@ -1684,6 +1716,7 @@ export function createApiRouter(): Router {
           issued?: IssuedRefreshToken;
           verifyTargetEmail: string | null;
           otpId: number | string | null;
+          prevName: string;
           prevPendingEmail: string | null;
           prevPendingEmailExp: string | null;
           prevPendingPhone: string | null;
@@ -1714,6 +1747,7 @@ export function createApiRouter(): Router {
         return { kind: 'conflict' };
       }
 
+      const prevName = target.name;
       const prevPendingEmail = target.pending_email ?? null;
       const prevPendingEmailExp = target.pending_email_expires_at ?? null;
       const prevPendingPhone = target.pending_phone ?? null;
@@ -1794,6 +1828,7 @@ export function createApiRouter(): Router {
           user: target,
           verifyTargetEmail,
           otpId,
+          prevName,
           prevPendingEmail,
           prevPendingEmailExp,
           prevPendingPhone,
@@ -1811,6 +1846,7 @@ export function createApiRouter(): Router {
         ...tokens,
         verifyTargetEmail,
         otpId,
+        prevName,
         prevPendingEmail,
         prevPendingEmailExp,
         prevPendingPhone,
@@ -1843,7 +1879,7 @@ export function createApiRouter(): Router {
           err instanceof Error ? err.message : err,
         );
         const failedOtpId = saved.value.otpId;
-        const { prevPendingEmail, prevPendingEmailExp, prevPendingPhone, prevPendingPhoneExp } = saved.value;
+        const { prevName, prevPendingEmail, prevPendingEmailExp, prevPendingPhone, prevPendingPhoneExp } = saved.value;
         await commitMutation(() => {
           if (failedOtpId !== null) {
             const row = store.emailVerificationOtps.find((o) => String(o.id) === String(failedOtpId));
@@ -1851,6 +1887,7 @@ export function createApiRouter(): Router {
           }
           const target = store.users.find((u) => u.user_id === updatedUser.user_id);
           if (target) {
+            target.name = prevName;
             target.pending_email = prevPendingEmail;
             target.pending_email_expires_at = prevPendingEmailExp;
             target.pending_phone = prevPendingPhone;
@@ -2069,10 +2106,10 @@ export function createApiRouter(): Router {
             extUser(target).otp_budget = budget;
           }
         }).catch(() => {});
+        // Uniform response even on delivery failure: a 502 here vs 200 for
+        // unknown identifiers would be an account-enumeration oracle.
         await ensureMinimumElapsed(startedAt, 250);
-        res.status(502).json({
-          detail: 'Could not deliver password reset email. Please try again shortly.',
-        });
+        res.json(uniformSuccess);
         return;
       }
     }
@@ -2210,6 +2247,15 @@ export function createApiRouter(): Router {
   });
 
   router.put(['/budgets', '/budgets/'], requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+    // Hide-balances returns null limits; saving that payload would blank the
+    // real limits. Reject edits while hidden instead of destroying data.
+    if (hideBalancesRequested(req) || parseStrictBoolean(req.body?.hide_balances)) {
+      res.status(409).json({
+        detail: 'Show balances before editing budget limits.',
+        code: 'balances_hidden',
+      });
+      return;
+    }
     const userId = req.currentUser!.user_id;
     const body = req.body || {};
 
@@ -2446,16 +2492,19 @@ export function createApiRouter(): Router {
       const idx = store.incomes.findIndex(
         (i) => String(i.id) === id && i.user_id === req.currentUser!.user_id,
       );
-      if (idx < 0) return false;
-      store.incomes.splice(idx, 1);
-      return true;
+      if (idx < 0) return null;
+      const [removed] = store.incomes.splice(idx, 1);
+      return { ...removed };
     });
     if (!saved.ok) return;
     if (!saved.value) {
       res.status(404).json({ detail: 'Income not found' });
       return;
     }
-    res.json({ message: 'Income deleted successfully' });
+    res.json({
+      message: 'Income deleted successfully',
+      undo_token: issueUndoToken(req.currentUser!.user_id, 'income', saved.value),
+    });
   });
 
   // =========================================================
@@ -2596,16 +2645,58 @@ export function createApiRouter(): Router {
       const idx = store.expenses.findIndex(
         (e) => String(e.id) === id && e.user_id === req.currentUser!.user_id,
       );
-      if (idx < 0) return false;
-      store.expenses.splice(idx, 1);
-      return true;
+      if (idx < 0) return null;
+      const [removed] = store.expenses.splice(idx, 1);
+      return { ...removed };
     });
     if (!saved.ok) return;
     if (!saved.value) {
       res.status(404).json({ detail: 'Expense not found' });
       return;
     }
-    res.json({ message: 'Expense deleted successfully' });
+    res.json({
+      message: 'Expense deleted successfully',
+      undo_token: issueUndoToken(req.currentUser!.user_id, 'expense', saved.value),
+    });
+  });
+
+  // Restore a just-deleted transaction exactly (same id/date/linkage).
+  // Works while balances are hidden because the amount never round-trips
+  // through the client.
+  router.post('/transactions/undo', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+    if (await handleIdempotency(req, res, 'POST:/transactions/undo')) return;
+    const token = String(req.body?.undo_token || '');
+    const entry = token ? undoTokens.get(token) : undefined;
+    if (!entry || entry.userId !== req.currentUser!.user_id || entry.expiresAt <= Date.now()) {
+      if (entry && entry.expiresAt <= Date.now()) undoTokens.delete(token);
+      res.status(410).json({ detail: 'Undo window has expired.' });
+      return;
+    }
+    const saved = await persistOrFail(res, () => {
+      const list = entry.type === 'income' ? store.incomes : store.expenses;
+      if (list.some((r) => String(r.id) === String(entry.record.id) && r.user_id === entry.userId)) {
+        return { restored: entry.record, already: true as const };
+      }
+      const kind = entry.type === 'income' ? 'incomes' : 'expenses';
+      if (countUserRecords(kind, entry.userId) >= RECORD_QUOTAS[kind]) {
+        return { quotaExceeded: true as const };
+      }
+      const record = { ...entry.record };
+      (list as unknown as Array<Record<string, unknown>>).push(record);
+      if (entry.type === 'expense') {
+        ensureCustomCategorySynced(entry.userId, String(record.category || 'other'));
+      }
+      return { restored: record, already: false as const };
+    });
+    if (!saved.ok) return;
+    if ('quotaExceeded' in saved.value) {
+      res.status(422).json({ detail: 'Record limit reached for this account.' });
+      return;
+    }
+    undoTokens.delete(token);
+    const restored = { ...saved.value.restored } as Record<string, unknown>;
+    if (hideBalancesRequested(req)) restored.amount = null;
+    res.json({ message: 'Transaction restored', transaction: restored, type: entry.type });
   });
 
   // =========================================================
@@ -2627,16 +2718,16 @@ export function createApiRouter(): Router {
       ...incomes.map((inc) => ({
         date: istDateOf(inc.created_at),
         type: 'Income',
-        category: inc.source || 'Income',
-        description: inc.note || '',
+        category: hideBalancesRequested(req) ? maskFreeTextAmounts(inc.source || 'Income') : inc.source || 'Income',
+        description: hideBalancesRequested(req) ? maskFreeTextAmounts(inc.note || '') : inc.note || '',
         amount: hideBalancesRequested(req) ? '' : inc.amount.toFixed(2),
         created_at: inc.created_at,
       })),
       ...expenses.map((exp) => ({
         date: istDateOf(exp.created_at),
         type: 'Expense',
-        category: exp.category,
-        description: exp.description || '',
+        category: hideBalancesRequested(req) ? maskFreeTextAmounts(exp.category) : exp.category,
+        description: hideBalancesRequested(req) ? maskFreeTextAmounts(exp.description || '') : exp.description || '',
         amount: hideBalancesRequested(req) ? '' : exp.amount.toFixed(2),
         created_at: exp.created_at,
       })),
@@ -2881,7 +2972,7 @@ export function createApiRouter(): Router {
         .sort(([a], [b]) => a.localeCompare(b))
         .slice(-24)
         .map(([m, amount]) => ({ month: m, amount: maskNum(amount) })),
-      monthly_expenses: Object.entries(monthlyExpMap)
+      monthly_expenses: Array.from(monthlyExpMap.entries())
         .sort(([a], [b]) => a.localeCompare(b))
         .slice(-24)
         .map(([m, amount]) => ({ month: m, amount: maskNum(amount) })),
@@ -3061,6 +3152,7 @@ export function createApiRouter(): Router {
         },
         abort.signal,
         consumeAiQuota,
+        { hideBalances: hideBalancesRequested(req) || parseStrictBoolean(body.hide_balances) },
       );
       if (abort.signal.aborted || res.writableEnded) return;
       res.json(result);

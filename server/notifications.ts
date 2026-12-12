@@ -73,7 +73,7 @@ const STRONG_EXPENSE_PHRASES = [
 ];
 
 const IGNORE_ONLY_NOISE_PHRASES = [
-  'otp', 'one time password', 'one-time password', 'verification code', 'do not share',
+  'otp', 'one time password', 'one-time password', 'verification code', 'do not share', 'ओटीपी', 'पासकोड', 'सत्यापन कोड', 'कोड',
   'has requested', 'requested money', 'collect request', 'payment request',
   'accept request', 'decline request', 'approve request', 'due date', 'bill is due',
   'payment due', 'reminder to pay', 'scratch card', 'cashback offer', 'win up to',
@@ -209,6 +209,24 @@ export function normalizeOtpDigits(raw: string | null | undefined): string {
 const OTP_DIGITS_3_TO_9 = '(?:\\d(?:[\\s-]\\d){3,8}|\\d{2,4}(?:[\\s-]\\d{2,4}){1,2}|\\d{3,9})';
 const OTP_DIGITS_4_TO_9 = '(?:\\d(?:[\\s-]\\d){3,8}|\\d{2,4}(?:[\\s-]\\d{2,4}){1,2}|\\d{4,9})';
 
+// Hindi OTP keywords (कोड / सत्यापन कोड / ओटीपी / पासकोड) and bare
+// "verification 123456" (no "code" word). Digits are normalized first, so
+// Devanagari digits are covered. Keyword must sit next to the digits so
+// legitimate text like "verification fee 500" or "Paid Rs 123456" is safe.
+const OTP_KEYWORD_HINDI = '(?:ओटीपी|पासकोड|सत्यापन(?:\\s*कोड)?|कोड)';
+const HINDI_OTP_SIGNAL_RE = new RegExp(
+  `(?:${OTP_KEYWORD_HINDI}|verification(?:\\s*code)?)[\\s:=#_-]*(?:is\\s*[:=-]?\\s*)?${OTP_DIGITS_4_TO_9}(?!\\d)|(?<!\\d)${OTP_DIGITS_4_TO_9}(?:\\s+(?:is|for)\\s+|\\s*[-:]\\s*|\\s+)(?:${OTP_KEYWORD_HINDI}|verification)`,
+  'i',
+);
+const HINDI_OTP_REDACT_RE = new RegExp(
+  `((?:${OTP_KEYWORD_HINDI}|verification(?:\\s*code)?)[\\s:=#_-]*(?:is\\s*[:=-]?\\s*)?)${OTP_DIGITS_4_TO_9}(?!\\d)|(?<!\\d)${OTP_DIGITS_4_TO_9}(?=(?:\\s+(?:is|for)\\s+|\\s*[-:]\\s*|\\s+)(?:${OTP_KEYWORD_HINDI}|verification))`,
+  'gi',
+);
+const HINDI_OTP_STRIP_RE = new RegExp(
+  `(?:${OTP_KEYWORD_HINDI}|verification(?:\\s*code)?)[\\s:=#_-]*(?:is\\s*[:=-]?\\s*)?${OTP_DIGITS_4_TO_9}(?!\\d)[^.\\n;]*|(?<!\\d)${OTP_DIGITS_4_TO_9}(?:\\s+(?:is|for)\\s+|\\s*[-:]\\s*|\\s+)(?:${OTP_KEYWORD_HINDI}|verification)[^.\\n;]*`,
+  'gi',
+);
+
 const BARE_OTP_ONLY_RE = new RegExp(
   `^(?:<#>\\s*)?(?:G-)?${OTP_DIGITS_4_TO_9}(?:\\s+[A-Za-z0-9+/=]{11})?$`,
   'i',
@@ -253,6 +271,7 @@ export function hasUnredactedOtpInRaw(raw: string | null | undefined): boolean {
   if (!s.trim()) return false;
   return (
     UNREDACTED_OTP_IN_RAW_RE.test(s) ||
+    HINDI_OTP_SIGNAL_RE.test(s) ||
     hasBareOtpOnly(s) ||
     SPACED_OTP_RE.test(s) ||
     BARE_OTP_CONTEXT_RE.test(s) ||
@@ -265,6 +284,7 @@ export function hasOtpSignal(raw: string): boolean {
   if (!s.trim()) return false;
   return (
     OTP_SIGNAL_RE.test(s) ||
+    HINDI_OTP_SIGNAL_RE.test(s) ||
     hasBareOtpOnly(s) ||
     SPACED_OTP_RE.test(s) ||
     BARE_OTP_CONTEXT_RE.test(s) ||
@@ -306,6 +326,7 @@ const STRIP_SPACED_OTP_RE = new RegExp(SPACED_OTP_RE.source, 'g');
 export function stripOtpAndSecurityClauses(raw: string): string {
   if (hasBareOtpOnly(raw)) return '';
   return normalizeOtpDigits(raw)
+    .replace(HINDI_OTP_STRIP_RE, ' ')
     .replace(STRIP_KEYWORD_CLAUSE_RE, ' ')
     .replace(STRIP_USE_ENTER_RE, ' ')
     .replace(STRIP_DIGITS_BEFORE_KW_RE, ' ')
@@ -477,7 +498,7 @@ export function parseNotificationPayload(
   }
 
   for (const noise of IGNORE_ONLY_NOISE_PHRASES) {
-    const isOtpNoise = noise.includes('otp') || noise.includes('password') || noise.includes('verification') || noise.includes('do not share');
+    const isOtpNoise = noise.includes('otp') || noise.includes('password') || noise.includes('verification') || noise.includes('do not share') || ['ओटीपी','पासकोड','सत्यापन कोड','कोड'].includes(noise);
     if (lowered.includes(noise) && !(isOtpNoise && hasCompletedTxSignal)) {
       return {
         should_record: false as const,
@@ -590,6 +611,7 @@ export function redactSensitiveNotificationText(raw: string): string {
   }
   let out = input
     // OTP / PIN / CVV / code phrases in either order, glued, spaced, or up to 9 digits
+    .replace(HINDI_OTP_REDACT_RE, (_, kw?: string) => (kw ? `${kw}[redacted]` : '[redacted]'))
     .replace(REDACT_OTP_AFTER_KW_RE, (_, kw: string, sep: string) => `${kw}${sep || ' '}[redacted]`)
     .replace(REDACT_CODE_AFTER_KW_RE, (_, kw: string, sep: string) => `${kw}${sep || ' '}[redacted]`)
     .replace(REDACT_USE_ENTER_RE, '$1 [redacted]')

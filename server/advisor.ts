@@ -156,11 +156,28 @@ export async function queryGeminiAdvisor(
   metrics: AdvisorMetrics,
   signal?: AbortSignal,
   onBeforeAi?: () => Promise<boolean>,
+  options?: { hideBalances?: boolean },
 ): Promise<{
   reply: string;
   source: string;
-  metrics_summary: { income: number; expenses: number; savings_rate: number };
+  metrics_summary: { income: number | null; expenses: number | null; savings_rate: number | null };
+  balances_hidden?: boolean;
 }> {
+  // Hide-balances: never put amounts/percentages/metrics on the wire or into
+  // the Gemini prompt. Return generic guidance only (no AI quota consumed).
+  if (options?.hideBalances) {
+    return {
+      reply:
+        '**Balances are hidden.**\n\n' +
+        'Show balances to get advice based on your actual income, spending and budget. ' +
+        'Meanwhile, general habits that help: track every expense, set a monthly budget cap, ' +
+        'review your top spending category weekly, and move savings aside on salary day.' +
+        ADVISOR_DISCLAIMER,
+      source: 'balances_hidden',
+      metrics_summary: { income: null, expenses: null, savings_rate: null },
+      balances_hidden: true,
+    };
+  }
   const apiKey = (process.env.GEMINI_API_KEY || '').trim();
   const saneMoney = (v: unknown): number => {
     const n = Number(v || 0);

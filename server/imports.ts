@@ -644,7 +644,7 @@ export async function parseBankStatement(
       throw new Error('Invalid PDF statement file');
     }
     const prompt =
-      'Extract all debit and credit transactions from this bank statement PDF. Return a JSON array of objects (up to 100 transactions) with keys: ' +
+      'Extract all debit and credit transactions from this bank statement PDF. Return a JSON array of objects (up to 151 transactions) with keys: ' +
       "date ('YYYY-MM-DD' or null), type ('income' or 'expense'), amount (positive number), category, description. Skip summary rows.";
     const aiItems = await callGeminiMultimodal(prompt, 'application/pdf', b64Data, 4096, signal, onBeforeAi);
     const aiParsed = normalizeAiStatementItemsWithMeta(aiItems);
