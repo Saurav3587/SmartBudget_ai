@@ -382,7 +382,10 @@ let mutationMutex: Promise<void> = Promise.resolve();
 let lastSyncedRows = new Map<string, Map<string, RowSyncMeta>>();
 let lastSyncAt: string | null = null;
 let lastSyncError: string | null = null;
-let lastSyncReconciled = false;
+let healthProbePromise: Promise<void> | null = null;
+let healthProbeLastAtMs = 0;
+
+type SyncOutcome = 'committed' | 'reconciled' | 'failed';
 
 function cloneStoreSnapshot(snap: StoreSnapshot = store.snapshot()): StoreSnapshot {
   return {
@@ -1027,6 +1030,7 @@ async function syncTableDiff<T extends { id: RecordId; user_id?: string }>(
     updateWithPhotoSql?: string;
     updateWithPhotoParams?: (row: T) => unknown[];
   },
+  precomputedRows?: Map<string, RowSyncMeta>,
 ): Promise<boolean> {
   const prev = lastSyncedRows.get(tableName) || new Map<string, RowSyncMeta>();
   const currentIds = new Set(rows.map((r) => String(r.id)));
@@ -1045,8 +1049,11 @@ async function syncTableDiff<T extends { id: RecordId; user_id?: string }>(
   }
 
   for (const row of rows) {
-    const nextMeta = computeRowSyncMeta(tableName, row as unknown as Record<string, unknown>);
-    const prevMeta = prev.get(String(row.id));
+    const idStr = String(row.id);
+    const nextMeta =
+      precomputedRows?.get(idStr) ??
+      computeRowSyncMeta(tableName, row as unknown as Record<string, unknown>);
+    const prevMeta = prev.get(idStr);
     if (!prevMeta) {
       // Explicit INSERT (never ON DUPLICATE KEY UPDATE) prevents silently overwriting another instance's row on ID collision
       await q(conn as never, ops.insertSql, ops.insertParams(row));
@@ -1073,8 +1080,36 @@ async function checkedUpdate(conn: mysql.PoolConnection, sql: string, params: un
   }
 }
 
-async function syncStoreToMysql(frozen: StoreSnapshot): Promise<boolean> {
-  if (!dbPool) return false;
+function isAmbiguousCommitError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const e = err as { sqlState?: unknown; code?: unknown; errno?: unknown; fatal?: unknown };
+  // A SQLSTATE or explicit transaction/constraint/lock error from MySQL/TiDB means
+  // the server definitively rolled back the COMMIT. Only treat transport drops
+  // without sqlState as ambiguous.
+  if (typeof e.sqlState === 'string' && e.sqlState.length > 0) return false;
+  const code = typeof e.code === 'string' ? e.code : '';
+  if (
+    code === 'ER_LOCK_DEADLOCK' ||
+    code === 'ER_LOCK_WAIT_TIMEOUT' ||
+    code === 'ER_DUP_ENTRY' ||
+    code === 'ER_DATA_TOO_LONG'
+  ) {
+    return false;
+  }
+  return (
+    code === 'PROTOCOL_CONNECTION_LOST' ||
+    code === 'PROTOCOL_ENQUEUE_AFTER_FATAL_ERROR' ||
+    code === 'ECONNRESET' ||
+    code === 'ETIMEDOUT' ||
+    code === 'EPIPE' ||
+    Boolean(e.fatal) ||
+    !code
+  );
+}
+
+async function syncStoreToMysql(frozen: StoreSnapshot): Promise<SyncOutcome> {
+  if (!dbPool) return 'failed';
+  const nextHashes = buildSnapshotHashes(frozen);
   const conn = await dbPool.getConnection();
   let commitStarted = false;
   try {
@@ -1127,25 +1162,25 @@ async function syncStoreToMysql(frozen: StoreSnapshot): Promise<boolean> {
         u.id,
         u.user_id,
       ],
-    });
+    }, nextHashes.get('users'));
     await syncTableDiff(conn, 'incomes', frozen.incomes, {
       insertSql: `INSERT INTO incomes (id, user_id, amount, source, note, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
       insertParams: (i) => [i.id, i.user_id, i.amount, i.source, i.note ?? null, toMysqlDatetime(i.created_at)],
       updateSql: `UPDATE incomes SET amount = ?, source = ?, note = ?, created_at = ? WHERE id = ? AND user_id = ?`,
       updateParams: (i) => [i.amount, i.source, i.note ?? null, toMysqlDatetime(i.created_at), i.id, i.user_id],
-    });
+    }, nextHashes.get('incomes'));
     await syncTableDiff(conn, 'expenses', frozen.expenses, {
       insertSql: `INSERT INTO expenses (id, user_id, amount, category, description, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
       insertParams: (e) => [e.id, e.user_id, e.amount, e.category, e.description, toMysqlDatetime(e.created_at)],
       updateSql: `UPDATE expenses SET amount = ?, category = ?, description = ?, created_at = ? WHERE id = ? AND user_id = ?`,
       updateParams: (e) => [e.amount, e.category, e.description, toMysqlDatetime(e.created_at), e.id, e.user_id],
-    });
+    }, nextHashes.get('expenses'));
     await syncTableDiff(conn, 'watchlist_items', frozen.watchlist, {
       insertSql: `INSERT INTO watchlist_items (id, user_id, asset_name, asset_type, asset_symbol, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
       insertParams: (w) => [w.id, w.user_id, w.asset_name, w.asset_type, w.asset_symbol, toMysqlDatetime(w.created_at)],
       updateSql: `UPDATE watchlist_items SET asset_name = ?, asset_type = ?, asset_symbol = ? WHERE id = ? AND user_id = ?`,
       updateParams: (w) => [w.asset_name, w.asset_type, w.asset_symbol, w.id, w.user_id],
-    });
+    }, nextHashes.get('watchlist_items'));
     await syncTableDiff(conn, 'holdings', frozen.holdings, {
       insertSql: `INSERT INTO holdings (id, user_id, asset_name, asset_symbol, asset_type, asset_currency, quantity, average_buy_price, created_at)
                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -1172,7 +1207,7 @@ async function syncStoreToMysql(frozen: StoreSnapshot): Promise<boolean> {
         h.id,
         h.user_id,
       ],
-    });
+    }, nextHashes.get('holdings'));
     await syncTableDiff(conn, 'captured_notifications', frozen.notifications, {
       insertSql: `INSERT INTO captured_notifications (
                     id, user_id, package_name, app_name, source_kind, title, raw_text, fingerprint,
@@ -1189,7 +1224,7 @@ async function syncStoreToMysql(frozen: StoreSnapshot): Promise<boolean> {
       updateParams: (n) => [
         n.title, n.raw_text, n.category, n.counterparty, n.status, n.dedup_reason, n.linked_tx_id, n.id, n.user_id,
       ],
-    });
+    }, nextHashes.get('captured_notifications'));
     await syncTableDiff(conn, 'password_reset_otps', frozen.passwordResetOtps, {
       insertSql: `INSERT INTO password_reset_otps (id, user_id, email, otp_hash, attempts, used, expires_at, created_at)
                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -1198,7 +1233,7 @@ async function syncStoreToMysql(frozen: StoreSnapshot): Promise<boolean> {
       ],
       updateSql: `UPDATE password_reset_otps SET attempts = ?, used = ? WHERE id = ? AND user_id = ?`,
       updateParams: (o) => [o.attempts, o.used ? 1 : 0, o.id, o.user_id],
-    });
+    }, nextHashes.get('password_reset_otps'));
     await syncTableDiff(conn, 'email_verification_otps', frozen.emailVerificationOtps, {
       insertSql: `INSERT INTO email_verification_otps (id, user_id, email, otp_hash, attempts, used, expires_at, created_at)
                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -1207,7 +1242,7 @@ async function syncStoreToMysql(frozen: StoreSnapshot): Promise<boolean> {
       ],
       updateSql: `UPDATE email_verification_otps SET attempts = ?, used = ? WHERE id = ? AND user_id = ?`,
       updateParams: (o) => [o.attempts, o.used ? 1 : 0, o.id, o.user_id],
-    });
+    }, nextHashes.get('email_verification_otps'));
     await syncTableDiff(conn, 'user_budgets', frozen.budgets, {
       insertSql: `INSERT INTO user_budgets (id, user_id, overall_limit, category_limits_json, custom_categories_json, updated_at)
                   VALUES (?, ?, ?, ?, ?, ?)`,
@@ -1230,29 +1265,28 @@ async function syncStoreToMysql(frozen: StoreSnapshot): Promise<boolean> {
         b.id,
         b.user_id,
       ],
-    });
+    }, nextHashes.get('user_budgets'));
 
     commitStarted = true;
     await conn.commit();
-    recordSnapshotHashes(frozen);
-    lastSyncAt = new Date().toISOString(); lastSyncError = null; lastSyncReconciled = false;
-    return true;
+    lastSyncedRows = nextHashes;
+    lastSyncAt = new Date().toISOString(); lastSyncError = null;
+    return 'committed';
   } catch (err) {
-    if (!commitStarted) {
+    if (!commitStarted || !isAmbiguousCommitError(err)) {
       await conn.rollback().catch(() => {});
     } else if (dbPool) {
-      // Ambiguous commit: DB is authoritative. Adopt it and report success so
-      // commitMutation does not roll back over reconciled state (which would
-      // delete a committed row on next sync).
+      // Ambiguous transport drop during commit: DB is authoritative. Adopt it
+      // so in-memory state stays aligned with TiDB instead of rolling back over it.
       try {
         await loadFromMysql(dbPool);
-        lastSyncAt = new Date().toISOString(); lastSyncError = null; lastSyncReconciled = true;
-        return true;
+        lastSyncAt = new Date().toISOString(); lastSyncError = null;
+        return 'reconciled';
       } catch { /* fall through to failure */ }
     }
     lastSyncError = err instanceof Error ? err.message : String(err);
     console.error('[store] TiDB/MySQL sync error:', lastSyncError);
-    return false;
+    return 'failed';
   } finally {
     conn.release();
   }
@@ -1368,6 +1402,10 @@ export function resetStorePersistenceForTests(): void {
   lastKnownFileMtimeMs = null;
   lastSavedFileJson = null;
   lastSyncedRows.clear();
+  lastSyncAt = null;
+  lastSyncError = null;
+  healthProbePromise = null;
+  healthProbeLastAtMs = 0;
 }
 
 export async function initStorePersistence(): Promise<void> {
@@ -1503,14 +1541,14 @@ export async function initStorePersistence(): Promise<void> {
   return initPromise;
 }
 
-async function flushFrozenSnapshot(frozen: StoreSnapshot): Promise<boolean> {
-  if (persistenceMode === 'memory') return false;
-  let result = false;
+async function flushFrozenSnapshot(frozen: StoreSnapshot): Promise<SyncOutcome> {
+  if (persistenceMode === 'memory') return 'failed';
+  let result: SyncOutcome = 'failed';
   const run = flushMutex.then(async () => {
     if (persistenceMode === 'tidb' && dbPool) {
       result = await syncStoreToMysql(frozen);
     } else if (persistenceMode === 'file') {
-      result = saveToDataFileNow(frozen);
+      result = saveToDataFileNow(frozen) ? 'committed' : 'failed';
     }
   });
   flushMutex = run.catch(() => {});
@@ -1520,7 +1558,8 @@ async function flushFrozenSnapshot(frozen: StoreSnapshot): Promise<boolean> {
 
 /** Flush store mutations to TiDB/MySQL or JSON file safely via a promise mutex. */
 export async function saveStoreNow(): Promise<boolean> {
-  return flushFrozenSnapshot(cloneStoreSnapshot(store.snapshot()));
+  const outcome = await flushFrozenSnapshot(cloneStoreSnapshot(store.snapshot()));
+  return outcome === 'committed';
 }
 
 /**
@@ -1543,9 +1582,14 @@ export async function commitMutation<T>(
         return;
       }
       const syncPoint = cloneStoreSnapshot(store.snapshot());
-      const persisted = await flushFrozenSnapshot(syncPoint);
-      if (!persisted) {
-        if (lastSyncReconciled) { outcome = { ok: true, value }; return; }
+      const syncOutcome = await flushFrozenSnapshot(syncPoint);
+      if (syncOutcome === 'reconciled') {
+        // Store already reflects freshly reloaded authoritative DB state; do not
+        // restore rollbackPoint over it, while failing explicitly so caller knows commit wasn't confirmed.
+        outcome = { ok: false, error: 'ambiguous_commit_reconciled' };
+        return;
+      }
+      if (syncOutcome !== 'committed') {
         store.restore(rollbackPoint);
         outcome = { ok: false };
         return;
@@ -1562,6 +1606,8 @@ export async function commitMutation<T>(
 }
 
 export async function closeStore(options: { skipSave?: boolean } = {}): Promise<void> {
+  await mutationMutex.catch(() => {});
+  await flushMutex.catch(() => {});
   if (!options.skipSave) {
     await saveStoreNow();
   }
@@ -1569,6 +1615,28 @@ export async function closeStore(options: { skipSave?: boolean } = {}): Promise<
     await dbPool.end().catch(() => {});
     dbPool = null;
   }
+}
+
+export async function probeStoreHealth(): Promise<StoreStatus> {
+  if (persistenceMode === 'tidb' && lastSyncError && dbPool) {
+    const nowMs = Date.now();
+    if (!healthProbePromise && nowMs - healthProbeLastAtMs >= 3000) {
+      healthProbeLastAtMs = nowMs;
+      healthProbePromise = (async () => {
+        try {
+          if (!dbPool) return;
+          await dbPool.query({ sql: 'SELECT 1', timeout: 2500 } as never);
+          lastSyncError = null;
+        } catch (err) {
+          lastSyncError = err instanceof Error ? err.message : String(err);
+        } finally {
+          healthProbePromise = null;
+        }
+      })();
+    }
+    if (healthProbePromise) await healthProbePromise;
+  }
+  return getStoreStatus();
 }
 
 export function getStoreStatus(): StoreStatus {

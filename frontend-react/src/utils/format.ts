@@ -60,10 +60,14 @@ export interface ExtractedReceipt {
   amount: number | null;
   category: string;
   merchant: string;
-  date: string | null;
-  reference: string | null;
+  description?: string;
+  note?: string;
+  transaction_date?: string | null;
+  date?: string | null;
+  reference?: string | null;
   confidence: string;
-  notes: string;
+  notes?: string;
+  warning?: string | null;
 }
 
 export interface ParsedStatementTx {
@@ -84,14 +88,15 @@ export const DEFAULT_EXPENSE_CATEGORIES = [
   'Health',
   'Entertainment',
   'Education',
-  'General',
+  'Other',
 ] as const;
 
 export const INCOME_SOURCES = [
   'Salary',
   'Freelance',
   'Business',
-  'Investments',
+  'Investment',
+  'Rental',
   'Cashback',
   'Gift',
   'Other',
@@ -99,15 +104,14 @@ export const INCOME_SOURCES = [
 
 export function formatCurrency(amount: number): string {
   const safe = Number.isFinite(amount) ? amount : 0;
-  // Never silently truncate paise: show 2 decimals when fractional.
-  const hasPaise = Math.abs(safe % 1) > 0.0001;
-  return (
-    '₹' +
-    safe.toLocaleString('en-IN', {
-      minimumFractionDigits: hasPaise ? 2 : 0,
-      maximumFractionDigits: 2,
-    })
-  );
+  // Never silently truncate paise: show 2 decimals when fractional; negative sign before ₹.
+  const absVal = Math.abs(safe);
+  const hasPaise = Math.abs(absVal % 1) > 0.0001;
+  const formatted = absVal.toLocaleString('en-IN', {
+    minimumFractionDigits: hasPaise ? 2 : 0,
+    maximumFractionDigits: 2,
+  });
+  return (safe < 0 ? '-₹' : '₹') + formatted;
 }
 
 export function maskCurrency(amount: number, hidden: boolean): string {
@@ -148,6 +152,16 @@ export function formatDate(dateStr?: string): string {
 /** Today in IST (Asia/Kolkata), regardless of device timezone. */
 export function todayYmd(): string {
   const { y, m, d } = istParts(new Date());
+  return `${y}-${m}-${d}`;
+}
+
+/** IST YYYY-MM-DD calendar date of a timestamp or date-only string. */
+export function istDateOf(dateStr?: string | null): string {
+  if (!dateStr) return todayYmd();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) return dateStr;
+  const dt = new Date(dateStr);
+  if (Number.isNaN(dt.getTime())) return todayYmd();
+  const { y, m, d } = istParts(dt);
   return `${y}-${m}-${d}`;
 }
 
@@ -228,12 +242,13 @@ export function titleCaseCategory(raw: string): string {
     .join(' ');
 }
 
-/** Normalise a user-typed category without stripping Hindi/Unicode letters. */
+/** Normalise a user-typed category matching backend rules (letters/digits first, Unicode preserved). */
 export function cleanCategoryInput(raw: string, maxLen = 32): string {
   return raw
     .trim()
     .replace(/\s+/g, ' ')
-    .replace(/[^\p{L}\p{M}\p{N} &_-]/gu, '')
+    .replace(/[^\p{L}\p{M}\p{N} &._/-]/gu, '')
+    .replace(/^[^\p{L}\p{N}]+/u, '')
     .slice(0, maxLen)
     .trim();
 }
@@ -423,44 +438,54 @@ export function parseVoiceCommand(rawText: string, customCategories: string[] = 
   if (!text) return null;
   const lower = text.toLowerCase();
 
-  const amountMatch = text.replace(/,/g, '').match(/(?:rs\.?|inr|₹)?\s*(\d+(?:\.\d{1,2})?)/i);
-  const amount = amountMatch ? Number(amountMatch[1]) : NaN;
+  const normalizedNums = text.replace(/,/g, '');
+  // Prefer explicit currency-tagged amounts ("for 250", "Rs 250", "250 rupees") over item counts ("2 coffees").
+  const currencyMatch =
+    normalizedNums.match(/(?:₹|rs\.?|inr)\s*(\d+(?:\.\d{1,2})?)/i) ||
+    normalizedNums.match(/(\d+(?:\.\d{1,2})?)\s*(?:₹|rs\.?|inr|rupees?)/i) ||
+    normalizedNums.match(/\b(?:for|of|worth|paid|spent|received|earned)\s+(?:rs\.?|inr|₹)?\s*(\d+(?:\.\d{1,2})?)\b/i);
+  const amountMatches = Array.from(normalizedNums.matchAll(/\d+(?:\.\d{1,2})?/g));
+  const amountMatchStr =
+    currencyMatch?.[1] ??
+    (amountMatches.length > 0 ? amountMatches[amountMatches.length - 1][0] : null);
+  const amount = amountMatchStr ? Number(amountMatchStr) : NaN;
   if (!Number.isFinite(amount) || amount <= 0) return null;
 
   const isIncome = /\b(received|earned|salary|freelance|income|credited|credit|bonus|refund|cashback|got paid|dividend)\b/i.test(lower);
 
   if (isIncome) {
     let source = 'Other';
-    if (/salary|payroll|stipend/i.test(lower)) source = 'Salary';
-    else if (/freelance|client|consulting/i.test(lower)) source = 'Freelance';
-    else if (/business|sales|invoice/i.test(lower)) source = 'Business';
-    else if (/dividend|interest|mutual|stock|invest/i.test(lower)) source = 'Investments';
-    else if (/cashback|reward|refund/i.test(lower)) source = 'Cashback';
-    else if (/gift|family/i.test(lower)) source = 'Gift';
+    if (/\b(salary|payroll|stipend)\b/i.test(lower)) source = 'Salary';
+    else if (/\b(freelance|client|consulting)\b/i.test(lower)) source = 'Freelance';
+    else if (/\b(business|sales|invoice)\b/i.test(lower)) source = 'Business';
+    else if (/\b(dividend|interest|mutual|stock|invest(?:ment)?)\b/i.test(lower)) source = 'Investment';
+    else if (/\brental\b/i.test(lower)) source = 'Rental';
+    else if (/\b(cashback|reward|refund)\b/i.test(lower)) source = 'Cashback';
+    else if (/\b(gift|family)\b/i.test(lower)) source = 'Gift';
     return { type: 'income', amount, category: source, description: text.slice(0, 140) };
   }
 
-  let category = 'General';
+  let category = 'Other';
   for (const custom of customCategories) {
     if (custom && lower.includes(custom.toLowerCase())) {
       category = titleCaseCategory(custom);
       break;
     }
   }
-  if (category === 'General') {
-    if (/food|lunch|dinner|breakfast|coffee|chai|swiggy|zomato|grocer|snack|cafe|restaurant|pizza|burger/i.test(lower)) {
+  if (category === 'Other') {
+    if (/\b(food|lunch|dinner|breakfast|coffee|chai|swiggy|zomato|groceries?|snack|cafe|restaurant|pizza|burger)\b/i.test(lower)) {
       category = 'Food';
-    } else if (/bill|rent|electric|water|wifi|internet|recharge|phone|mobile|broadband|gas|emi/i.test(lower)) {
+    } else if (/\b(bills?|rent|electricity|electric|water|wifi|internet|recharge|phone|mobile|broadband|gas|emi)\b/i.test(lower)) {
       category = 'Bills';
-    } else if (/uber|ola|metro|cab|auto|petrol|fuel|flight|train|bus|travel|ticket|taxi/i.test(lower)) {
+    } else if (/\b(uber|ola|metro|cab|auto|petrol|fuel|flight|train|bus|travel|ticket|taxi)\b/i.test(lower)) {
       category = 'Travel';
-    } else if (/shop|amazon|flipkart|myntra|clothes|shoes|mall|buy|bought/i.test(lower)) {
+    } else if (/\b(shopping|shop|amazon|flipkart|myntra|clothes|shoes|mall|buy|bought)\b/i.test(lower)) {
       category = 'Shopping';
-    } else if (/doctor|medicine|pharmacy|hospital|health|gym|clinic/i.test(lower)) {
+    } else if (/\b(doctor|medicine|pharmacy|hospital|health|gym|clinic)\b/i.test(lower)) {
       category = 'Health';
-    } else if (/movie|netflix|spotify|game|concert|entertainment|ott/i.test(lower)) {
+    } else if (/\b(movie|netflix|spotify|games?|concert|entertainment|ott)\b/i.test(lower)) {
       category = 'Entertainment';
-    } else if (/course|book|tuition|college|school|education|exam/i.test(lower)) {
+    } else if (/\b(course|book|tuition|college|school|education|exam)\b/i.test(lower)) {
       category = 'Education';
     }
   }

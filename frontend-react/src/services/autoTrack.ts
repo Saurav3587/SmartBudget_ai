@@ -40,6 +40,8 @@ const KuberixAutoTrack = registerPlugin<KuberixAutoTrackPluginInterface>('Kuberi
 const STORAGE_SERVER_URL = 'kuberix_server_url';
 const STORAGE_AUTOTRACK_ENABLED = 'kuberix_autotrack_enabled';
 const ENV_API_BASE_URL = (import.meta.env.VITE_API_BASE_URL || '').trim().replace(/\/+$/, '');
+const DEFAULT_ANDROID_SERVER_URL = 'https://smartbudget-ai-c8sf.onrender.com';
+const IS_DEV_BUILD = Boolean((import.meta as { env?: { DEV?: boolean } }).env?.DEV);
 
 // Trusted production origins allowed for custom Android server URL configuration.
 // Matches AutoTrackPrefs.isTrustedApiBaseUrl on Android native.
@@ -93,7 +95,7 @@ export function isAllowedCustomServerUrl(raw: string): boolean {
     }
 
     if (parsed.protocol === 'http:') {
-      return host === 'localhost' || host === '127.0.0.1' || host === '10.0.2.2';
+      return IS_DEV_BUILD && (host === 'localhost' || host === '127.0.0.1' || host === '10.0.2.2');
     }
     return false;
   } catch {
@@ -119,7 +121,7 @@ export function getSavedServerUrl(): string {
   } catch {
     // Ignore storage access errors
   }
-  return '';
+  return DEFAULT_ANDROID_SERVER_URL;
 }
 
 export function setSavedServerUrl(url: string): string {
@@ -134,7 +136,7 @@ export function setSavedServerUrl(url: string): string {
     }
     localStorage.removeItem(STORAGE_SERVER_URL);
   }
-  return '';
+  return DEFAULT_ANDROID_SERVER_URL;
 }
 
 export function clearSavedServerUrl(): void {
@@ -155,7 +157,7 @@ export function getEffectiveApiOrigin(override?: string): string {
   }
   if (hasEnvApiBaseUrl()) return ENV_API_BASE_URL;
   const candidate = (override ?? getSavedServerUrl()).trim().replace(/\/+$/, '');
-  return isAllowedCustomServerUrl(candidate) ? candidate : '';
+  return isAllowedCustomServerUrl(candidate) ? candidate : DEFAULT_ANDROID_SERVER_URL;
 }
 
 export function getAutoTrackEnabledPref(): boolean {

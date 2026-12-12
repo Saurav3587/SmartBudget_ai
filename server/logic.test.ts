@@ -1030,6 +1030,52 @@ test('CSV export gate matches email verification + no-store, single active Auto-
     });
     assert.equal(useBAfterDel.status, 401);
 
+    // Category "constructor" or "#invalid" must never corrupt analytics or lock out budgets
+    const expCtor = await fetch(`${base}/api/expenses`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ amount: 250, category: 'constructor', description: 'Safe sum test' }),
+    });
+    assert.equal(expCtor.status, 200);
+    const expHash = await fetch(`${base}/api/expenses`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ amount: 150, category: '#hash-cat', description: 'Budget safe test' }),
+    });
+    assert.equal(expHash.status, 200);
+    const dashAfter = (await (await fetch(`${base}/api/dashboard`, { headers: { Authorization: `Bearer ${token}` } })).json()) as {
+      expense_categories: Array<{ category: string; amount: number }>;
+    };
+    const ctorBucket = dashAfter.expense_categories.find((c) => c.category === 'constructor');
+    assert.equal(typeof ctorBucket?.amount, 'number');
+    assert.equal(ctorBucket?.amount, 250);
+    const budgetGetAfter = (await (await fetch(`${base}/api/budgets`, { headers: { Authorization: `Bearer ${token}` } })).json()) as {
+      custom_categories: string[];
+    };
+    assert.ok(!budgetGetAfter.custom_categories.includes('#hash-cat'));
+
+    // Hidden JSON export masks ledger amounts and budgets
+    const maskedExport = (await (
+      await fetch(`${base}/api/auth/export?hide_balances=1`, { headers: { Authorization: `Bearer ${token}` } })
+    ).json()) as {
+      incomes: Array<{ amount: number | null }>;
+      expenses: Array<{ amount: number | null }>;
+      budgets: { overall_limit: number | null } | null;
+    };
+    assert.ok(maskedExport.expenses.length > 0 && maskedExport.expenses.every((e) => e.amount === null));
+    assert.ok(!maskedExport.budgets || maskedExport.budgets.overall_limit === null);
+
+    // Search by IST YYYY-MM-DD date works on /api/transactions
+    const todayIst = new Date(Date.now() + 5.5 * 60 * 60 * 1000).toISOString().slice(0, 10);
+    const searchByDate = (await (
+      await fetch(`${base}/api/transactions?q=${todayIst}`, { headers: { Authorization: `Bearer ${token}` } })
+    ).json()) as { total: number };
+    assert.ok(searchByDate.total >= 1);
+
+    // Disabled Invest endpoints return 410 Gone
+    const holdingsGone = await fetch(`${base}/api/holdings`, { headers: { Authorization: `Bearer ${token}` } });
+    assert.equal(holdingsGone.status, 410);
+
     // Mint C then logout WITHOUT sending C in logout body -> active record cleared, C fails 401!
     const mintC = await fetch(`${base}/api/auth/autotrack-token`, {
       method: 'POST',
@@ -1047,6 +1093,25 @@ test('CSV export gate matches email verification + no-store, single active Auto-
       body: JSON.stringify({ app_name: 'GPay', text: 'Rs. 90 paid to Cafe', timestamp_ms: Date.now() }),
     });
     assert.equal(useCAfterLogout.status, 401);
+
+    // Cross-site Origin on state-changing API requests is rejected 403
+    const csrfLogout = await fetch(`${base}/api/auth/logout`, {
+      method: 'POST',
+      headers: { Origin: 'https://evil.example' },
+    });
+    assert.equal(csrfLogout.status, 403);
+
+    // Pre-auth 3DS OTP SMS with "payment of" must be ignored, not logged as expense
+    const preAuthOtp = processAndIngestNotification(
+      store,
+      user.user_id,
+      'com.google.android.apps.messaging',
+      'Messages',
+      'HDFC Bank',
+      'Use 458912 as OTP for payment of Rs. 1,299 on Flipkart. Do not share.',
+      Date.now(),
+    );
+    assert.equal(preAuthOtp.status, 'ignored');
   } finally {
     if (prevBrevoKey === undefined) delete process.env.BREVO_API_KEY;
     else process.env.BREVO_API_KEY = prevBrevoKey;

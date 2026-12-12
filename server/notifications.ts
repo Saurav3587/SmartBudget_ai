@@ -194,12 +194,12 @@ export function detectTxType(fullText: string): 'income' | 'expense' | null {
 }
 
 const OTP_SIGNAL_RE =
-  /\b(?:otp|one[\s-]?time\s+password|verification\s+code|auth(?:entication)?\s+code|security\s+code|do\s+not\s+share|don'?t\s+share|never\s+share)\b|\b(?:code|pin|passcode|cvv)\s*(?:is|:|=|-)?\s*\d{3,8}\b|\b\d{3,8}\s+(?:is\s+(?:the\s+|your\s+)?)?(?:otp|verification\s+code|code|pin)\b/i;
+  /\b(?:otp|one[\s-]?time\s+password|verification\s+code|auth(?:entication)?\s+code|security\s+code|do\s+not\s+share|don'?t\s+share|never\s+share)\b|\b(?:code|pin|passcode|cvv)\s*(?:is|:|=|-)?\s*\d{3,8}\b|\b\d{3,8}\s*(?:is\s+(?:the\s+|your\s+)?|as\s+(?:the\s+|your\s+)?|-\s*)?(?:otp|one[\s-]?time\s+password|verification\s+code|code|pin)\b|\b(?:use|enter)\s+\d{3,8}\s+(?:as|to|for)\s+(?:the\s+|your\s+)?(?:otp|verification|pin)\b/i;
 
 const REDACTED_MARKER_RE = /\[(?:redacted|security warning redacted)\]/i;
 
 const UNREDACTED_OTP_IN_RAW_RE =
-  /\b(?:otp|one[\s-]?time\s+password|verification\s+code|auth(?:entication)?\s+code|security\s+code|code|passcode|pin|cvv)\b[^0-9.\n;]{0,24}\d{3,8}\b|\b\d{3,8}\b(?=\s*(?:is\s+(?:the\s+|your\s+)?)?(?:otp|verification\s+code|one[\s-]?time\s+password))|\b(?:do\s+not|don'?t|never)\s+share\b/i;
+  /\b(?:otp|one[\s-]?time\s+password|verification\s+code|auth(?:entication)?\s+code|security\s+code|code|passcode|pin|cvv)\b[^0-9.\n;]{0,24}\d{3,8}\b|\b\d{3,8}\b(?=\s*(?:is\s+(?:the\s+|your\s+)?|as\s+(?:the\s+|your\s+)?|-\s*)?(?:otp|verification\s+code|one[\s-]?time\s+password|pin))|\b(?:use|enter)\s+\d{3,8}\b(?=\s+(?:as|to|for)\s+(?:the\s+|your\s+)?(?:otp|verification|pin))|\b(?:do\s+not|don'?t|never)\s+share\b/i;
 
 export function hasOtpSignal(raw: string): boolean {
   return OTP_SIGNAL_RE.test(raw || '');
@@ -221,7 +221,11 @@ export function stripOtpAndSecurityClauses(raw: string): string {
       ' ',
     )
     .replace(
-      /\b\d{3,8}\s+(?:is\s+(?:the\s+|your\s+)?)?(?:otp|one[\s-]?time\s+password|verification\s+code|code|pin)\b[^.\n;]*/gi,
+      /\b(?:use|enter)\s+\d{3,8}\s+(?:as|to|for)\s+(?:the\s+|your\s+)?(?:otp|one[\s-]?time\s+password|verification\s+code|pin)\b[^.\n;]*/gi,
+      ' ',
+    )
+    .replace(
+      /\b\d{3,8}\s*(?:is\s+(?:the\s+|your\s+)?|as\s+(?:the\s+|your\s+)?|-\s*)?(?:otp|one[\s-]?time\s+password|verification\s+code|code|pin)\b[^.\n;]*/gi,
       ' ',
     )
     .replace(/\b(?:code)\s*(?:is\s*[:=-]?|[:=-])?\s*(?:\d{3,8}\b|\[redacted\])[^.\n;]*/gi, ' ')
@@ -352,9 +356,19 @@ export function parseNotificationPayload(
   const rawUtr = extractUtr(fullText);
   const utrRef = encodeStoredUtr(rawUtr);
 
-  const hasCompletedTxSignal =
+  // Only genuinely completed settlement phrasing (debited/credited/paid to/received/etc.)
+  // may bypass OTP noise — generic "payment of" / "purchase of" appears in pre-auth
+  // 3DS OTP SMSes ("Use 458912 as OTP for payment of Rs. 1,299...").
+  const completedTxWithoutPaymentOf =
     STRONG_INCOME_PHRASES.some((phrase) => lowered.includes(phrase)) ||
-    STRONG_EXPENSE_PHRASES.some((phrase) => lowered.includes(phrase));
+    STRONG_EXPENSE_PHRASES.some(
+      (phrase) => phrase !== 'payment of' && phrase !== 'purchase of' && lowered.includes(phrase),
+    );
+  const looksPreAuthOtpPrompt =
+    /\b(?:use|enter)\s+(?:otp|the\s+otp|\d{3,8}\s+(?:as|to|for)\s+(?:the\s+|your\s+)?(?:otp|verification|pin))\b|\botp\s+(?:to\s+complete|for\s+(?:your\s+)?(?:txn|transaction|payment|purchase|order))\b/i.test(
+      lowered,
+    );
+  const hasCompletedTxSignal = completedTxWithoutPaymentOf && !looksPreAuthOtpPrompt;
   for (const noise of IGNORE_ONLY_NOISE_PHRASES) {
     const isOtpNoise = noise.includes('otp') || noise.includes('password') || noise.includes('verification') || noise.includes('do not share');
     if (lowered.includes(noise) && !(isOtpNoise && hasCompletedTxSignal)) {
@@ -441,7 +455,8 @@ export function redactSensitiveNotificationText(raw: string): string {
       '$1$2[redacted]',
     )
     .replace(/\b(code)\b(\s*(?:is|:|=|-)?\s*)\d{3,8}\b/gi, '$1$2[redacted]')
-    .replace(/\b\d{3,8}\b(?=\s*(?:is\s+(?:the\s+|your\s+)?)?(?:otp|verification\s+code|one[\s-]?time\s+password))/gi, '[redacted]')
+    .replace(/\b(use|enter)\s+\d{3,8}(?=\s+(?:as|to|for)\s+(?:the\s+|your\s+)?(?:otp|verification|pin))/gi, '$1 [redacted]')
+    .replace(/\b\d{3,8}\b(?=\s*(?:is\s+(?:the\s+|your\s+)?|as\s+(?:the\s+|your\s+)?|-\s*)?(?:otp|verification\s+code|one[\s-]?time\s+password|pin))/gi, '[redacted]')
     .replace(/\b(?:do\s+not|don'?t|never)\s+share\b[^.\n;]{0,80}/gi, '[security warning redacted]')
     // Full card numbers, then masked card/account tails ("card XX1234", "a/c ending 1234")
     .replace(/\b(?:\d{4}[\s-]?){3}(\d{4})\b/g, '****-****-****-$1')
@@ -507,7 +522,8 @@ export interface OtpScrubReport {
  * "do not share" strings cannot appear in UI or CSV/JSON exports.
  */
 export function scrubOtpLeaksInStore(
-  db: Pick<InMemoryStore, 'notifications' | 'expenses' | 'incomes' | 'budgets'>,
+  db: Pick<InMemoryStore, 'notifications' | 'expenses' | 'incomes' | 'budgets'> &
+    Partial<Pick<InMemoryStore, 'holdings' | 'watchlist'>>,
 ): OtpScrubReport {
   let notificationsUpdated = 0;
   let expensesUpdated = 0;
@@ -625,6 +641,17 @@ export function scrubOtpLeaksInStore(
     if (changed) {
       b.updated_at = new Date().toISOString();
       budgetsUpdated += 1;
+    }
+  }
+
+  for (const h of db.holdings || []) {
+    if (h.asset_name && hasOtpLeak(h.asset_name)) {
+      h.asset_name = sanitizeStoredOtpText(h.asset_name, h.asset_symbol || 'Asset').slice(0, 150);
+    }
+  }
+  for (const w of db.watchlist || []) {
+    if (w.asset_name && hasOtpLeak(w.asset_name)) {
+      w.asset_name = sanitizeStoredOtpText(w.asset_name, w.asset_symbol || 'Asset').slice(0, 100);
     }
   }
 
@@ -788,14 +815,19 @@ export function processAndIngestNotification(
   const redactedTitle = redactNotificationTitle(title);
   const nowIso = new Date(safeEventMs).toISOString();
 
-  const recentCandidates = db.notifications
+  const userNotifications = db.notifications
     .filter((n) => n.user_id === userId)
-    .sort((a, b) => b.received_at.localeCompare(a.received_at) || String(b.id).localeCompare(String(a.id)))
+    .sort((a, b) => b.received_at.localeCompare(a.received_at) || String(b.id).localeCompare(String(a.id)));
+  const recentOsCandidates = userNotifications.slice(0, 25);
+  // Filter to completed/dedup records BEFORE capping so >40 ignored spam alerts
+  // cannot evict 24h UTR or 5m dual-alert deduplication history.
+  const recentCandidates = userNotifications
+    .filter((n) => n.status === 'created' || n.status === 'deduplicated')
     .slice(0, 40);
 
   // 1. Exact duplicate OS re-post guard within 10 minutes
   const window10m = safeEventMs - 10 * 60 * 1000;
-  for (const prev of recentCandidates) {
+  for (const prev of recentOsCandidates) {
     const prevMs = new Date(prev.received_at).getTime();
     if (prev.fingerprint === parsed.fingerprint && prevMs >= window10m) {
       return {
@@ -978,6 +1010,18 @@ export function processAndIngestNotification(
   let txDescription: string;
 
   if (parsed.tx_type === 'income') {
+    const existingCount = db.incomes.filter((i) => i.user_id === userId).length;
+    if (existingCount >= 20_000) {
+      return {
+        status: 'ignored',
+        dry_run: dryRun,
+        notification_title: 'Auto-Track Limit Reached',
+        notification_body: 'Income record limit reached for this account.',
+        dedup_reason: 'Account income quota reached',
+        capture_id: null,
+        transaction: null,
+      };
+    }
     const rec = {
       id: db.nextId('income'),
       user_id: userId,
@@ -992,6 +1036,18 @@ export function processAndIngestNotification(
     notifTitle = `Income ${amtLabel} Auto-Added`;
     notifBody = `${amtLabel} received (${cp} via ${parsed.app_name}) added to Kuberix.`;
   } else {
+    const existingCount = db.expenses.filter((e) => e.user_id === userId).length;
+    if (existingCount >= 20_000) {
+      return {
+        status: 'ignored',
+        dry_run: dryRun,
+        notification_title: 'Auto-Track Limit Reached',
+        notification_body: 'Expense record limit reached for this account.',
+        dedup_reason: 'Account expense quota reached',
+        capture_id: null,
+        transaction: null,
+      };
+    }
     const desc = `${cp} (via ${parsed.app_name}) [Auto]`.slice(0, 250);
     const rec = {
       id: db.nextId('expense'),

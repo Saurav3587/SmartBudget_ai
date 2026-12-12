@@ -173,7 +173,9 @@ export async function createConfiguredApp(options: { skipFrontend?: boolean } = 
     let allowOrigin: string | undefined;
     if (typeof origin === 'string' && origin.trim()) {
       const originTrimmed = origin.trim();
-      if (allowedOrigins.has(originTrimmed)) {
+      const host = req.get('host');
+      const selfOrigin = host ? `${req.protocol}://${host}` : '';
+      if (originTrimmed === selfOrigin || allowedOrigins.has(originTrimmed)) {
         allowOrigin = originTrimmed;
       } else if (isAllowedOriginBySuffix(originTrimmed, allowedSuffixes)) {
         allowOrigin = originTrimmed;
@@ -194,10 +196,22 @@ export async function createConfiguredApp(options: { skipFrontend?: boolean } = 
       res.status(204).send();
       return;
     }
+    if (
+      req.path.startsWith('/api') &&
+      req.method !== 'GET' &&
+      req.method !== 'HEAD' &&
+      typeof origin === 'string' &&
+      origin.trim() &&
+      !allowOrigin
+    ) {
+      res.status(403).json({ detail: 'Cross-origin request rejected' });
+      return;
+    }
     next();
   });
 
   const smallJsonParser = express.json({ limit: '100kb' });
+  const commitJsonParser = express.json({ limit: '512kb' });
   const largeJsonParser = express.json({ limit: '16mb' });
   const photoJsonParser = express.json({ limit: '2mb' });
   const smallUrlParser = express.urlencoded({ extended: true, limit: '100kb' });
@@ -205,6 +219,10 @@ export async function createConfiguredApp(options: { skipFrontend?: boolean } = 
   app.use((req: Request, res: Response, next: NextFunction) => {
     if (req.path === '/api/imports/scan-receipt' || req.path === '/api/imports/parse-statement') {
       largeJsonParser(req, res, next);
+      return;
+    }
+    if (req.path === '/api/imports/commit') {
+      commitJsonParser(req, res, next);
       return;
     }
     if (req.path === '/api/auth/profile-photo') {
@@ -299,14 +317,6 @@ export async function createConfiguredApp(options: { skipFrontend?: boolean } = 
     legacyHeaders: false,
     message: { detail: 'AI & OCR quota temporarily reached. Please wait a few minutes before retrying.' },
   });
-  const marketLimiter = rateLimit({
-    windowMs: 5 * 60 * 1000,
-    limit: 60,
-    keyGenerator: userOrIpKey,
-    standardHeaders: 'draft-7',
-    legacyHeaders: false,
-    message: { detail: 'Market lookup rate limit reached. Please wait a moment.' },
-  });
   const verifyRequestLimiter = rateLimit({
     windowMs: 60 * 60 * 1000,
     limit: 10,
@@ -345,18 +355,25 @@ export async function createConfiguredApp(options: { skipFrontend?: boolean } = 
   // Daily AI budget cap: per-user counter persisted on the user record
   // (survives restarts via the store snapshot; IST calendar day), plus a
   // global in-memory ceiling as a cost backstop.
-  const dailyUserCap = Math.max(5, Number(process.env.AI_DAILY_USER_LIMIT || '40') || 40);
-  const dailyGlobalCap = Math.max(20, Number(process.env.AI_DAILY_GLOBAL_LIMIT || '500') || 500);
+  const parseNonNegativeCap = (raw: string | undefined, fallback: number): number => {
+    if (raw === undefined || raw.trim() === '') return fallback;
+    const n = Number(raw);
+    return Number.isFinite(n) && n >= 0 ? Math.floor(n) : fallback;
+  };
+  const dailyUserCap = parseNonNegativeCap(process.env.AI_DAILY_USER_LIMIT, 40);
+  const dailyGlobalCap = parseNonNegativeCap(process.env.AI_DAILY_GLOBAL_LIMIT, 500);
   const istDay = (): string =>
     new Date(Date.now() + 5.5 * 60 * 60 * 1000).toISOString().slice(0, 10);
   let aiBudgetDay = istDay();
   let aiGlobalCount = 0;
+  const pendingUserAiSlots = new Map<string, number>();
 
   const dailyAiBudget: RequestHandler = (req, res, next) => {
     const today = istDay();
     if (today !== aiBudgetDay) {
       aiBudgetDay = today;
       aiGlobalCount = 0;
+      pendingUserAiSlots.clear();
     }
     if (aiGlobalCount >= dailyGlobalCap) {
       res.status(429).json({
@@ -366,25 +383,58 @@ export async function createConfiguredApp(options: { skipFrontend?: boolean } = 
     }
     const uid = (req as { currentUser?: { user_id?: string } }).currentUser?.user_id;
     const user = uid ? store.users.find((u) => u.user_id === uid) : undefined;
-    if (user) {
+    if (user && uid) {
       const fields = user as UserSecurityFields;
-      const usage = fields.ai_usage && fields.ai_usage.day === today ? fields.ai_usage : { day: today, count: 0 };
-      if (usage.count >= dailyUserCap) {
+      const persistedCount = fields.ai_usage && fields.ai_usage.day === today ? fields.ai_usage.count : 0;
+      const pendingCount = pendingUserAiSlots.get(uid) || 0;
+      if (persistedCount + pendingCount >= dailyUserCap) {
         res.status(429).json({
           detail: 'Daily AI assistant & scanning limit reached for your account. Resets at midnight IST.',
         });
         return;
       }
       aiGlobalCount += 1;
-      // Increment synchronously so concurrent requests cannot all slip past
-      // the cap, then persist through the serialized mutation path without
-      // blocking the request on disk/DB latency.
-      fields.ai_usage = { day: today, count: usage.count + 1 };
-      void commitMutation(() => {}).catch(() => {});
+      pendingUserAiSlots.set(uid, pendingCount + 1);
+      let slotSettled = false;
+      const releasePendingSlot = (refundGlobal: boolean) => {
+        if (slotSettled) return;
+        slotSettled = true;
+        const cur = pendingUserAiSlots.get(uid) || 0;
+        if (cur <= 1) pendingUserAiSlots.delete(uid);
+        else pendingUserAiSlots.set(uid, cur - 1);
+        if (refundGlobal && aiGlobalCount > 0) aiGlobalCount -= 1;
+      };
+      res.once('finish', () => releasePendingSlot(true));
+      res.once('close', () => releasePendingSlot(true));
+      res.locals.consumeAiQuota = async (): Promise<boolean> => {
+        const resOutcome = await commitMutation(() => {
+          const target = store.users.find((u) => u.user_id === uid) as (typeof user & UserSecurityFields) | undefined;
+          if (!target) return false;
+          const curDay = istDay();
+          const curCount = target.ai_usage && target.ai_usage.day === curDay ? target.ai_usage.count : 0;
+          if (curCount >= dailyUserCap) return false;
+          target.ai_usage = { day: curDay, count: curCount + 1 };
+          return true;
+        });
+        releasePendingSlot(!(resOutcome.ok && resOutcome.value));
+        return resOutcome.ok && resOutcome.value;
+      };
       next();
       return;
     }
     aiGlobalCount += 1;
+    let slotSettled = false;
+    const releaseGuestSlot = (refundGlobal: boolean) => {
+      if (slotSettled) return;
+      slotSettled = true;
+      if (refundGlobal && aiGlobalCount > 0) aiGlobalCount -= 1;
+    };
+    res.once('finish', () => releaseGuestSlot(true));
+    res.once('close', () => releaseGuestSlot(true));
+    res.locals.consumeAiQuota = async (): Promise<boolean> => {
+      releaseGuestSlot(false);
+      return true;
+    };
     next();
   };
 
@@ -400,11 +450,8 @@ export async function createConfiguredApp(options: { skipFrontend?: boolean } = 
   app.use('/api/insights/advisor', requireAuth, aiLimiter, dailyAiBudget);
   app.use('/api/imports/scan-receipt', requireAuth, aiLimiter, dailyAiBudget);
   app.use('/api/imports/parse-statement', requireAuth, aiLimiter, dailyAiBudget);
-  app.use('/api/market', requireAuth, marketLimiter);
   app.use('/api/income', requireAuth, writeLimiter);
   app.use('/api/expenses', requireAuth, writeLimiter);
-  app.use('/api/holdings', requireAuth, writeLimiter);
-  app.use('/api/watchlist', requireAuth, writeLimiter);
   app.use('/api/budgets', requireAuth, writeLimiter);
   app.use('/api/imports/commit', requireAuth, writeLimiter);
   app.use('/api/notifications/ingest', requireAutoTrackAuth, writeLimiter);
@@ -413,6 +460,7 @@ export async function createConfiguredApp(options: { skipFrontend?: boolean } = 
   app.use('/api/auth/profile', requireAuth, writeLimiter);
   app.use('/api/auth/password', requireAuth, writeLimiter);
   app.use('/api/auth/profile-photo', requireAuth, writeLimiter);
+  app.use('/api/auth/me', requireAuth, writeLimiter);
   app.use('/api/auth/export', requireAuth, writeLimiter);
 
   app.use('/api', createApiRouter());
@@ -480,7 +528,12 @@ export async function createConfiguredApp(options: { skipFrontend?: boolean } = 
       res.status(400).json({ detail: 'Invalid JSON request body' });
       return;
     }
-    next(err);
+    console.error('[server] Unhandled error:', err instanceof Error ? err.message : err);
+    if (!res.headersSent) {
+      res.status(500).json({ detail: 'Internal server error' });
+    } else {
+      next(err);
+    }
   });
 
   return app;
@@ -501,8 +554,21 @@ async function main(): Promise<void> {
     }
   });
 
+  let shuttingDown = false;
   const shutdown = async () => {
-    server.close();
+    if (shuttingDown) return;
+    shuttingDown = true;
+    await new Promise<void>((resolve) => {
+      const t = setTimeout(resolve, 4000);
+      t.unref?.();
+      server.close(() => {
+        clearTimeout(t);
+        resolve();
+      });
+      if (typeof (server as { closeIdleConnections?: () => void }).closeIdleConnections === 'function') {
+        (server as { closeIdleConnections: () => void }).closeIdleConnections();
+      }
+    });
     await closeStore();
     process.exit(0);
   };

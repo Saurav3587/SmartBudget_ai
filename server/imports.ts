@@ -162,11 +162,14 @@ export function parseAmount(raw: unknown): number | null {
     if (!Number.isFinite(raw) || raw <= 0 || raw > MAX_MONEY_AMOUNT) return null;
     return Math.round(raw * 100) / 100;
   }
-  const text = String(raw).trim();
+  let text = String(raw).trim();
   if (!text) return null;
+  // Support accounting negative parentheses "(500.00)" and trailing "Cr." / "Dr."
+  const parenMatch = text.match(/^\((.+)\)$/);
+  if (parenMatch) text = parenMatch[1].trim();
   const cleaned = text
     .replace(/[₹$,\s]|rs\.?|inr/gi, '')
-    .replace(/(cr|dr)$/i, '')
+    .replace(/\.?(cr|dr)\.?$/i, '')
     .trim();
   const num = Math.abs(Number(cleaned));
   if (!Number.isFinite(num) || num <= 0 || num > MAX_MONEY_AMOUNT) return null;
@@ -280,6 +283,27 @@ function findHeaderIndex(rows: string[][]): { idx: number; colMap: Record<string
     const cols = rows[idx].map((c) => c.trim().toLowerCase());
     if (cols.length < 2) continue;
     const colMap: Record<string, number> = {};
+    // First pass: exact header names so specific columns ("Withdrawal") aren't shadowed by phrases like "Debit Card"
+    cols.forEach((col, i) => {
+      if (!col) return;
+      if (['date', 'txn date', 'transaction date', 'posting date'].includes(col) && colMap.date === undefined) {
+        colMap.date = i;
+      } else if (['narration', 'description', 'particulars', 'remark', 'remarks', 'details'].includes(col) && colMap.description === undefined) {
+        colMap.description = i;
+      } else if (['category/source', 'category', 'source', 'title'].includes(col) && colMap.category === undefined) {
+        colMap.category = i;
+      } else if (col === 'type' && colMap.type === undefined) {
+        colMap.type = i;
+      } else if (['debit', 'withdrawal', 'withdrawal amt', 'debit amount', 'dr amt', 'paid out'].includes(col) && colMap.debit === undefined) {
+        colMap.debit = i;
+      } else if (['credit', 'deposit', 'deposit amt', 'credit amount', 'cr amt', 'paid in'].includes(col) && colMap.credit === undefined) {
+        colMap.credit = i;
+      } else if (['amount', 'txn amount', 'transaction amount'].includes(col) && colMap.amount === undefined) {
+        colMap.amount = i;
+      } else if (['dr/cr', 'cr/dr', 'drcr'].includes(col) && colMap.drcr === undefined) {
+        colMap.drcr = i;
+      }
+    });
     cols.forEach((col, i) => {
       if (!col) return;
       if (col.includes('date') && !col.includes('value') && colMap.date === undefined) {
@@ -299,11 +323,13 @@ function findHeaderIndex(rows: string[][]): { idx: number; colMap: Record<string
       } else if (col === 'type' && colMap.type === undefined) {
         colMap.type = i;
       } else if (
+        !col.includes('card') &&
         ['debit', 'withdrawal', 'dr amt', 'paid out'].some((k) => col.includes(k)) &&
         colMap.debit === undefined
       ) {
         colMap.debit = i;
       } else if (
+        !col.includes('card') &&
         ['credit', 'deposit', 'cr amt', 'paid in'].some((k) => col.includes(k)) &&
         colMap.credit === undefined
       ) {
@@ -409,10 +435,14 @@ async function callGeminiMultimodal(
   b64Data: string,
   maxTokens = 2048,
   signal?: AbortSignal,
+  onBeforeAi?: () => Promise<boolean>,
 ): Promise<unknown> {
   const apiKey = (process.env.GEMINI_API_KEY || '').trim();
   if (!apiKey) {
     throw new Error('AI document scanning is not configured on this server.');
+  }
+  if (onBeforeAi && !(await onBeforeAi())) {
+    throw new Error('Daily AI assistant & scanning limit reached for your account. Resets at midnight IST.');
   }
 
   const payload = {
@@ -505,7 +535,11 @@ function normalizeAiStatementItems(raw: unknown): ParsedStatementTx[] {
   return result;
 }
 
-export async function extractUpiOrReceipt(imageData: string, signal?: AbortSignal) {
+export async function extractUpiOrReceipt(
+  imageData: string,
+  signal?: AbortSignal,
+  onBeforeAi?: () => Promise<boolean>,
+) {
   const { mimeType, b64Data } = splitDataUrl(imageData);
   if (!['image/png', 'image/jpeg', 'image/webp', 'image/heic', 'image/heif'].includes(mimeType)) {
     throw new Error('Uploaded file must be an image (PNG, JPEG, WebP or HEIC)');
@@ -518,7 +552,7 @@ export async function extractUpiOrReceipt(imageData: string, signal?: AbortSigna
     "category (expense: ['food','bills','travel','shopping','entertainment','health','education','other']; income: ['Salary','Freelance','Investment','Rental','Gift','Other']), " +
     "description (string), payment_app (string), transaction_date ('YYYY-MM-DD' or null), confidence ('high'|'medium'|'low'), warning (string or null).";
 
-  let raw = await callGeminiMultimodal(prompt, mimeType, b64Data, 512, signal);
+  let raw = await callGeminiMultimodal(prompt, mimeType, b64Data, 512, signal, onBeforeAi);
   if (Array.isArray(raw) && raw.length > 0) raw = raw[0];
   if (!raw || typeof raw !== 'object') {
     throw new Error('Unexpected response format from AI scanner');
@@ -555,7 +589,12 @@ export async function extractUpiOrReceipt(imageData: string, signal?: AbortSigna
   };
 }
 
-export async function parseBankStatement(fileName: string, fileData: string, signal?: AbortSignal) {
+export async function parseBankStatement(
+  fileName: string,
+  fileData: string,
+  signal?: AbortSignal,
+  onBeforeAi?: () => Promise<boolean>,
+) {
   const { mimeType, b64Data } = splitDataUrl(fileData);
   const extMatch = (fileName || '').toLowerCase().match(/(\.[^.]+)$/);
   const ext = extMatch ? extMatch[1] : '';
@@ -563,7 +602,10 @@ export async function parseBankStatement(fileName: string, fileData: string, sig
   let items: ParsedStatementTx[] = [];
   let source = 'csv_parser';
 
-  if (ext === '.csv' || ext === '.txt' || ['text/csv', 'text/plain', 'application/vnd.ms-excel'].includes(mimeType)) {
+  if (
+    ext !== '.pdf' &&
+    (ext === '.csv' || ext === '.txt' || ['text/csv', 'text/plain', 'application/vnd.ms-excel'].includes(mimeType))
+  ) {
     if (!['text/csv', 'text/plain', 'application/vnd.ms-excel', 'application/octet-stream'].includes(mimeType)) {
       throw new Error('Unsupported file type. Please upload a .csv, .txt, or .pdf bank statement.');
     }
@@ -578,15 +620,22 @@ export async function parseBankStatement(fileName: string, fileData: string, sig
         'Extract bank statement transactions from this text. Return a JSON array of objects with keys: ' +
         "date ('YYYY-MM-DD' or null), type ('income' or 'expense'), amount (positive number), category, description. Ignore opening/closing balances.";
       const b64Txt = Buffer.from(text.slice(0, 60000), 'utf8').toString('base64');
-      const aiItems = await callGeminiMultimodal(prompt, 'text/plain', b64Txt, 4096, signal);
+      const aiItems = await callGeminiMultimodal(prompt, 'text/plain', b64Txt, 4096, signal, onBeforeAi);
       items = normalizeAiStatementItems(aiItems);
       source = 'gemini_statement';
     }
   } else if (ext === '.pdf' || mimeType === 'application/pdf') {
+    const rawBuffer = Buffer.from(b64Data, 'base64');
+    if (rawBuffer.length > 10 * 1024 * 1024) {
+      throw new Error('Statement PDF is too large (max 10 MB)');
+    }
+    if (!rawBuffer.subarray(0, 5).toString('latin1').startsWith('%PDF-')) {
+      throw new Error('Invalid PDF statement file');
+    }
     const prompt =
       'Extract all debit and credit transactions from this bank statement PDF. Return a JSON array of objects (up to 100 transactions) with keys: ' +
       "date ('YYYY-MM-DD' or null), type ('income' or 'expense'), amount (positive number), category, description. Skip summary rows.";
-    const aiItems = await callGeminiMultimodal(prompt, 'application/pdf', b64Data, 4096, signal);
+    const aiItems = await callGeminiMultimodal(prompt, 'application/pdf', b64Data, 4096, signal, onBeforeAi);
     items = normalizeAiStatementItems(aiItems);
     source = 'gemini_pdf';
   } else {

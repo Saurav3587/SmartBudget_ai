@@ -7,6 +7,7 @@ import {
   INCOME_SOURCES,
   formatApiError,
   maskCurrency,
+  titleCaseCategory,
   todayYmd,
   type ExtractedReceipt,
   type ParsedStatementTx,
@@ -128,11 +129,21 @@ export const ImportModals: React.FC<ImportModalsProps> = ({
         return;
       }
       setReceipt(body);
-      setRType(body.type === 'income' ? 'income' : 'expense');
+      const nextType = body.type === 'income' ? 'income' : 'expense';
+      setRType(nextType);
       setRAmount(body.amount ? String(body.amount) : '');
-      setRCategory(body.category || (body.type === 'income' ? 'Other' : 'General'));
-      setRDesc([body.merchant, body.notes].filter(Boolean).join(' — ').slice(0, 180));
-      setRDate(body.date && /^\d{4}-\d{2}-\d{2}$/.test(body.date) ? body.date : todayYmd());
+      const rawCat = (body.category || '').trim();
+      setRCategory(
+        rawCat ? (nextType === 'income' ? rawCat : titleCaseCategory(rawCat)) : 'Other',
+      );
+      const noteText = body.description || body.note || body.notes || '';
+      const combinedDesc =
+        noteText && (!body.merchant || noteText.toLowerCase().includes(body.merchant.toLowerCase()))
+          ? noteText
+          : [body.merchant, noteText].filter(Boolean).join(' — ');
+      setRDesc(combinedDesc.slice(0, 180));
+      const scannedDate = body.transaction_date || body.date;
+      setRDate(scannedDate && /^\d{4}-\d{2}-\d{2}$/.test(scannedDate) ? scannedDate : todayYmd());
       onShowToast('Receipt scanned — review and save below');
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') return;
@@ -228,7 +239,7 @@ export const ImportModals: React.FC<ImportModalsProps> = ({
         date: tx.date && /^\d{4}-\d{2}-\d{2}$/.test(tx.date) ? tx.date : todayYmd(),
         type: tx.type === 'income' ? 'income' : 'expense',
         amount: Number(tx.amount || 0),
-        category: tx.category || (tx.type === 'income' ? 'Other' : 'General'),
+        category: tx.category ? (tx.type === 'income' ? tx.category : titleCaseCategory(tx.category)) : 'Other',
         description: tx.description || '',
       }));
       setStmtRows(parsed);
@@ -311,6 +322,11 @@ export const ImportModals: React.FC<ImportModalsProps> = ({
 
           {receipt && (
             <form className="modal-body-stack" onSubmit={(e) => void handleSaveReceipt(e)}>
+              {receipt.warning && (
+                <div className="inline-error-banner" role="alert">
+                  {receipt.warning}
+                </div>
+              )}
               <div className="segmented-toggle">
                 <button
                   type="button"
@@ -318,7 +334,7 @@ export const ImportModals: React.FC<ImportModalsProps> = ({
                   onClick={() => {
                     receiptIdemKeyRef.current = null;
                     setRType('expense');
-                    setRCategory('General');
+                    setRCategory('Other');
                   }}
                 >
                   Expense

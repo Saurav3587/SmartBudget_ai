@@ -37,6 +37,7 @@ import {
   getAutoTrackTokenExpiresAtMs,
   onAccessTokenChange,
   refreshSession,
+  refreshSessionStatus,
   setAccessToken,
   setUnauthorizedHandler,
 } from './services/authSession';
@@ -65,7 +66,9 @@ import {
   formatApiError,
   formatDate,
   formatMonthLabel,
+  istDateOf,
   isValidMonthKey,
+  maskAmountsInText,
   maskCurrency,
   titleCaseCategory,
   todayYmd,
@@ -265,7 +268,18 @@ export function App() {
     setConfirmDeleteTxId(null);
     setToast(null);
     setSelectedMonth(currentMonthKey());
+    setAuthError('');
+    setAuthView('login');
+    setLoginIdentifier('');
     setLoginPassword('');
+    setRememberMe(false);
+    setRegName('');
+    setRegEmail('');
+    setRegPhone('');
+    setAgreeTerms(false);
+    setForgotIdentifier('');
+    setForgotMaskedEmail('');
+    setForgotStep('request');
     setRegPassword('');
     setRegConfirmPassword('');
     setForgotOtp('');
@@ -299,8 +313,8 @@ export function App() {
 
   // Wire global 401 handler
   useEffect(() => {
-    setUnauthorizedHandler(() => {
-      void clearNativeAutoTrack();
+    setUnauthorizedHandler((wipeNative = false) => {
+      if (wipeNative) void clearNativeAutoTrack();
       resetClientSession();
       showToast('Your session expired. Please sign in again.');
     });
@@ -309,6 +323,7 @@ export function App() {
 
   const forceAutoTrackRotateRef = useRef(false);
   const autoTrackSyncPromiseRef = useRef<Promise<void> | null>(null);
+  const ledgerSeqRef = useRef(0);
 
   const syncNativeWithScopedToken = useCallback(
     async (forceMint = false) => {
@@ -341,7 +356,7 @@ export function App() {
             return;
           }
         }
-        const token = (await fetchScopedAutoTrackToken()) || getAccessToken();
+        const token = await fetchScopedAutoTrackToken();
         if (token) {
           await syncNativeAutoTrack(true, token, undefined, getAutoTrackTokenExpiresAtMs() ?? undefined);
         }
@@ -403,10 +418,19 @@ export function App() {
     let active = true;
     (async () => {
       try {
-        const refreshed = await refreshSession();
-        if (!active || !refreshed?.access_token) return;
+        const refreshed = await refreshSessionStatus();
+        if (!active) return;
+        if (refreshed.kind === 'unauthenticated') {
+          void clearNativeAutoTrack();
+          return;
+        }
+        if (refreshed.kind !== 'ok') return;
         const meRes = await authFetch('/api/auth/me');
-        if (!active || !meRes || !meRes.ok) {
+        if (!active || !meRes) return;
+        if (!meRes.ok) {
+          if (meRes.status === 401 || meRes.status === 403 || meRes.status === 404) {
+            void clearNativeAutoTrack();
+          }
           clearAccessToken();
           return;
         }
@@ -441,6 +465,7 @@ export function App() {
   // Fetch dashboard summary, paginated transactions, and server-synced budgets
   const loadLedgerData = useCallback(
     async (monthOverride?: string, showFeedback = false): Promise<boolean> => {
+      const seq = ++ledgerSeqRef.current;
       const month = monthOverride ?? selectedMonth;
       if (month !== 'all' && !isValidMonthKey(month)) {
         if (showFeedback) showToast('Invalid month selected');
@@ -459,6 +484,7 @@ export function App() {
           authFetch(txUrl),
           authFetch('/api/budgets'),
         ]);
+        if (seq !== ledgerSeqRef.current) return false;
         if (!dashRes || !txRes || !budgetRes) {
           setLedgerStale(true);
           return false;
@@ -476,6 +502,7 @@ export function App() {
           transactions?: Transaction[];
         };
         const budgetData = (await budgetRes.json()) as BudgetConfig;
+        if (seq !== ledgerSeqRef.current) return false;
 
         setSummary({
           total_income: Number(dashData.total_income || 0),
@@ -515,7 +542,7 @@ export function App() {
         if (showFeedback) showToast('Unable to reach server — showing last loaded data');
         return false;
       } finally {
-        if (showFeedback) setRefreshing(false);
+        if (seq === ledgerSeqRef.current && showFeedback) setRefreshing(false);
       }
     },
     [selectedMonth, showToast],
@@ -528,23 +555,6 @@ export function App() {
     }, 0);
     return () => window.clearTimeout(t);
   }, [currentUserId, selectedMonth, loadLedgerData]);
-
-  // Android native Auto-Track listener
-  useEffect(() => {
-    if (!currentUserId || !androidNative) return;
-    const token = getAccessToken();
-    if (token) {
-      void syncNativeWithScopedToken();
-    }
-    let unsubscribe = () => {};
-    void subscribeNativeAutoTrackEvents(() => {
-      void loadLedgerData(undefined, false);
-      showToast('Auto-Track recorded a new payment');
-    }).then((fn) => {
-      unsubscribe = fn;
-    });
-    return () => unsubscribe();
-  }, [currentUserId, androidNative, loadLedgerData, showToast, syncNativeWithScopedToken]);
 
   const activitySearchActive = txSearch.trim().length > 0 || txFilter !== 'all';
 
@@ -589,6 +599,28 @@ export function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [selectedMonth, txSearch, txFilter, showToast, activityTx?.length],
   );
+
+  const refreshAllLedger = useCallback(async () => {
+    await loadLedgerData(undefined, false);
+    if (activitySearchActive) await loadActivityPage(false);
+  }, [loadLedgerData, activitySearchActive, loadActivityPage]);
+
+  // Android native Auto-Track listener
+  useEffect(() => {
+    if (!currentUserId || !androidNative) return;
+    const token = getAccessToken();
+    if (token) {
+      void syncNativeWithScopedToken();
+    }
+    let unsubscribe = () => {};
+    void subscribeNativeAutoTrackEvents(() => {
+      void refreshAllLedger();
+      showToast('Auto-Track recorded a new payment');
+    }).then((fn) => {
+      unsubscribe = fn;
+    });
+    return () => unsubscribe();
+  }, [currentUserId, androidNative, refreshAllLedger, showToast, syncNativeWithScopedToken]);
 
   // Debounced server-side Activity search (searches full history, not just
   // the first loaded page).
@@ -674,8 +706,10 @@ export function App() {
         setAuthError(formatApiError(data, 'Invalid credentials. Please try again.'));
         return;
       }
+      forceAutoTrackRotateRef.current = true;
       setAccessToken(data.access_token);
       pendingUserRef.current = data.user;
+      setLoginIdentifier('');
       setLoginPassword('');
       setAuthSuccess({ firstName: firstNameOf(data.user.name), isNew: false });
     } catch {
@@ -730,8 +764,13 @@ export function App() {
         setAuthError(formatApiError(data, 'Unable to create account.'));
         return;
       }
+      forceAutoTrackRotateRef.current = true;
       setAccessToken(data.access_token);
       pendingUserRef.current = data.user;
+      setRegName('');
+      setRegEmail('');
+      setRegPhone('');
+      setAgreeTerms(false);
       setRegPassword('');
       setRegConfirmPassword('');
       setAuthSuccess({ firstName: firstNameOf(data.user.name), isNew: true });
@@ -742,13 +781,13 @@ export function App() {
     }
   };
 
-  const handleForgotSendOtp = async (e?: React.FormEvent) => {
+  const handleForgotSendOtp = async (e?: React.FormEvent): Promise<boolean> => {
     if (e) e.preventDefault();
-    if (authLoading) return;
+    if (authLoading) return false;
     setAuthError('');
     if (!forgotIdentifier.trim()) {
       setAuthError('Enter your registered email ID or phone number.');
-      return;
+      return false;
     }
     setAuthLoading(true);
     try {
@@ -766,13 +805,15 @@ export function App() {
       };
       if (!res.ok) {
         setAuthError(formatApiError(data, 'Could not send reset code.'));
-        return;
+        return false;
       }
       setForgotMaskedEmail(data.masked_email || 'your registered email');
       setForgotStep('verify');
       showToast(data.message || 'If an account matches, a 6-digit code was sent.');
+      return true;
     } catch {
       setAuthError('Unable to reach server. Please try again.');
+      return false;
     } finally {
       setAuthLoading(false);
     }
@@ -829,16 +870,18 @@ export function App() {
   const handleLogout = async () => {
     if (loggingOut) return;
     setLoggingOut(true);
+    const bearer = getAccessToken();
     const atToken = getAutoTrackToken();
     try {
-      await authFetch('/api/auth/logout', {
+      const headers: Record<string, string> = {};
+      if (bearer) headers.Authorization = `Bearer ${bearer}`;
+      if (atToken) headers['Content-Type'] = 'application/json';
+      await fetch('/api/auth/logout', {
+        signal: combineWithTimeout(null, 10_000).signal,
         method: 'POST',
-        ...(atToken
-          ? {
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ autotrack_token: atToken }),
-            }
-          : {}),
+        credentials: 'include',
+        headers,
+        ...(atToken ? { body: JSON.stringify({ autotrack_token: atToken }) } : {}),
       });
     } catch {
       // Local cleanup below still runs; server session may need expiry.
@@ -879,14 +922,14 @@ export function App() {
     setEditingTx(tx);
     setEntryModalType(tx.type);
     setEntryAmount(String(tx.amount));
-    setEntryCategory(tx.title || (tx.type === 'income' ? 'Other' : 'General'));
+    setEntryCategory(tx.title || 'Other');
     setEntryDesc(
       tx.note ??
         (tx.description === 'No description' || tx.description === 'Income received'
           ? ''
           : tx.description),
     );
-    setEntryDate((tx.date || tx.created_at || todayYmd()).slice(0, 10));
+    setEntryDate(istDateOf(tx.date || tx.created_at));
   };
 
   const handleSaveEntry = async (e: React.FormEvent) => {
@@ -909,7 +952,7 @@ export function App() {
           }
         : {
             amount,
-            category: entryCategory.trim() || 'General',
+            category: entryCategory.trim() || 'Other',
             description: entryDesc.trim() || null,
             date: entryDate,
           };
@@ -992,7 +1035,7 @@ export function App() {
       const url = isIncome ? '/api/income/' : '/api/expenses/';
       // Recreate with FULL original metadata (date, category/source,
       // note/description, and linkage ids when the API provides them).
-      const date = (tx.date || tx.created_at || todayYmd()).slice(0, 10);
+      const date = istDateOf(tx.date || tx.created_at);
       const note =
         tx.note ??
         (tx.description === 'Income received' || tx.description === 'No description'
@@ -1046,6 +1089,10 @@ export function App() {
         'bills',
         'travel',
         'shopping',
+        'health',
+        'entertainment',
+        'education',
+        'other',
         ...budgetConfig.custom_categories.map((c) => cleanCategoryInput(c, 40)),
         ...Object.keys(budgetConfig.category_limits),
       ]),
@@ -1178,7 +1225,8 @@ export function App() {
       return (
         tx.title.toLowerCase().includes(q) ||
         tx.description.toLowerCase().includes(q) ||
-        tx.created_at.slice(0, 10).includes(q)
+        String(tx.amount).includes(q) ||
+        istDateOf(tx.created_at).includes(q)
       );
     });
   }, [transactions, activityTx, activitySearchActive, txSearch, txFilter]);
@@ -1298,10 +1346,7 @@ export function App() {
           }
         }}
         onRestart={() => {
-          clearAccessToken();
-          pendingUserRef.current = null;
-          setAuthSuccess(null);
-          setAuthView('login');
+          void handleLogout();
         }}
         toastMessage={toast?.message ?? null}
         isAndroidNative={androidNative}
@@ -1804,7 +1849,8 @@ export function App() {
                         <div className="tx-row-main">
                           <strong>{tx.title}</strong>
                           <span>
-                            {tx.description} · {formatDate(tx.created_at)}
+                            {isBalanceHidden ? maskAmountsInText(tx.description) : tx.description} ·{' '}
+                            {formatDate(tx.created_at)}
                           </span>
                         </div>
                         <div className="tx-row-right">
@@ -1873,7 +1919,7 @@ export function App() {
                       ? 'Loading older transactions...'
                       : activitySearchActive
                         ? `Load More Matches (${Math.max(0, activityTotal - filteredTransactions.length)} remaining)`
-                        : `Load Older Transactions (${totalTxCount - transactions.length} remaining)`}
+                        : `Load Older Transactions (${Math.max(0, totalTxCount - transactions.length)} remaining)`}
                   </button>
                 </div>
               )}
@@ -1918,15 +1964,17 @@ export function App() {
               user={user}
               profilePhoto={profilePhoto}
               onUserUpdated={(nextUser, rotatedToken) => {
-                if (rotatedToken) {
+                if (rotatedToken && rotatedToken !== getAccessToken()) {
                   forceAutoTrackRotateRef.current = true;
                   setAccessToken(rotatedToken);
                 }
                 setUser(nextUser);
               }}
               onTokenRotated={(rotatedToken) => {
-                forceAutoTrackRotateRef.current = true;
-                setAccessToken(rotatedToken);
+                if (rotatedToken && rotatedToken !== getAccessToken()) {
+                  forceAutoTrackRotateRef.current = true;
+                  setAccessToken(rotatedToken);
+                }
               }}
               onPhotoUpdated={(photo) => {
                 setProfilePhotoState({ userId: user.user_id, photo });
@@ -2226,7 +2274,7 @@ export function App() {
             open={autoTrackOpen}
             onClose={() => setAutoTrackOpen(false)}
             isBalanceHidden={isBalanceHidden}
-            onLedgerChanged={() => void loadLedgerData(undefined, false)}
+            onLedgerChanged={() => void refreshAllLedger()}
             onShowToast={(m) => showToast(m)}
           />
         )}
@@ -2247,7 +2295,7 @@ export function App() {
             onClose={() => setVoiceOpen(false)}
             isBalanceHidden={isBalanceHidden}
             customCategories={budgetConfig.custom_categories}
-            onSaved={() => void loadLedgerData(undefined, false)}
+            onSaved={() => void refreshAllLedger()}
             onShowToast={(m) => showToast(m)}
           />
         )}
@@ -2258,7 +2306,7 @@ export function App() {
             onClose={() => setImportMode(null)}
             isBalanceHidden={isBalanceHidden}
             customCategories={budgetConfig.custom_categories}
-            onImported={() => void loadLedgerData(undefined, false)}
+            onImported={() => void refreshAllLedger()}
             onShowToast={(m) => showToast(m)}
           />
         )}

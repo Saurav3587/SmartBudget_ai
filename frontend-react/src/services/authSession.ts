@@ -12,8 +12,6 @@
 const IDEMPOTENT_POST_PATHS = [
   '/api/income',
   '/api/expenses',
-  '/api/holdings',
-  '/api/watchlist',
   '/api/imports/commit',
 ];
 
@@ -21,10 +19,10 @@ let accessToken: string | null = null;
 let autoTrackToken: string | null = null;
 let autoTrackTokenExpiresAtMs: number | null = null;
 const HEAVY_UPLOAD_PATHS = ['/api/imports/scan-receipt', '/api/imports/parse-statement'];
-export const DEFAULT_TIMEOUT_MS = 20_000;
-export const HEAVY_TIMEOUT_MS = 35_000;
+const DEFAULT_TIMEOUT_MS = 20_000;
+const HEAVY_TIMEOUT_MS = 35_000;
 
-let refreshInFlight: Promise<RefreshResult | null> | null = null;
+let refreshInFlight: Promise<RefreshOutcome> | null = null;
 const tokenListeners = new Set<(token: string | null) => void>();
 
 function notifyTokenListeners(): void {
@@ -38,7 +36,7 @@ export function onAccessTokenChange(fn: (token: string | null) => void): () => v
   tokenListeners.add(fn);
   return () => { tokenListeners.delete(fn); };
 }
-let unauthorizedHandler: (() => void) | null = null;
+let unauthorizedHandler: ((wipeNative?: boolean) => void) | null = null;
 
 export function clearLegacyAuthStorage(): void {
   if (typeof window === 'undefined') return;
@@ -65,7 +63,7 @@ export function clearLegacyAuthStorage(): void {
   }
 }
 
-export function setUnauthorizedHandler(fn: (() => void) | null): void {
+export function setUnauthorizedHandler(fn: ((wipeNative?: boolean) => void) | null): void {
   unauthorizedHandler = fn;
 }
 
@@ -81,7 +79,7 @@ export function getAutoTrackTokenExpiresAtMs(): number | null {
   return autoTrackTokenExpiresAtMs;
 }
 
-export function setAutoTrackToken(token: string | null, expiresAt?: string | number | null): void {
+function setAutoTrackToken(token: string | null, expiresAt?: string | number | null): void {
   const next = token && token.trim() ? token.trim() : null;
   autoTrackToken = next;
   if (!next) {
@@ -131,12 +129,7 @@ export async function fetchScopedAutoTrackToken(): Promise<string | null> {
   }
   try {
     const res = await authFetch('/api/auth/autotrack-token', { method: 'POST' });
-    if (!res) return null;
-    if (res.status === 404) {
-      // Backwards compatibility with older servers lacking scoped tokens.
-      return accessToken;
-    }
-    if (!res.ok) return null;
+    if (!res || !res.ok) return null;
     const data = (await res.json().catch(() => null)) as {
       autotrack_token?: string;
       expires_at?: string;
@@ -200,9 +193,14 @@ export interface RefreshResult {
   user?: Record<string, unknown>;
 }
 
-export async function refreshSession(): Promise<RefreshResult | null> {
+export type RefreshOutcome =
+  | { kind: 'ok'; access_token: string; user?: Record<string, unknown> }
+  | { kind: 'unauthenticated' }
+  | { kind: 'transient_error' };
+
+export async function refreshSessionStatus(): Promise<RefreshOutcome> {
   if (refreshInFlight) return refreshInFlight;
-  refreshInFlight = (async (): Promise<RefreshResult | null> => {
+  refreshInFlight = (async (): Promise<RefreshOutcome> => {
     const { signal, cleanup } = combineWithTimeout(null, DEFAULT_TIMEOUT_MS);
     try {
       const res = await fetch('/api/auth/refresh', {
@@ -212,28 +210,35 @@ export async function refreshSession(): Promise<RefreshResult | null> {
         signal,
       });
       if (!res.ok) {
-        // Only definitive auth rejection clears the token; 5xx must not log out.
-        if (res.status === 401 || res.status === 403) clearAccessToken();
-        return null;
+        // Only definitive auth rejection clears the token; 5xx must not log out or wipe 30d native Auto-Track.
+        if (res.status === 401 || res.status === 403) {
+          clearAccessToken();
+          return { kind: 'unauthenticated' };
+        }
+        return { kind: 'transient_error' };
       }
       const data = (await res.json().catch(() => null)) as
         | (Partial<RefreshResult> & { authenticated?: boolean })
         | null;
       if (data && typeof data.access_token === 'string' && data.access_token.trim()) {
         setAccessToken(data.access_token);
-        return { access_token: data.access_token.trim(), user: data.user };
+        return { kind: 'ok', access_token: data.access_token.trim(), user: data.user };
       }
-      // 200 without a token (e.g. {authenticated:false}) is NOT a session.
       clearAccessToken();
-      return null;
+      return { kind: 'unauthenticated' };
     } catch {
-      return null;
+      return { kind: 'transient_error' };
     } finally {
       cleanup();
       refreshInFlight = null;
     }
   })();
   return refreshInFlight;
+}
+
+export async function refreshSession(): Promise<RefreshResult | null> {
+  const outcome = await refreshSessionStatus();
+  return outcome.kind === 'ok' ? { access_token: outcome.access_token, user: outcome.user } : null;
 }
 
 export interface AuthFetchInit extends RequestInit {
@@ -265,68 +270,28 @@ export async function authFetch(url: string, init: AuthFetchInit = {}): Promise<
 
   let token = accessToken;
   if (!token) {
-    const refreshed = await refreshSession();
-    token = refreshed?.access_token ?? null;
-  }
-  if (!token) {
-    unauthorizedHandler?.();
-    return null;
+    const refreshed = await refreshSessionStatus();
+    if (refreshed.kind !== 'ok') {
+      if (refreshed.kind === 'unauthenticated') unauthorizedHandler?.(true);
+      return null;
+    }
+    token = refreshed.access_token;
   }
   const res = await doFetch(token);
   if (res.status !== 401) return res;
 
-  const refreshed = await refreshSession();
-  if (!refreshed?.access_token) {
-    clearAccessToken();
-    unauthorizedHandler?.();
+  const refreshed = await refreshSessionStatus();
+  if (refreshed.kind !== 'ok') {
+    const shouldWipe = refreshed.kind === 'unauthenticated';
+    if (shouldWipe) clearAccessToken();
+    unauthorizedHandler?.(shouldWipe);
     return null;
   }
   const retryRes = await doFetch(refreshed.access_token);
   if (retryRes.status === 401) {
     clearAccessToken();
-    unauthorizedHandler?.();
+    unauthorizedHandler?.(true);
     return null;
   }
   return retryRes;
-}
-
-/**
- * Fetch every page of a paginated list endpoint (envelope=1 shape, bare-array
- * fallback with X-Has-More). `complete:false` means a partial list — callers
- * must not present it as the full list.
- */
-export async function fetchAllPages<T>(
-  basePath: string,
-  pageSize = 200,
-  maxPages = 50,
-): Promise<{ items: T[]; total: number; complete: boolean; ok: boolean }> {
-  const items: T[] = [];
-  let total = 0;
-  for (let page = 0; page < maxPages; page += 1) {
-    const sep = basePath.includes('?') ? '&' : '?';
-    const res = await authFetch(`${basePath}${sep}envelope=1&limit=${pageSize}&offset=${items.length}`);
-    if (!res || !res.ok) return { items, total: total || items.length, complete: false, ok: page > 0 };
-    const body = (await res.json().catch(() => null)) as
-      | T[]
-      | { items?: T[]; total?: number; has_more?: boolean }
-      | null;
-    let chunk: T[] = [];
-    let hasMore = false;
-    if (Array.isArray(body)) {
-      chunk = body;
-      total = Number(res.headers.get('X-Total-Count') || items.length + chunk.length);
-      hasMore = res.headers.get('X-Has-More') === 'true';
-    } else if (body && Array.isArray(body.items)) {
-      chunk = body.items;
-      total = Number(body.total ?? items.length + chunk.length);
-      hasMore = Boolean(body.has_more);
-    } else {
-      return { items, total: total || items.length, complete: false, ok: page > 0 };
-    }
-    items.push(...chunk);
-    if (!hasMore || chunk.length === 0) {
-      return { items, total: Math.max(total, items.length), complete: true, ok: true };
-    }
-  }
-  return { items, total: Math.max(total, items.length), complete: false, ok: true };
 }

@@ -567,6 +567,11 @@ function authenticateBearer(
   next: NextFunction,
   allowAutoTrack: boolean,
 ): void {
+  const existing = (req as AuthenticatedRequest).currentUser;
+  if (existing && (allowAutoTrack || existing.scope !== 'autotrack')) {
+    next();
+    return;
+  }
   const token = extractBearerToken(req);
   if (!token) {
     res.status(401).json({ detail: 'Not authenticated' });
@@ -626,9 +631,4 @@ export function requireAuth(req: Request, res: Response, next: NextFunction): vo
  */
 export function requireAutoTrackAuth(req: Request, res: Response, next: NextFunction): void {
   authenticateBearer(req, res, next, true);
-}
-
-/** @deprecated Use requireAuth directly. */
-export function optionalAuth(req: Request, res: Response, next: NextFunction): void {
-  requireAuth(req, res, next);
 }

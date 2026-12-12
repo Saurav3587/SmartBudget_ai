@@ -59,7 +59,10 @@ async function main(): Promise<void> {
     ? path.resolve(backupPath)
     : path.resolve(process.cwd(), 'data', `backup-pre-otp-cleanup-${stamp}.json`);
   fs.mkdirSync(path.dirname(resolvedBackup), { recursive: true });
-  fs.writeFileSync(resolvedBackup, `${JSON.stringify(store.snapshot(), null, 2)}\n`, 'utf8');
+  fs.writeFileSync(resolvedBackup, `${JSON.stringify(store.snapshot(), null, 2)}\n`, {
+    encoding: 'utf8',
+    mode: 0o600,
+  });
   console.log(`[cleanup-otp-leaks] Pre-cleanup backup written to ${resolvedBackup}`);
 
   const outcome = await commitMutation(() => scrubOtpLeaksInStore(store));

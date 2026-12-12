@@ -4,14 +4,12 @@ import type { NextFunction, Request, Response } from 'express';
 import {
   commitMutation,
   deleteUserRecords,
-  getStoreStatus,
   isInDateRange,
+  probeStoreHealth,
   store,
   toPublicUser,
-  type HoldingRecord,
   type UserBudgetRecord,
   type UserRecord,
-  type WatchlistRecord,
 } from './store.ts';
 import {
   DUMMY_PASSWORD_HASH,
@@ -158,11 +156,6 @@ function safeNonNegativeBudget(val: unknown): { ok: true; value: number | null }
   const n = Number(val);
   if (!Number.isFinite(n) || n < 0 || n > MAX_MONEY_AMOUNT) return { ok: false };
   return { ok: true, value: Math.round(n * 100) / 100 };
-}
-
-function normalizeCurrencyCode(raw: unknown): string {
-  const cleaned = String(raw || '').trim().toUpperCase();
-  return /^[A-Z]{3}$/.test(cleaned) ? cleaned : 'INR';
 }
 
 function parseTransactionDateInput(raw: unknown): { ok: true; iso: string | null } | { ok: false } {
@@ -535,8 +528,6 @@ function spendOtpBudget(
 const RECORD_QUOTAS = {
   incomes: 20_000,
   expenses: 20_000,
-  holdings: 500,
-  watchlist: 500,
 } as const;
 
 function countUserRecords(kind: keyof typeof RECORD_QUOTAS, userId: string): number {
@@ -547,22 +538,34 @@ const STANDARD_EXPENSE_CATEGORIES = new Set([
   'food', 'bills', 'travel', 'shopping', 'entertainment', 'health', 'education', 'other',
 ]);
 
-/** Canonical expense category: standard names lowercased, custom/Unicode preserved. */
+/** Canonical expense category: standard names lowercased, custom/Unicode preserved (control chars stripped). */
 function canonicalExpenseCategory(raw: string): string {
-  const cleaned = raw.trim().replace(/\s+/g, ' ').slice(0, 100);
+  const cleaned = stripControlChars(raw).trim().replace(/\s+/g, ' ').slice(0, 100);
   const lower = cleaned.toLowerCase();
   return STANDARD_EXPENSE_CATEGORIES.has(lower) ? lower : cleaned;
 }
 
 function categoryKey(raw: string): string {
-  return raw.trim().replace(/\s+/g, ' ').toLowerCase();
+  return stripControlChars(raw).trim().replace(/\s+/g, ' ').toLowerCase();
+}
+
+function cleanBudgetCategoryName(raw: unknown): string | null {
+  const cleaned = stripControlChars(raw)
+    .trim()
+    .replace(/\s+/g, ' ')
+    .toLowerCase();
+  if (!cleaned) return null;
+  if (cleaned.length > 40) return null;
+  if (cleaned === '__proto__' || cleaned === 'constructor' || cleaned === 'prototype') return null;
+  // Unicode letters (incl. Hindi/Devanagari), digits, spaces and & _ - /
+  if (!/^(?:[\p{L}\p{N}])(?:[\p{L}\p{M}\p{N} &_/.-]|\u200c|\u200d)*$/u.test(cleaned)) return null;
+  return cleaned;
 }
 
 /** Register a custom category in the user's budget record so it syncs across devices. Inside a mutation. */
 function ensureCustomCategorySynced(userId: string, category: string): void {
-  const cleaned = category.trim().replace(/\s+/g, ' ');
-  if (!cleaned || STANDARD_EXPENSE_CATEGORIES.has(cleaned.toLowerCase())) return;
-  const key = cleaned.toLowerCase().slice(0, 40);
+  const key = cleanBudgetCategoryName(category);
+  if (!key || STANDARD_EXPENSE_CATEGORIES.has(key)) return;
   let budget = store.budgets.find((b) => b.user_id === userId);
   if (!budget) {
     budget = {
@@ -580,11 +583,6 @@ function ensureCustomCategorySynced(userId: string, category: string): void {
     budget.custom_categories = [...budget.custom_categories, key];
     budget.updated_at = new Date().toISOString();
   }
-}
-
-/** Normalise a market symbol: trim, drop spaces, uppercase. */
-function normalizeSymbol(raw: unknown): string {
-  return String(raw || '').trim().replace(/\s+/g, '').toUpperCase().slice(0, 50);
 }
 
 /**
@@ -634,8 +632,8 @@ export function createApiRouter(): Router {
   // =========================================================
   // HEALTH (minimal payload — no backend or commit SHA leakage)
   // =========================================================
-  const healthHandler = (_req: Request, res: Response) => {
-    const status = getStoreStatus();
+  const healthHandler = async (_req: Request, res: Response) => {
+    const status = await probeStoreHealth();
     const isProdDegraded = process.env.NODE_ENV === 'production' && (status.backend !== 'tidb' || status.degraded);
     res.status(isProdDegraded ? 503 : 200).json({
       status: isProdDegraded ? 'degraded' : 'healthy',
@@ -1054,14 +1052,22 @@ export function createApiRouter(): Router {
         balances_hidden: hideBalances,
       },
       user: toPublicUser(user, { includePhoto }),
-      incomes: store.incomes.filter((i) => i.user_id === userId),
-      expenses: store.expenses.filter((e) => e.user_id === userId),
-      holdings: store.holdings.filter((h) => h.user_id === userId),
+      incomes: store.incomes
+        .filter((i) => i.user_id === userId)
+        .map((i) => (hideBalances ? { ...i, amount: null } : i)),
+      expenses: store.expenses
+        .filter((e) => e.user_id === userId)
+        .map((e) => (hideBalances ? { ...e, amount: null } : e)),
+      holdings: store.holdings
+        .filter((h) => h.user_id === userId)
+        .map((h) => (hideBalances ? { ...h, quantity: null, average_buy_price: null } : h)),
       watchlist: store.watchlist.filter((w) => w.user_id === userId),
       budgets: budget
         ? {
-            overall_limit: budget.overall_limit,
-            category_limits: budget.category_limits,
+            overall_limit: hideBalances ? null : budget.overall_limit,
+            category_limits: hideBalances
+              ? Object.fromEntries(Object.keys(budget.category_limits || {}).map((k) => [k, null]))
+              : budget.category_limits,
             custom_categories: budget.custom_categories,
             updated_at: budget.updated_at,
           }
@@ -1763,18 +1769,6 @@ export function createApiRouter(): Router {
 
     // Explicit limits: oversized payloads are rejected with 422 instead of
     // being silently truncated (which used to drop categories without a trace).
-    const cleanCategoryName = (raw: unknown): string | null => {
-      const cleaned = stripControlChars(raw)
-        .trim()
-        .replace(/\s+/g, ' ')
-        .toLowerCase();
-      if (!cleaned) return null;
-      if (cleaned.length > 40) return null;
-      // Unicode letters (incl. Hindi/Devanagari), digits, spaces and & _ - /
-      if (!/^(?:[\p{L}\p{N}])(?:[\p{L}\p{M}\p{N} &_/.-]|\u200c|\u200d)*$/u.test(cleaned)) return null;
-      return cleaned;
-    };
-
     const nextCategoryLimits: Record<string, number | null> = {};
     if (body.category_limits !== undefined && body.category_limits !== null) {
       if (typeof body.category_limits !== 'object' || Array.isArray(body.category_limits)) {
@@ -1787,7 +1781,7 @@ export function createApiRouter(): Router {
         return;
       }
       for (const [rawKey, rawVal] of entries) {
-        const key = cleanCategoryName(rawKey);
+        const key = cleanBudgetCategoryName(rawKey);
         if (!key) {
           res.status(422).json({ detail: `Invalid budget category name: "${String(rawKey).slice(0, 40)}"` });
           return;
@@ -1813,7 +1807,7 @@ export function createApiRouter(): Router {
       }
       const seen = new Set<string>();
       for (const item of body.custom_categories) {
-        const cleaned = cleanCategoryName(item);
+        const cleaned = cleanBudgetCategoryName(item);
         if (!cleaned) {
           res.status(422).json({ detail: `Invalid custom category name: "${String(item).slice(0, 40)}"` });
           return;
@@ -1885,9 +1879,9 @@ export function createApiRouter(): Router {
       return;
     }
 
-    const source = String(req.body?.source || 'Salary').trim().slice(0, 100) || 'Salary';
+    const source = stripControlChars(req.body?.source || 'Salary').trim().slice(0, 100) || 'Salary';
     const rawNote = req.body?.note;
-    const note = rawNote ? String(rawNote).trim().slice(0, 255) || null : null;
+    const note = rawNote ? stripControlChars(rawNote).trim().slice(0, 255) || null : null;
     const userId = req.currentUser!.user_id;
     const createdAt = parsedDate.iso || new Date().toISOString();
 
@@ -1896,6 +1890,9 @@ export function createApiRouter(): Router {
       return;
     }
     const saved = await persistOrFail(res, () => {
+      if (countUserRecords('incomes', userId) >= RECORD_QUOTAS.incomes) {
+        return { quotaExceeded: true as const };
+      }
       const record = {
         id: store.nextId('income'),
         user_id: userId,
@@ -1905,17 +1902,21 @@ export function createApiRouter(): Router {
         created_at: createdAt,
       };
       store.incomes.push(record);
-      return record;
+      return { record };
     });
     if (!saved.ok) return;
-    res.json(saved.value);
+    if ('quotaExceeded' in saved.value) {
+      res.status(422).json({ detail: 'Income record limit reached for this account.' });
+      return;
+    }
+    res.json(saved.value.record);
   });
 
   router.put('/income/:id', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
     const id = String(req.params.id);
     let nextSource: string | undefined;
     if (req.body?.source !== undefined && req.body?.source !== null) {
-      const cleaned = String(req.body.source).trim().slice(0, 100);
+      const cleaned = stripControlChars(req.body.source).trim().slice(0, 100);
       if (!cleaned) {
         res.status(400).json({ detail: 'Income source cannot be empty' });
         return;
@@ -1937,7 +1938,11 @@ export function createApiRouter(): Router {
       return;
     }
     const hasNote = req.body?.note !== undefined;
-    const nextNote = hasNote ? (req.body.note ? String(req.body.note).trim().slice(0, 255) || null : null) : undefined;
+    const nextNote = hasNote
+      ? req.body.note
+        ? stripControlChars(req.body.note).trim().slice(0, 255) || null
+        : null
+      : undefined;
 
     const saved = await persistOrFail(res, () => {
       const inc = store.incomes.find(
@@ -2018,7 +2023,7 @@ export function createApiRouter(): Router {
       return;
     }
     const rawDesc = req.body?.description;
-    const description = rawDesc ? String(rawDesc).trim().slice(0, 255) || null : null;
+    const description = rawDesc ? stripControlChars(rawDesc).trim().slice(0, 255) || null : null;
     const userId = req.currentUser!.user_id;
     const createdAt = parsedDate.iso || new Date().toISOString();
 
@@ -2027,6 +2032,9 @@ export function createApiRouter(): Router {
       return;
     }
     const saved = await persistOrFail(res, () => {
+      if (countUserRecords('expenses', userId) >= RECORD_QUOTAS.expenses) {
+        return { quotaExceeded: true as const };
+      }
       ensureCustomCategorySynced(userId, category);
       const record = {
         id: store.nextId('expense'),
@@ -2037,10 +2045,14 @@ export function createApiRouter(): Router {
         created_at: createdAt,
       };
       store.expenses.push(record);
-      return record;
+      return { record };
     });
     if (!saved.ok) return;
-    res.json(saved.value);
+    if ('quotaExceeded' in saved.value) {
+      res.status(422).json({ detail: 'Expense record limit reached for this account.' });
+      return;
+    }
+    res.json(saved.value.record);
   });
 
   router.get(['/expenses', '/expenses/'], requireAuth, (req: AuthenticatedRequest, res: Response) => {
@@ -2057,7 +2069,8 @@ export function createApiRouter(): Router {
           !q ||
           e.category.toLowerCase().includes(q) ||
           (e.description || '').toLowerCase().includes(q) ||
-          String(e.amount).includes(q),
+          String(e.amount).includes(q) ||
+          istDateOf(e.created_at).includes(q),
       )
       .sort((a, b) => b.created_at.localeCompare(a.created_at) || String(b.id).localeCompare(String(a.id)));
     sendPaginatedList(req, res, items);
@@ -2090,7 +2103,9 @@ export function createApiRouter(): Router {
     }
     const hasDesc = req.body?.description !== undefined;
     const nextDesc = hasDesc
-      ? (req.body.description ? String(req.body.description).trim().slice(0, 255) || null : null)
+      ? req.body.description
+        ? stripControlChars(req.body.description).trim().slice(0, 255) || null
+        : null
       : undefined;
 
     const saved = await persistOrFail(res, () => {
@@ -2232,12 +2247,15 @@ export function createApiRouter(): Router {
       return (
         t.title.toLowerCase().includes(q) ||
         t.description.toLowerCase().includes(q) ||
-        String(t.amount).includes(q)
+        String(t.amount).includes(q) ||
+        istDateOf(t.created_at).includes(q)
       );
     });
 
     const page = paginateItems(filtered, req, 250, 500);
     res.setHeader('X-Total-Count', String(page.total));
+    res.setHeader('X-Limit', String(page.limit));
+    res.setHeader('X-Offset', String(page.offset));
     res.setHeader('X-Has-More', String(page.hasMore));
     res.json({
       total: page.total,
@@ -2268,15 +2286,15 @@ export function createApiRouter(): Router {
     const totalExpenses = expenses.reduce((s, e) => s + e.amount, 0);
     const balance = totalIncome - totalExpenses;
 
-    // Case-variant categories ("Food" vs "food") sum into one bucket.
-    const catMap: Record<string, number> = {};
+    // Case-variant categories ("Food" vs "food") sum into one bucket (Map avoids __proto__/constructor collisions).
+    const catMap = new Map<string, number>();
     expenses.forEach((e) => {
       const key = categoryKey(e.category);
-      catMap[key] = (catMap[key] || 0) + e.amount;
+      catMap.set(key, (catMap.get(key) || 0) + e.amount);
     });
 
-    // Dedicated current-IST-month & all-time totals so Monthly Budgets and
-    // Portfolio Emergency Reserve stay accurate even when ?month= is switched.
+    // Dedicated current-IST-month & all-time totals so Monthly Budgets remain
+    // accurate even when ?month= is switched.
     const allUserIncomes = store.incomes.filter((i) => i.user_id === userId);
     const allUserExpenses = store.expenses.filter((e) => e.user_id === userId);
     const allTimeSavings =
@@ -2289,10 +2307,10 @@ export function createApiRouter(): Router {
       ? expenses
       : allUserExpenses.filter((e) => isInDateRange(e.created_at, curMonthRange));
     const currentMonthExpensesTotal = curMonthExpenses.reduce((s, e) => s + e.amount, 0);
-    const curCatMap: Record<string, number> = {};
+    const curCatMap = new Map<string, number>();
     curMonthExpenses.forEach((e) => {
       const key = categoryKey(e.category);
-      curCatMap[key] = (curCatMap[key] || 0) + e.amount;
+      curCatMap.set(key, (curCatMap.get(key) || 0) + e.amount);
     });
 
     res.json({
@@ -2301,10 +2319,10 @@ export function createApiRouter(): Router {
       total_expenses: totalExpenses,
       balance,
       savings: balance,
-      expense_categories: Object.entries(catMap).map(([category, amount]) => ({ category, amount })),
+      expense_categories: Array.from(catMap.entries()).map(([category, amount]) => ({ category, amount })),
       all_time_savings: allTimeSavings,
       current_month_expenses: currentMonthExpensesTotal,
-      current_month_categories: Object.entries(curCatMap).map(([category, amount]) => ({ category, amount })),
+      current_month_categories: Array.from(curCatMap.entries()).map(([category, amount]) => ({ category, amount })),
     });
   });
 
@@ -2327,25 +2345,25 @@ export function createApiRouter(): Router {
     const totalIncome = incomes.reduce((s, i) => s + i.amount, 0);
     const totalExpenses = expenses.reduce((s, e) => s + e.amount, 0);
 
-    const catMap: Record<string, number> = {};
+    const catMap = new Map<string, number>();
     expenses.forEach((e) => {
       const key = categoryKey(e.category);
-      catMap[key] = (catMap[key] || 0) + e.amount;
+      catMap.set(key, (catMap.get(key) || 0) + e.amount);
     });
-    const allCategories = Object.entries(catMap)
+    const allCategories = Array.from(catMap.entries())
       .map(([category, amount]) => ({ category, amount }))
       .sort((a, b) => b.amount - a.amount);
     const categories = allCategories.slice(0, 50);
 
-    const monthlyIncMap: Record<string, number> = {};
+    const monthlyIncMap = new Map<string, number>();
     allIncomes.forEach((i) => {
       const m = istMonthOf(i.created_at);
-      monthlyIncMap[m] = (monthlyIncMap[m] || 0) + i.amount;
+      monthlyIncMap.set(m, (monthlyIncMap.get(m) || 0) + i.amount);
     });
-    const monthlyExpMap: Record<string, number> = {};
+    const monthlyExpMap = new Map<string, number>();
     allExpenses.forEach((e) => {
       const m = istMonthOf(e.created_at);
-      monthlyExpMap[m] = (monthlyExpMap[m] || 0) + e.amount;
+      monthlyExpMap.set(m, (monthlyExpMap.get(m) || 0) + e.amount);
     });
 
     let previousMonth: string | null = null;
@@ -2381,7 +2399,7 @@ export function createApiRouter(): Router {
       expense_categories: categories,
       categories_truncated: allCategories.length > categories.length,
       // Cap history payloads at the most recent 24 IST months.
-      monthly_income: Object.entries(monthlyIncMap)
+      monthly_income: Array.from(monthlyIncMap.entries())
         .sort(([a], [b]) => a.localeCompare(b))
         .slice(-24)
         .map(([m, amount]) => ({ month: m, amount })),
@@ -2511,13 +2529,17 @@ export function createApiRouter(): Router {
       const dbIncomes = store.incomes.filter((i) => i.user_id === userId && isInDateRange(i.created_at, advisorRange));
       totalIncome = dbIncomes.reduce((s, i) => s + i.amount, 0);
       totalExpenses = dbExpenses.reduce((s, e) => s + e.amount, 0);
-      const catMap: Record<string, number> = {};
+      const catMap = new Map<string, number>();
       dbExpenses.forEach((e) => {
         const cat = categoryKey(e.category || 'other');
-        catMap[cat] = (catMap[cat] || 0) + e.amount;
+        catMap.set(cat, (catMap.get(cat) || 0) + e.amount);
       });
-      categoriesBreakdown = catMap;
-      const entries = Object.entries(catMap);
+      const safeBreakdown: Record<string, number> = Object.create(null);
+      for (const [k, v] of catMap.entries()) {
+        if (k !== '__proto__' && k !== 'constructor' && k !== 'prototype') safeBreakdown[k] = v;
+      }
+      categoriesBreakdown = safeBreakdown;
+      const entries = Array.from(catMap.entries());
       if (entries.length > 0) {
         entries.sort((a, b) => b[1] - a[1]);
         topCat = entries[0][0];
@@ -2539,21 +2561,37 @@ export function createApiRouter(): Router {
       'How can I improve my financial health?';
 
     const abort = attachClientAbort(res);
-    const result = await queryGeminiAdvisor(
-      queryText,
-      history,
-      {
-        total_income: totalIncome,
-        total_expenses: totalExpenses,
-        top_category: topCat,
-        top_category_amount: topCatAmount,
-        overall_budget_limit: overallLimit,
-        categories_breakdown: categoriesBreakdown,
-      },
-      abort.signal,
-    );
-    if (abort.signal.aborted || res.writableEnded) return;
-    res.json(result);
+    const consumeAiQuota =
+      typeof (res.locals as { consumeAiQuota?: unknown }).consumeAiQuota === 'function'
+        ? (res.locals as { consumeAiQuota: () => Promise<boolean> }).consumeAiQuota
+        : undefined;
+    try {
+      const result = await queryGeminiAdvisor(
+        queryText,
+        history,
+        {
+          total_income: totalIncome,
+          total_expenses: totalExpenses,
+          top_category: topCat,
+          top_category_amount: topCatAmount,
+          overall_budget_limit: overallLimit,
+          categories_breakdown: categoriesBreakdown,
+        },
+        abort.signal,
+        consumeAiQuota,
+      );
+      if (abort.signal.aborted || res.writableEnded) return;
+      res.json(result);
+    } catch (err) {
+      if (abort.signal.aborted || res.writableEnded) return;
+      if (err instanceof Error && err.message === 'AI_QUOTA_EXCEEDED') {
+        res.status(429).json({
+          detail: 'Daily AI assistant & scanning limit reached for your account. Resets at midnight IST.',
+        });
+        return;
+      }
+      throw err;
+    }
   };
 
   router.post('/insights/advisor/chat', requireAuth, advisorHandler);
@@ -2569,14 +2607,18 @@ export function createApiRouter(): Router {
       return;
     }
     const abort = attachClientAbort(res);
+    const consumeAiQuota =
+      typeof (res.locals as { consumeAiQuota?: unknown }).consumeAiQuota === 'function'
+        ? (res.locals as { consumeAiQuota: () => Promise<boolean> }).consumeAiQuota
+        : undefined;
     try {
-      const result = await extractUpiOrReceipt(imageData, abort.signal);
+      const result = await extractUpiOrReceipt(imageData, abort.signal, consumeAiQuota);
       if (abort.signal.aborted || res.writableEnded) return;
       res.json(result);
     } catch (err) {
       if (abort.signal.aborted || res.writableEnded) return;
       const msg = err instanceof Error ? err.message : 'Receipt scan failed';
-      const statusCode = msg.includes('Invalid') || msg.includes('must be an image') ? 400 : 502;
+      const statusCode = msg.includes('Daily AI') ? 429 : msg.includes('Invalid') || msg.includes('must be an image') ? 400 : 502;
       res.status(statusCode).json({ detail: statusCode === 502 ? `AI scanner unavailable: ${msg}` : msg });
     }
   });
@@ -2589,8 +2631,12 @@ export function createApiRouter(): Router {
       return;
     }
     const abort = attachClientAbort(res);
+    const consumeAiQuota =
+      typeof (res.locals as { consumeAiQuota?: unknown }).consumeAiQuota === 'function'
+        ? (res.locals as { consumeAiQuota: () => Promise<boolean> }).consumeAiQuota
+        : undefined;
     try {
-      const result = await parseBankStatement(fileName, fileData, abort.signal);
+      const result = await parseBankStatement(fileName, fileData, abort.signal, consumeAiQuota);
       if (abort.signal.aborted || res.writableEnded) return;
       if (result.transactions.length === 0) {
         res.status(422).json({
@@ -2602,7 +2648,7 @@ export function createApiRouter(): Router {
     } catch (err) {
       if (abort.signal.aborted || res.writableEnded) return;
       const msg = err instanceof Error ? err.message : 'Statement parse failed';
-      const statusCode = msg.includes('Unsupported') || msg.includes('Invalid') ? 400 : 502;
+      const statusCode = msg.includes('Daily AI') ? 429 : msg.includes('Unsupported') || msg.includes('Invalid') ? 400 : 502;
       res.status(statusCode).json({ detail: statusCode === 502 ? `Statement parser failed: ${msg}` : msg });
     }
   });
@@ -2655,11 +2701,11 @@ export function createApiRouter(): Router {
         }
 
         const createdAt = normDate ? new Date(`${normDate}T12:00:00.000Z`).toISOString() : new Date().toISOString();
-        const dateKey = createdAt.slice(0, 10);
+        const dateKey = istDateOf(createdAt);
         const roundedAmt = Math.round(amount * 100) / 100;
         const amtCents = Math.round(roundedAmt * 100);
-        const cleanCat = normalizeCategory(String(item.category || ''), txType);
-        const cleanDesc = item.description ? String(item.description).trim().slice(0, 255) || null : null;
+        const cleanDesc = item.description ? stripControlChars(item.description).trim().slice(0, 255) || null : null;
+        const cleanCat = normalizeCategory(stripControlChars(item.category || cleanDesc || ''), txType);
 
         const key = `${txType}|${dateKey}|${amtCents}|${categoryKey(cleanCat)}|${(cleanDesc || '').trim().toLowerCase()}`;
 
@@ -2788,18 +2834,12 @@ export function createApiRouter(): Router {
     const dedupCount = userRows.filter((n) => n.status === 'deduplicated').length;
     const ignoredCount = userRows.filter((n) => n.status === 'ignored').length;
 
+    const incomeIds = new Set(store.incomes.filter((i) => i.user_id === userId).map((i) => String(i.id)));
+    const expenseIds = new Set(store.expenses.filter((e) => e.user_id === userId).map((e) => String(e.id)));
     const linkedExists = (row: (typeof userRows)[number]): boolean | null => {
       if (row.status !== 'created' || row.linked_tx_id === null) return null;
-      if (row.tx_type === 'income') {
-        return store.incomes.some(
-          (i) => String(i.id) === String(row.linked_tx_id) && i.user_id === userId,
-        );
-      }
-      if (row.tx_type === 'expense') {
-        return store.expenses.some(
-          (e) => String(e.id) === String(row.linked_tx_id) && e.user_id === userId,
-        );
-      }
+      if (row.tx_type === 'income') return incomeIds.has(String(row.linked_tx_id));
+      if (row.tx_type === 'expense') return expenseIds.has(String(row.linked_tx_id));
       return null;
     };
     const orphanedCount = createdRows.filter((row) => linkedExists(row) === false).length;
@@ -2906,445 +2946,12 @@ export function createApiRouter(): Router {
   });
 
   // =========================================================
-  // HOLDINGS & WATCHLIST
+  // INVESTMENTS / PORTFOLIO & MARKET (CURRENTLY COMING SOON)
   // =========================================================
-  router.get(['/holdings', '/holdings/'], requireAuth, (req: AuthenticatedRequest, res: Response) => {
-    const items = store.holdings
-      .filter((h) => h.user_id === req.currentUser!.user_id)
-      .sort((a, b) => b.created_at.localeCompare(a.created_at));
-    sendPaginatedList(req, res, items);
-  });
-
-  router.post(['/holdings', '/holdings/'], requireAuth, async (req: AuthenticatedRequest, res: Response) => {
-    if (await handleIdempotency(req, res, 'POST:/holdings')) return;
-
-    const userId = req.currentUser!.user_id;
-    const symbol = normalizeSymbol(req.body?.asset_symbol);
-    const name = String(req.body?.asset_name || '').trim().slice(0, 150);
-    const assetType = String(req.body?.asset_type || 'Stock').trim().slice(0, 50) || 'Stock';
-    const assetCurrency = normalizeCurrencyCode(req.body?.asset_currency);
-    const quantity = safePositiveNumber(req.body?.quantity);
-    const avgPrice = safePositiveNumber(req.body?.average_buy_price);
-    if (!symbol) {
-      res.status(400).json({ detail: 'Asset symbol is required' });
-      return;
-    }
-    if (!name) {
-      res.status(400).json({ detail: 'Asset name is required' });
-      return;
-    }
-    if (!quantity || !avgPrice) {
-      res.status(422).json({ detail: 'Quantity and average buy price must be greater than 0' });
-      return;
-    }
-
-    if (countUserRecords('holdings', userId) >= RECORD_QUOTAS.holdings) {
-      res.status(422).json({ detail: 'Holdings limit reached for this account.' });
-      return;
-    }
-    const saved = await persistOrFail(res, (): { conflict: string } | { record: HoldingRecord } => {
-      if (
-        store.holdings.some(
-          (h) => h.user_id === userId && normalizeSymbol(h.asset_symbol) === symbol,
-        )
-      ) {
-        return {
-          conflict: 'This asset already exists in your holdings. Update the existing holding instead.',
-        };
-      }
-      const record: HoldingRecord = {
-        id: store.nextId('holding'),
-        user_id: userId,
-        asset_name: name,
-        asset_symbol: symbol,
-        asset_type: assetType,
-        asset_currency: assetCurrency,
-        quantity,
-        average_buy_price: avgPrice,
-        created_at: new Date().toISOString(),
-      };
-      store.holdings.push(record);
-      return { record };
-    });
-    if (!saved.ok) return;
-    if ('conflict' in saved.value) {
-      res.status(409).json({ detail: saved.value.conflict });
-      return;
-    }
-    res.status(201).json(saved.value.record);
-  });
-
-  router.put('/holdings/:id', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
-    const id = String(req.params.id);
-    let nextQ: number | undefined;
-    if (req.body?.quantity !== undefined && req.body?.quantity !== null) {
-      const q = safePositiveNumber(req.body.quantity);
-      if (!q) {
-        res.status(422).json({ detail: 'Quantity must be greater than 0' });
-        return;
-      }
-      nextQ = q;
-    }
-    let nextP: number | undefined;
-    if (req.body?.average_buy_price !== undefined && req.body?.average_buy_price !== null) {
-      const p = safePositiveNumber(req.body.average_buy_price);
-      if (!p) {
-        res.status(422).json({ detail: 'Average buy price must be greater than 0' });
-        return;
-      }
-      nextP = p;
-    }
-    const nextCurrency =
-      req.body?.asset_currency !== undefined ? normalizeCurrencyCode(req.body.asset_currency) : undefined;
-
-    const saved = await persistOrFail(res, () => {
-      const existing = store.holdings.find(
-        (h) => String(h.id) === id && h.user_id === req.currentUser!.user_id,
-      );
-      if (!existing) return null;
-      if (nextQ !== undefined) existing.quantity = nextQ;
-      if (nextP !== undefined) existing.average_buy_price = nextP;
-      if (nextCurrency !== undefined) existing.asset_currency = nextCurrency;
-      return existing;
-    });
-    if (!saved.ok) return;
-    if (!saved.value) {
-      res.status(404).json({ detail: 'Holding not found' });
-      return;
-    }
-    res.json(saved.value);
-  });
-
-  router.delete('/holdings/:id', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
-    const id = String(req.params.id);
-    const saved = await persistOrFail(res, () => {
-      const idx = store.holdings.findIndex(
-        (h) => String(h.id) === id && h.user_id === req.currentUser!.user_id,
-      );
-      if (idx < 0) return false;
-      store.holdings.splice(idx, 1);
-      return true;
-    });
-    if (!saved.ok) return;
-    if (!saved.value) {
-      res.status(404).json({ detail: 'Holding not found' });
-      return;
-    }
-    res.json({ message: 'Holding removed successfully' });
-  });
-
-  router.get(['/watchlist', '/watchlist/'], requireAuth, (req: AuthenticatedRequest, res: Response) => {
-    const items = store.watchlist
-      .filter((w) => w.user_id === req.currentUser!.user_id)
-      .sort((a, b) => b.created_at.localeCompare(a.created_at));
-    sendPaginatedList(req, res, items);
-  });
-
-  router.post(['/watchlist', '/watchlist/'], requireAuth, async (req: AuthenticatedRequest, res: Response) => {
-    if (await handleIdempotency(req, res, 'POST:/watchlist')) return;
-
-    const userId = req.currentUser!.user_id;
-    const assetName = String(req.body?.asset_name || '').trim().slice(0, 100);
-    const assetType = String(req.body?.asset_type || '').trim().slice(0, 50);
-    const assetSymbol = req.body?.asset_symbol ? normalizeSymbol(req.body.asset_symbol) || null : null;
-    if (!assetName) {
-      res.status(400).json({ detail: 'Asset name is required' });
-      return;
-    }
-    if (!assetType) {
-      res.status(400).json({ detail: 'Asset type is required' });
-      return;
-    }
-    if (countUserRecords('watchlist', userId) >= RECORD_QUOTAS.watchlist) {
-      res.status(422).json({ detail: 'Watchlist limit reached for this account.' });
-      return;
-    }
-    const saved = await persistOrFail(res, (): { conflict: string } | { item: WatchlistRecord } => {
-      if (
-        store.watchlist.some(
-          (w) =>
-            w.user_id === userId &&
-            ((assetSymbol && w.asset_symbol && normalizeSymbol(w.asset_symbol) === assetSymbol) ||
-              w.asset_name.trim().toLowerCase() === assetName.toLowerCase()),
-        )
-      ) {
-        return { conflict: 'Asset already exists in your watchlist' };
-      }
-      const item: WatchlistRecord = {
-        id: store.nextId('watchlist'),
-        user_id: userId,
-        asset_name: assetName,
-        asset_type: assetType,
-        asset_symbol: assetSymbol,
-        created_at: new Date().toISOString(),
-      };
-      store.watchlist.push(item);
-      return { item };
-    });
-    if (!saved.ok) return;
-    if ('conflict' in saved.value) {
-      res.status(400).json({ detail: saved.value.conflict });
-      return;
-    }
-    const payload = { message: 'Asset added to watchlist', item: saved.value.item };
-    res.json(payload);
-  });
-
-  router.delete('/watchlist/:id', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
-    const id = String(req.params.id);
-    const saved = await persistOrFail(res, () => {
-      const idx = store.watchlist.findIndex(
-        (w) => String(w.id) === id && w.user_id === req.currentUser!.user_id,
-      );
-      if (idx < 0) return false;
-      store.watchlist.splice(idx, 1);
-      return true;
-    });
-    if (!saved.ok) return;
-    if (!saved.value) {
-      res.status(404).json({ detail: 'Watchlist item not found' });
-      return;
-    }
-    res.json({ message: 'Asset removed from watchlist' });
-  });
-
-  // =========================================================
-  // MARKET DATA (Yahoo Finance Public API)
-  // =========================================================
-  interface QuotePayload {
-    symbol: string;
-    requested_symbol: string;
-    name: string;
-    price: number;
-    previous_close: number;
-    change: number;
-    change_percent: number;
-    open: number | null;
-    high: number | null;
-    low: number | null;
-    fifty_two_week_high: number | null;
-    fifty_two_week_low: number | null;
-    market_cap: null;
-    pe_ratio: null;
-    sector: null;
-    industry: null;
-    website: null;
-    business_summary: null;
-    employees: null;
-    country: null;
-    city: null;
-    currency: string;
-    exchange: string;
-    market_time: string | null;
-    fetched_at: string;
-    price_source: string;
-    /** True when market_time is old (market closed / provider lagging). */
-    stale: boolean;
-    /** True when served from cache because the provider just failed. */
-    served_from_cache: boolean;
-    symbol_normalised_from?: string;
-  }
-  const quoteCache = new Map<string, { payload: QuotePayload; cachedAtMs: number }>();
-  const QUOTE_CACHE_TTL_MS = 60_000;
-
-  const fetchQuoteForSymbol = async (
-    symbol: string,
-    signal: AbortSignal,
-  ): Promise<
-    | { ok: true; meta: Record<string, unknown> }
-    | { ok: false; status: number }
-  > => {
-    const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}?range=5d&interval=1d`;
-    const resp = await fetch(url, {
-      headers: {
-        'User-Agent': 'Mozilla/5.0 (compatible; Kuberix/1.0)',
-        Accept: 'application/json',
-      },
-      signal,
-    });
-    if (!resp.ok) return { ok: false, status: resp.status };
-    const json = (await resp.json()) as {
-      chart?: { result?: Array<{ meta?: Record<string, unknown> }> };
-    };
-    const meta = json.chart?.result?.[0]?.meta;
-    if (!meta || typeof meta.regularMarketPrice !== 'number') return { ok: false, status: 404 };
-    return { ok: true, meta };
+  const investDisabledHandler = (_req: AuthenticatedRequest, res: Response) => {
+    res.status(410).json({ detail: 'Investments feature is coming soon and currently disabled.' });
   };
-
-  router.get('/market/search', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
-    const q = String(req.query.q || '').trim().slice(0, 50);
-    if (q.length < 2) {
-      res.json([]);
-      return;
-    }
-    const controller = attachClientAbort(res);
-    const timer = setTimeout(() => controller.abort(), 8000);
-    try {
-      const url = `https://query1.finance.yahoo.com/v1/finance/search?q=${encodeURIComponent(q)}&quotesCount=20&newsCount=0`;
-      const resp = await fetch(url, {
-        headers: {
-          'User-Agent': 'Mozilla/5.0 (compatible; Kuberix/1.0)',
-          Accept: 'application/json',
-        },
-        signal: controller.signal,
-      });
-      if (!resp.ok) {
-        if (!res.writableEnded) {
-          res.status(502).json({ detail: `Live market search temporarily unavailable (HTTP ${resp.status})` });
-        }
-        return;
-      }
-      const data = (await resp.json()) as {
-        quotes?: Array<{ symbol?: string; longname?: string; shortname?: string; quoteType?: string; exchange?: string }>;
-      };
-      const seen = new Set<string>();
-      const results = (data.quotes || [])
-        .filter((item) => item.symbol)
-        .map((item) => ({
-          symbol: normalizeSymbol(item.symbol),
-          name: item.longname || item.shortname || item.symbol!,
-          type: item.quoteType || '',
-          exchange: item.exchange || '',
-        }))
-        .filter((r) => {
-          if (!r.symbol || seen.has(r.symbol)) return false;
-          seen.add(r.symbol);
-          return true;
-        });
-      const indian = results.filter(
-        (r) =>
-          r.symbol.endsWith('.NS') ||
-          r.symbol.endsWith('.BO') ||
-          ['NSI', 'NSE', 'BSE', 'BOM'].includes(r.exchange.toUpperCase()),
-      );
-      if (!res.writableEnded) {
-        res.json((indian.length > 0 ? indian : results).slice(0, 10));
-      }
-    } catch (err) {
-      if (res.writableEnded) return;
-      const timedOut = err instanceof Error && err.name === 'AbortError';
-      res.status(timedOut ? 504 : 502).json({
-        detail: timedOut ? 'Market search timed out. Please try again.' : 'Unable to reach market search provider',
-      });
-    } finally {
-      clearTimeout(timer);
-    }
-  });
-
-  router.get('/market/quote', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
-    const symbol = normalizeSymbol(req.query.symbol);
-    if (!symbol || symbol.length > 30 || !/^[A-Z0-9._^-]+$/.test(symbol)) {
-      res.status(400).json({ detail: 'Valid ticker symbol is required' });
-      return;
-    }
-    const cached = quoteCache.get(symbol);
-    if (cached && Date.now() - cached.cachedAtMs < QUOTE_CACHE_TTL_MS) {
-      res.json({ ...cached.payload, served_from_cache: true });
-      return;
-    }
-    const controller = attachClientAbort(res);
-    const timer = setTimeout(() => controller.abort(), 8000);
-    try {
-      // Bare Indian tickers (RELIANCE) usually need the .NS suffix on Yahoo;
-      // try the literal symbol first, then the NSE-normalised form, and say
-      // so in the payload instead of claiming the symbol does not exist.
-      const candidates =
-        !symbol.includes('.') && !symbol.startsWith('^') ? [symbol, `${symbol}.NS`] : [symbol];
-      let meta: Record<string, unknown> | null = null;
-      let resolvedSymbol = symbol;
-      let lastStatus = 404;
-      for (const candidate of candidates) {
-        const attempt = await fetchQuoteForSymbol(candidate, controller.signal);
-        if (attempt.ok) {
-          meta = attempt.meta;
-          resolvedSymbol = candidate;
-          break;
-        }
-        lastStatus = attempt.status;
-        if (attempt.status !== 404) break;
-      }
-      if (!meta) {
-        if (res.writableEnded) return;
-        if (cached) {
-          // Provider failure: serve the last known quote, labelled stale,
-          // rather than pretending there is no price at all.
-          res.json({ ...cached.payload, stale: true, served_from_cache: true });
-          return;
-        }
-        if (lastStatus === 404) {
-          res.status(404).json({
-            detail: `Symbol "${symbol}" not found. Try the exchange suffix (e.g. ${symbol}.NS for NSE).`,
-          });
-        } else {
-          res.status(502).json({
-            detail: `Live market quote service temporarily unavailable (HTTP ${lastStatus})`,
-          });
-        }
-        return;
-      }
-      const num = (v: unknown): number | null =>
-        typeof v === 'number' && Number.isFinite(v) ? v : null;
-      const price = Math.round((meta.regularMarketPrice as number) * 100) / 100;
-      const prevRaw = num(meta.chartPreviousClose);
-      const prev = prevRaw !== null ? Math.round(prevRaw * 100) / 100 : price;
-      const change = Math.round((price - prev) * 100) / 100;
-      const changePct = prev !== 0 ? Math.round((change / prev) * 10000) / 100 : 0;
-      const marketTimeMs =
-        typeof meta.regularMarketTime === 'number' && meta.regularMarketTime > 0
-          ? meta.regularMarketTime * 1000
-          : null;
-      const payload: QuotePayload = {
-        symbol: normalizeSymbol(String(meta.symbol || resolvedSymbol)),
-        requested_symbol: symbol,
-        name: String(meta.longName || meta.shortName || resolvedSymbol),
-        price,
-        previous_close: prev,
-        change,
-        change_percent: changePct,
-        open: num(meta.regularMarketOpen),
-        high: num(meta.regularMarketDayHigh),
-        low: num(meta.regularMarketDayLow),
-        fifty_two_week_high: num(meta.fiftyTwoWeekHigh),
-        fifty_two_week_low: num(meta.fiftyTwoWeekLow),
-        market_cap: null,
-        pe_ratio: null,
-        sector: null,
-        industry: null,
-        website: null,
-        business_summary: null,
-        employees: null,
-        country: null,
-        city: null,
-        currency: String(meta.currency || 'INR'),
-        exchange: String(meta.exchangeName || ''),
-        market_time: marketTimeMs ? new Date(marketTimeMs).toISOString() : null,
-        fetched_at: new Date().toISOString(),
-        price_source: 'yahoo_finance',
-        // Older than 4 days (long weekend + holiday) or unknown: not live.
-        stale: marketTimeMs === null || Date.now() - marketTimeMs > 4 * 24 * 60 * 60 * 1000,
-        served_from_cache: false,
-        ...(resolvedSymbol !== symbol ? { symbol_normalised_from: symbol } : {}),
-      };
-      if (quoteCache.size > 200) {
-        const oldest = quoteCache.keys().next().value;
-        if (oldest) quoteCache.delete(oldest);
-      }
-      quoteCache.set(symbol, { payload, cachedAtMs: Date.now() });
-      if (!res.writableEnded) res.json(payload);
-    } catch (err) {
-      if (res.writableEnded) return;
-      if (cached) {
-        res.json({ ...cached.payload, stale: true, served_from_cache: true });
-        return;
-      }
-      const timedOut = err instanceof Error && err.name === 'AbortError';
-      res.status(timedOut ? 504 : 502).json({
-        detail: timedOut ? 'Live market provider timed out' : 'Unable to reach live market provider',
-      });
-    } finally {
-      clearTimeout(timer);
-    }
-  });
+  router.use(['/holdings', '/watchlist', '/market'], requireAuth, investDisabledHandler);
 
   return router;
 }

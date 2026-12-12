@@ -154,7 +154,8 @@ export async function queryGeminiAdvisor(
   userMessage: string,
   conversationHistory: ChatTurn[],
   metrics: AdvisorMetrics,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  onBeforeAi?: () => Promise<boolean>,
 ): Promise<{
   reply: string;
   source: string;
@@ -197,6 +198,10 @@ export async function queryGeminiAdvisor(
     };
   }
 
+  if (onBeforeAi && !(await onBeforeAi())) {
+    throw new Error('AI_QUOTA_EXCEEDED');
+  }
+
   const systemInstruction =
     'You are Kuberix AI Advisor, a knowledgeable, encouraging, and highly practical personal wealth and financial intelligence mentor. ' +
     'You are embedded inside the Kuberix financial app.\n' +
@@ -215,18 +220,34 @@ export async function queryGeminiAdvisor(
     `• Category Breakdown: ${JSON.stringify(metrics.categories_breakdown || {})}\n` +
     '------------------------------------';
 
-  const contents = (Array.isArray(conversationHistory) ? conversationHistory : [])
+  const rawHistory = (Array.isArray(conversationHistory) ? conversationHistory : [])
     .slice(-6)
     .filter((m) => (m.content || '').trim())
     .map((m) => ({
-      role: m.role === 'user' ? 'user' : 'model',
-      parts: [{ text: m.content.trim().slice(0, 1000) }],
+      role: m.role === 'user' ? ('user' as const) : ('model' as const),
+      text: m.content.trim().slice(0, 1000),
     }));
 
-  contents.push({
-    role: 'user',
-    parts: [{ text: userMessage }],
-  });
+  // Enforce strict user -> model alternation required by Gemini generateContent.
+  const contents: Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }> = [];
+  for (const turn of rawHistory) {
+    if (contents.length === 0 && turn.role !== 'user') continue;
+    const prev = contents[contents.length - 1];
+    if (prev && prev.role === turn.role) {
+      prev.parts[0].text = `${prev.parts[0].text}\n${turn.text}`.slice(0, 1500);
+    } else {
+      contents.push({ role: turn.role, parts: [{ text: turn.text }] });
+    }
+  }
+  const lastTurn = contents[contents.length - 1];
+  if (lastTurn && lastTurn.role === 'user') {
+    lastTurn.parts[0].text = `${lastTurn.parts[0].text}\n${userMessage}`.slice(0, 2000);
+  } else {
+    contents.push({
+      role: 'user',
+      parts: [{ text: userMessage }],
+    });
+  }
 
   const body = {
     contents,
