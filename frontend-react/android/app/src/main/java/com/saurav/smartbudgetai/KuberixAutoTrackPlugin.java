@@ -66,7 +66,9 @@ public class KuberixAutoTrackPlugin extends Plugin {
         boolean enabled = Boolean.TRUE.equals(call.getBoolean("enabled", true));
         String token = call.getString("token", "");
         String apiBaseUrl = call.getString("apiBaseUrl", "");
-        AutoTrackPrefs.saveConfig(getContext(), enabled, token, apiBaseUrl);
+        Double expObj = call.getDouble("expiresAtMs");
+        long expiresAtMs = expObj != null ? expObj.longValue() : 0L;
+        AutoTrackPrefs.saveConfig(getContext(), enabled, token, apiBaseUrl, expiresAtMs);
         call.resolve(buildStatusObject());
     }
 
@@ -139,6 +141,7 @@ public class KuberixAutoTrackPlugin extends Plugin {
         status.put("isAndroid", true);
         status.put("enabled", AutoTrackPrefs.isEnabled(getContext()));
         status.put("hasToken", !AutoTrackPrefs.getToken(getContext()).isEmpty());
+        status.put("tokenExpiresAtMs", AutoTrackPrefs.getTokenExpiresAtMs(getContext()));
         status.put("apiBaseUrl", AutoTrackPrefs.getApiBaseUrl(getContext()));
         status.put("notificationAccessGranted", isNotificationAccessGranted());
         status.put("postNotificationsGranted", isPostNotificationsGranted());

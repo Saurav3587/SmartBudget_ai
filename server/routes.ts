@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { Router } from 'express';
-import type { Request, Response } from 'express';
+import type { NextFunction, Request, Response } from 'express';
 import {
   commitMutation,
   deleteUserRecords,
@@ -62,6 +62,7 @@ import {
   processAndIngestNotification,
   redactNotificationTitle,
   redactSensitiveNotificationText,
+  sanitizeStoredOtpText,
 } from './notifications.ts';
 
 const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
@@ -423,11 +424,12 @@ function registerRefreshSession(user: UserRecord, issued: IssuedRefreshToken): v
     .slice(-100);
 }
 
-/** Revoke every refresh family (logout-all / password & contact change). Call inside a mutation. */
+/** Revoke every refresh family & active Auto-Track token. Call inside a mutation. */
 function revokeAllRefreshSessions(user: UserRecord): void {
   const ext = extUser(user);
   ensureUserSecurityDefaults(ext);
   ext.refresh_sessions = [];
+  ext.active_autotrack_jti = null;
   // Keep used-jti tombstones so replaying an old token is still recognised.
 }
 
@@ -598,6 +600,23 @@ function emailVerificationBlocksSensitive(user: UserRecord): boolean {
   if (user.email_verified === undefined) return false; // legacy grandfather
   if (user.email_verified) return false;
   return isEmailServiceConfigured();
+}
+
+/** Shared route guard for sensitive exports and permanent account deletion. */
+function requireVerifiedEmail(req: AuthenticatedRequest, res: Response, next: NextFunction): void {
+  const user = store.users.find((u) => u.user_id === req.currentUser?.user_id);
+  if (!user) {
+    res.status(404).json({ detail: 'Account not found' });
+    return;
+  }
+  if (emailVerificationBlocksSensitive(user)) {
+    res.status(403).json({
+      detail: 'Verify your email address before exporting or deleting account data.',
+      code: 'email_unverified',
+    });
+    return;
+  }
+  next();
 }
 
 function hideBalancesRequested(req: Request): boolean {
@@ -937,6 +956,7 @@ export function createApiRouter(): Router {
         if (verifiedAutoTrack && verifiedAutoTrack.user_id === userId && verifiedAutoTrack.jti) {
           revokeAccessJti(target, verifiedAutoTrack.jti, verifiedAutoTrack.exp);
         }
+        ext.active_autotrack_jti = null;
       });
       if (!saved.ok) return;
     }
@@ -944,21 +964,35 @@ export function createApiRouter(): Router {
     res.json({ message: 'Signed out cleanly' });
   });
 
-  router.post('/auth/autotrack-token', requireAuth, (req: AuthenticatedRequest, res: Response) => {
-    const user = store.users.find((u) => u.user_id === req.currentUser?.user_id);
-    if (!user) {
+  router.post('/auth/autotrack-token', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+    const userId = req.currentUser!.user_id;
+    const rememberMe = req.currentUser?.rm === true;
+    const saved = await persistOrFail(res, () => {
+      const target = store.users.find((u) => u.user_id === userId);
+      if (!target) return null;
+      const ext = extUser(target);
+      ensureUserSecurityDefaults(ext);
+      const issued = createAutoTrackToken({
+        sub: target.user_id,
+        tv: target.token_version ?? 1,
+        rm: rememberMe,
+      });
+      // Replace any prior active Auto-Track record so only 1 token stays valid.
+      ext.active_autotrack_jti = {
+        jti_hash: hashTokenId(issued.jti),
+        expires_at: issued.expires_at,
+      };
+      return issued;
+    });
+    if (!saved.ok) return;
+    if (!saved.value) {
       res.status(404).json({ detail: 'Account not found' });
       return;
     }
-    const issued = createAutoTrackToken({
-      sub: user.user_id,
-      tv: user.token_version ?? 1,
-      rm: req.currentUser?.rm === true,
-    });
     res.json({
-      autotrack_token: issued.token,
+      autotrack_token: saved.value.token,
       token_type: 'bearer',
-      expires_at: issued.expires_at,
+      expires_at: saved.value.expires_at,
       scoped_to: ['/api/notifications/ingest'],
     });
   });
@@ -972,14 +1006,17 @@ export function createApiRouter(): Router {
           ? req.headers['x-kuberix-autotrack-token'].trim()
           : '';
     const verified = rawAutoTrack ? verifyAutoTrackToken(rawAutoTrack) : null;
-    if (verified && verified.user_id === userId && verified.jti) {
-      const saved = await persistOrFail(res, () => {
-        const target = store.users.find((u) => u.user_id === userId);
-        if (!target) return;
+    const saved = await persistOrFail(res, () => {
+      const target = store.users.find((u) => u.user_id === userId);
+      if (!target) return;
+      const ext = extUser(target);
+      ensureUserSecurityDefaults(ext);
+      ext.active_autotrack_jti = null;
+      if (verified && verified.user_id === userId && verified.jti) {
         revokeAccessJti(target, verified.jti, verified.exp);
-      });
-      if (!saved.ok) return;
-    }
+      }
+    });
+    if (!saved.ok) return;
     res.json({ message: 'Auto-Track background token revoked' });
   });
 
@@ -998,20 +1035,10 @@ export function createApiRouter(): Router {
   router.post('/auth/logout-all', requireAuth, logoutAllHandler);
   router.post('/auth/revoke-sessions', requireAuth, logoutAllHandler);
 
-  router.get('/auth/export', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+  router.get('/auth/export', requireAuth, requireVerifiedEmail, (req: AuthenticatedRequest, res: Response) => {
     const userId = req.currentUser!.user_id;
-    const user = store.users.find((u) => u.user_id === userId);
-    if (!user) {
-      res.status(404).json({ detail: 'Account not found' });
-      return;
-    }
-    if (emailVerificationBlocksSensitive(user)) {
-      res.status(403).json({
-        detail: 'Verify your email address before exporting account data.',
-        code: 'email_unverified',
-      });
-      return;
-    }
+    const user = store.users.find((u) => u.user_id === userId)!;
+    res.setHeader('Cache-Control', 'no-store');
     const includePhoto = req.query.include_photo === '1' || req.query.include_photo === 'true';
     const includeNotifications =
       req.query.include_notifications === undefined ||
@@ -1067,22 +1094,11 @@ export function createApiRouter(): Router {
     res.json(payload);
   });
 
-  router.delete('/auth/me', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
-    const user = store.users.find((u) => u.user_id === req.currentUser?.user_id);
-    if (!user) {
-      res.status(404).json({ detail: 'Account not found' });
-      return;
-    }
+  router.delete('/auth/me', requireAuth, requireVerifiedEmail, async (req: AuthenticatedRequest, res: Response) => {
+    const user = store.users.find((u) => u.user_id === req.currentUser?.user_id)!;
     const currentPassword = String(req.body?.current_password || '');
     if (!(await verifyPassword(currentPassword, user.password_hash))) {
       res.status(403).json({ detail: 'Current password is required to delete your account' });
-      return;
-    }
-    if (emailVerificationBlocksSensitive(user)) {
-      res.status(403).json({
-        detail: 'Verify your email address before deleting your account.',
-        code: 'email_unverified',
-      });
       return;
     }
     const saved = await persistOrFail(res, () => {
@@ -2120,7 +2136,7 @@ export function createApiRouter(): Router {
   // =========================================================
   // TRANSACTIONS (UNIFIED LEDGER + FULL CSV EXPORT)
   // =========================================================
-  router.get('/transactions/export.csv', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+  router.get('/transactions/export.csv', requireAuth, requireVerifiedEmail, (req: AuthenticatedRequest, res: Response) => {
     const userId = req.currentUser!.user_id;
     const parsedMonth = parseMonthQuery(req.query.month);
     if (!parsedMonth.ok) {
@@ -2165,6 +2181,7 @@ export function createApiRouter(): Router {
     ];
 
     const safeMonth = month ? `-${month}` : '-all';
+    res.setHeader('Cache-Control', 'no-store');
     res.setHeader('X-Total-Count', String(allRows.length));
     res.setHeader('Content-Type', 'text/csv; charset=utf-8');
     res.setHeader('Content-Disposition', `attachment; filename="kuberix-transactions${safeMonth}.csv"`);
@@ -2758,10 +2775,7 @@ export function createApiRouter(): Router {
   router.get('/notifications/logs', requireAuth, (req: AuthenticatedRequest, res: Response) => {
     const userId = req.currentUser!.user_id;
     const hideBalances = hideBalancesRequested(req);
-    // Raw stored text is only returned on explicit opt-in and never when
-    // balances are hidden. Default is redacted (legacy rows re-redacted here).
-    const includeRaw =
-      !hideBalances && (req.query.include_raw === '1' || req.query.include_raw === 'true');
+    // Always return redacted snippets (never raw OTPs/PINs/cards, even with include_raw=1).
 
     const userRows = store.notifications
       .filter((n) => n.user_id === userId)
@@ -2812,14 +2826,12 @@ export function createApiRouter(): Router {
         title: hideBalances ? null : redactNotificationTitle(row.title || ''),
         raw_text: hideBalances
           ? '[hidden]'
-          : includeRaw
-            ? row.raw_text
-            : redactSensitiveNotificationText(row.raw_text || ''),
+          : redactSensitiveNotificationText(row.raw_text || ''),
         utr_ref: maskUtrForDisplay(row.utr_ref),
         tx_type: row.tx_type,
         amount: hideBalances ? null : row.amount,
-        category: row.category,
-        counterparty: row.counterparty,
+        category: row.category ? sanitizeStoredOtpText(row.category, row.category) : null,
+        counterparty: row.counterparty ? sanitizeStoredOtpText(row.counterparty, row.app_name) : null,
         status: row.status,
         dedup_reason: row.dedup_reason,
         linked_tx_id: row.linked_tx_id,

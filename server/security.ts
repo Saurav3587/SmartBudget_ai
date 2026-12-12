@@ -88,6 +88,11 @@ export interface RevokedAccessRecord {
   expires_at: string;
 }
 
+export interface ActiveAutoTrackRecord {
+  jti_hash: string;
+  expires_at: string;
+}
+
 export interface OtpBudgetRecord {
   /** IST calendar day the counters belong to (YYYY-MM-DD). */
   day: string;
@@ -107,6 +112,7 @@ export interface UserSecurityFields {
   refresh_sessions?: RefreshSessionRecord[];
   refresh_used_jtis?: UsedRefreshRecord[];
   revoked_access_jtis?: RevokedAccessRecord[];
+  active_autotrack_jti?: ActiveAutoTrackRecord | null;
   otp_budget?: OtpBudgetRecord | null;
   ai_usage?: AiUsageRecord | null;
 }
@@ -128,6 +134,9 @@ export function ensureUserSecurityDefaults(user: UserSecurityFields): void {
   if (!Array.isArray(user.refresh_sessions)) user.refresh_sessions = [];
   if (!Array.isArray(user.refresh_used_jtis)) user.refresh_used_jtis = [];
   if (!Array.isArray(user.revoked_access_jtis)) user.revoked_access_jtis = [];
+  if (!user.active_autotrack_jti || typeof user.active_autotrack_jti !== 'object') {
+    user.active_autotrack_jti = null;
+  }
   if (!user.otp_budget || typeof user.otp_budget !== 'object') user.otp_budget = null;
   if (!user.ai_usage || typeof user.ai_usage !== 'object') user.ai_usage = null;
 }
@@ -576,6 +585,20 @@ function authenticateBearer(
   if ((storedUser.token_version ?? 1) !== (user.token_version ?? 1)) {
     res.status(401).json({ detail: 'Session expired after security update. Please sign in again.' });
     return;
+  }
+  if (user.scope === 'autotrack') {
+    const active = (storedUser as UserSecurityFields).active_autotrack_jti;
+    const nowMs = Date.now();
+    if (
+      !user.jti ||
+      !active ||
+      !active.jti_hash ||
+      active.jti_hash !== hashTokenId(user.jti) ||
+      new Date(active.expires_at).getTime() <= nowMs
+    ) {
+      res.status(401).json({ detail: 'Auto-Track token revoked or replaced. Open Kuberix to re-sync.' });
+      return;
+    }
   }
   if (user.jti) {
     const jtiHash = hashTokenId(user.jti);

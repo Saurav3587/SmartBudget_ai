@@ -21,6 +21,7 @@ export interface UserRecord {
   refresh_sessions?: unknown[];
   refresh_used_jtis?: unknown[];
   revoked_access_jtis?: unknown[];
+  active_autotrack_jti?: { jti_hash: string; expires_at: string } | null;
   otp_budget?: unknown;
   ai_usage?: unknown;
   created_at: string;
@@ -772,6 +773,7 @@ function authStateOf(u: UserRecord): Record<string, unknown> {
     refresh_sessions: u.refresh_sessions ?? [],
     refresh_used_jtis: u.refresh_used_jtis ?? [],
     revoked_access_jtis: u.revoked_access_jtis ?? [],
+    active_autotrack_jti: u.active_autotrack_jti ?? null,
     otp_budget: u.otp_budget ?? {},
     ai_usage: u.ai_usage ?? {},
   };
@@ -869,6 +871,15 @@ function parseAuthState(raw: unknown): Partial<UserRecord> {
       refresh_sessions: Array.isArray(o.refresh_sessions) ? o.refresh_sessions : [],
       refresh_used_jtis: Array.isArray(o.refresh_used_jtis) ? o.refresh_used_jtis : [],
       revoked_access_jtis: Array.isArray(o.revoked_access_jtis) ? o.revoked_access_jtis : [],
+      active_autotrack_jti:
+        o.active_autotrack_jti &&
+        typeof o.active_autotrack_jti === 'object' &&
+        typeof o.active_autotrack_jti.jti_hash === 'string'
+          ? {
+              jti_hash: String(o.active_autotrack_jti.jti_hash),
+              expires_at: String(o.active_autotrack_jti.expires_at || ''),
+            }
+          : null,
       otp_budget: o.otp_budget && typeof o.otp_budget === 'object' ? o.otp_budget : {},
       ai_usage: o.ai_usage && typeof o.ai_usage === 'object' ? o.ai_usage : {},
     };
@@ -1173,9 +1184,11 @@ async function syncStoreToMysql(frozen: StoreSnapshot): Promise<boolean> {
         n.linked_tx_id, n.linked_capture_id, toMysqlDatetime(n.received_at),
       ],
       updateSql: `UPDATE captured_notifications
-                  SET status = ?, dedup_reason = ?, linked_tx_id = ?, counterparty = ?
+                  SET title = ?, raw_text = ?, category = ?, counterparty = ?, status = ?, dedup_reason = ?, linked_tx_id = ?
                   WHERE id = ? AND user_id = ?`,
-      updateParams: (n) => [n.status, n.dedup_reason, n.linked_tx_id, n.counterparty, n.id, n.user_id],
+      updateParams: (n) => [
+        n.title, n.raw_text, n.category, n.counterparty, n.status, n.dedup_reason, n.linked_tx_id, n.id, n.user_id,
+      ],
     });
     await syncTableDiff(conn, 'password_reset_otps', frozen.passwordResetOtps, {
       insertSql: `INSERT INTO password_reset_otps (id, user_id, email, otp_hash, attempts, used, expires_at, created_at)

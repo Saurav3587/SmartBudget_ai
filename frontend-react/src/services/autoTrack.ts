@@ -5,6 +5,7 @@ export interface NativeAutoTrackStatus {
   isAndroid: boolean;
   enabled: boolean;
   hasToken: boolean;
+  tokenExpiresAtMs?: number;
   apiBaseUrl: string;
   notificationAccessGranted: boolean;
   postNotificationsGranted: boolean;
@@ -18,7 +19,12 @@ export interface AutoTxEventPayload {
 }
 
 interface KuberixAutoTrackPluginInterface {
-  syncConfig(options: { enabled: boolean; token: string; apiBaseUrl: string }): Promise<NativeAutoTrackStatus>;
+  syncConfig(options: {
+    enabled: boolean;
+    token: string;
+    apiBaseUrl: string;
+    expiresAtMs?: number;
+  }): Promise<NativeAutoTrackStatus>;
   clearConfig(): Promise<void>;
   getStatus(): Promise<NativeAutoTrackStatus>;
   openNotificationAccessSettings(): Promise<void>;
@@ -209,16 +215,29 @@ export function installApiBaseInterceptor(): void {
 export async function syncNativeAutoTrack(
   enabled: boolean,
   token: string,
-  serverUrlOverride?: string
+  serverUrlOverride?: string,
+  expiresAtMs?: number,
 ): Promise<NativeAutoTrackStatus | null> {
   if (!isAndroidNative()) return null;
-  if (!token) {
-    await clearNativeAutoTrack();
-    return null;
-  }
   const apiBaseUrl = getEffectiveApiOrigin(serverUrlOverride);
   if (!apiBaseUrl || !isAllowedCustomServerUrl(apiBaseUrl)) {
     // Never leave a token bound to an origin we no longer trust.
+    await clearNativeAutoTrack();
+    return null;
+  }
+  if (!token) {
+    if (!enabled) {
+      try {
+        return await KuberixAutoTrack.syncConfig({
+          enabled: false,
+          token: '',
+          apiBaseUrl,
+          expiresAtMs: 0,
+        });
+      } catch {
+        return null;
+      }
+    }
     await clearNativeAutoTrack();
     return null;
   }
@@ -227,6 +246,7 @@ export async function syncNativeAutoTrack(
       enabled,
       token,
       apiBaseUrl,
+      expiresAtMs: expiresAtMs ?? 0,
     });
   } catch {
     return null;

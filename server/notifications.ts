@@ -193,23 +193,95 @@ export function detectTxType(fullText: string): 'income' | 'expense' | null {
   return null;
 }
 
+const OTP_SIGNAL_RE =
+  /\b(?:otp|one[\s-]?time\s+password|verification\s+code|auth(?:entication)?\s+code|security\s+code|do\s+not\s+share|don'?t\s+share|never\s+share)\b|\bcode\s*(?:is|:|=|-)?\s*\d{3,8}\b|\b\d{3,8}\s+(?:is\s+(?:the\s+|your\s+)?)?(?:otp|verification\s+code|code)\b/i;
+
+export function hasOtpSignal(raw: string): boolean {
+  return OTP_SIGNAL_RE.test(raw || '');
+}
+
+/**
+ * Strip OTP/verification/passcode codes and "do not share" warnings before any
+ * counterparty or transaction description is constructed.
+ */
+export function stripOtpAndSecurityClauses(raw: string): string {
+  return (raw || '')
+    .replace(
+      /\b(?:otp|one[\s-]?time\s+password|verification\s+code|auth(?:entication)?\s+code|security\s+code|passcode|pin|cvv)\b(?:\s*(?:is|:|=|-|for|to|of))?[^.\n;]{0,60}/gi,
+      ' ',
+    )
+    .replace(
+      /\b\d{3,8}\s+(?:is\s+(?:the\s+|your\s+)?)?(?:otp|one[\s-]?time\s+password|verification\s+code|code|pin)\b[^.\n;]*/gi,
+      ' ',
+    )
+    .replace(/\b(?:code)\s*(?:is|:|=|-)?\s*\d{3,8}\b[^.\n;]*/gi, ' ')
+    .replace(/\b(?:do\s+not|don'?t|never)\s+share\b[^.\n;]*/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+const KNOWN_MERCHANT_BANK_NAMES: Array<[RegExp, string]> = [
+  [/\bhdfc\b/i, 'HDFC Bank'],
+  [/\bicici\b/i, 'ICICI Bank'],
+  [/\bsbi\b|state\s+bank/i, 'SBI'],
+  [/\baxis\b/i, 'Axis Bank'],
+  [/\bkotak\b/i, 'Kotak Bank'],
+  [/\bidfc\b/i, 'IDFC FIRST Bank'],
+  [/\bindusind\b/i, 'IndusInd Bank'],
+  [/\byes\s*bank\b/i, 'YES Bank'],
+  [/\bpnb\b/i, 'PNB'],
+  [/\bbank\s+of\s+baroda\b|\bbob\b/i, 'Bank of Baroda'],
+  [/\bcanara\b/i, 'Canara Bank'],
+  [/\bunion\s+bank\b/i, 'Union Bank'],
+  [/\bfederal\b/i, 'Federal Bank'],
+];
+
+function extractKnownBankLabel(text: string): string {
+  for (const [re, label] of KNOWN_MERCHANT_BANK_NAMES) {
+    if (re.test(text || '')) return label;
+  }
+  return '';
+}
+
+function looksLikeSentenceFragment(candidate: string): boolean {
+  const words = candidate.trim().split(/\s+/).filter(Boolean);
+  if (words.length > 3 || candidate.length > 36) return true;
+  return /\b(?:debited|credited|spent|paid|received|transaction|transfer|account|balance|share|anyone|requested|using|your)\b/i.test(
+    candidate,
+  );
+}
+
 function cleanEntity(raw: string): string {
-  let cleaned = (raw || '')
+  const stripped = stripOtpAndSecurityClauses(raw || '');
+  let cleaned = stripped
     .replace(/\s+/g, ' ')
     .replace(/^[\s.,:;\-|/\\()[\]{}]+|[\s.,:;\-|/\\()[\]{}]+$/g, '');
   cleaned = cleaned
-    .replace(/\b(?:on|via|using|through|from|ref|utr|upi|avl|bal|a\/c|acct|date)\b.*$/i, '')
+    .replace(
+      /\b(?:on|via|using|through|from|ref|utr|upi|avl|bal|a\/c|acct|date|otp|code|pin|cvv|passcode|verification|do|don'?t|never)\b.*$/i,
+      '',
+    )
     .replace(/^[\s.,:;-]+|[\s.,:;-]+$/g, '');
   if (cleaned.includes('@')) {
     cleaned = cleaned.split('@')[0].replace(/[._]/g, ' ').trim();
   }
-  if (!cleaned || /^\d+$/.test(cleaned) || cleaned.length < 2) return '';
+  if (!cleaned || /^\d+$/.test(cleaned) || cleaned.length < 2 || hasOtpSignal(cleaned)) return '';
   return cleaned.slice(0, 100);
 }
 
-export function extractCounterparty(title: string, rawText: string, txType: 'income' | 'expense'): string {
+export function extractCounterparty(
+  title: string,
+  rawText: string,
+  txType: 'income' | 'expense',
+  bankOrAppFallback = '',
+): string {
+  const sanitizedTitle = stripOtpAndSecurityClauses(title || '');
+  const sanitizedRaw = stripOtpAndSecurityClauses(rawText || '');
+  const smsHasOtp = hasOtpSignal(`${title} ${rawText}`);
   const combined =
-    title && !rawText.toLowerCase().includes(title.toLowerCase()) ? `${title}. ${rawText}` : rawText;
+    sanitizedTitle && !sanitizedRaw.toLowerCase().includes(sanitizedTitle.toLowerCase())
+      ? `${sanitizedTitle}. ${sanitizedRaw}`
+      : sanitizedRaw;
   const primary = combined.split(BALANCE_CLAUSE_RE)[0];
 
   const patterns =
@@ -229,22 +301,29 @@ export function extractCounterparty(title: string, rawText: string, txType: 'inc
           /\bUPI\/\d+\/([A-Za-z][A-Za-z0-9 .&_-]{2,50})/i,
         ];
 
+  const acceptCandidate = (rawCandidate: string): string => {
+    const candidate = cleanEntity(rawCandidate);
+    if (!candidate || GENERIC_COUNTERPARTIES.has(candidate.toLowerCase())) return '';
+    if (smsHasOtp && looksLikeSentenceFragment(candidate)) return '';
+    return candidate;
+  };
+
   for (const pat of patterns) {
     const m = primary.match(pat);
     if (m) {
-      const candidate = cleanEntity(m[1]);
-      if (candidate && !GENERIC_COUNTERPARTIES.has(candidate.toLowerCase())) {
-        return candidate;
-      }
+      const candidate = acceptCandidate(m[1]);
+      if (candidate) return candidate;
     }
   }
 
   const slashMatch = primary.match(/\bUPI(?:\/[A-Z0-9]+){1,3}\/([A-Za-z][A-Za-z0-9 .&_-]{2,45})/i);
   if (slashMatch) {
-    const candidate = cleanEntity(slashMatch[1]);
-    if (candidate && !GENERIC_COUNTERPARTIES.has(candidate.toLowerCase())) {
-      return candidate;
-    }
+    const candidate = acceptCandidate(slashMatch[1]);
+    if (candidate) return candidate;
+  }
+
+  if (smsHasOtp) {
+    return extractKnownBankLabel(`${title} ${rawText}`) || cleanEntity(bankOrAppFallback) || '';
   }
   return '';
 }
@@ -316,8 +395,9 @@ export function parseNotificationPayload(
     };
   }
 
-  const counterparty = extractCounterparty(title, rawText, txType);
-  const catInput = `${counterparty} ${fullText}`.trim();
+  const counterparty = extractCounterparty(title, rawText, txType, resolvedApp);
+  const safeCategoryText = stripOtpAndSecurityClauses(`${title} ${rawText}`);
+  const catInput = `${counterparty} ${safeCategoryText}`.trim();
   let category = categorizeNarration(catInput, txType);
   if (txType === 'income') {
     if (counterparty && category !== 'Salary' && category !== 'Gift' && counterparty.length > 1) {
@@ -345,9 +425,14 @@ export function parseNotificationPayload(
 
 export function redactSensitiveNotificationText(raw: string): string {
   return (raw || '')
-    // OTP / PIN / CVV codes in either order ("OTP is 123456", "123456 is your OTP")
-    .replace(/\b(otp|one[\s-]?time\s+password|verification\s+code|passcode|pin|cvv)\b([^0-9]{0,24})\d{4,8}\b/gi, '$1$2[redacted]')
-    .replace(/\b\d{4,8}\b(?=\s*(?:is\s+your\s+)?(?:otp|verification\s+code|one[\s-]?time\s+password))/gi, '[redacted]')
+    // OTP / PIN / CVV / code phrases in either order ("OTP is 123456", "code 1234", "123456 is your OTP")
+    .replace(
+      /\b(otp|one[\s-]?time\s+password|verification\s+code|auth(?:entication)?\s+code|security\s+code|passcode|pin|cvv)\b([^0-9]{0,24})\d{3,8}\b/gi,
+      '$1$2[redacted]',
+    )
+    .replace(/\b(code)\b(\s*(?:is|:|=|-)?\s*)\d{3,8}\b/gi, '$1$2[redacted]')
+    .replace(/\b\d{3,8}\b(?=\s*(?:is\s+(?:the\s+|your\s+)?)?(?:otp|verification\s+code|one[\s-]?time\s+password))/gi, '[redacted]')
+    .replace(/\b(?:do\s+not|don'?t|never)\s+share\b[^.\n;]{0,80}/gi, '[security warning redacted]')
     // Full card numbers, then masked card/account tails ("card XX1234", "a/c ending 1234")
     .replace(/\b(?:\d{4}[\s-]?){3}(\d{4})\b/g, '****-****-****-$1')
     .replace(
@@ -380,14 +465,106 @@ export function redactNotificationTitle(title: string): string | null {
   return cleaned ? cleaned.slice(0, 120) : null;
 }
 
+export function sanitizeStoredOtpText(raw: string | null | undefined, fallback = ''): string {
+  const text = (raw || '').trim();
+  if (!text) return fallback;
+  const cleaned = stripOtpAndSecurityClauses(redactSensitiveNotificationText(text))
+    .replace(/\[(?:redacted|security warning redacted)\]/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .replace(/^[\s.,:;\-|/\\]+|[\s.,:;\-|/\\]+$/g, '')
+    .trim();
+  if (!cleaned || hasOtpSignal(cleaned)) return fallback;
+  return cleaned;
+}
+
+/**
+ * One-time / repeatable scrubber for legacy stored rows in notifications,
+ * expenses, and incomes so previously saved OTPs/codes/"do not share" strings
+ * are permanently removed.
+ */
+export function scrubOtpLeaksInStore(db: InMemoryStore): {
+  notificationsUpdated: number;
+  expensesUpdated: number;
+  incomesUpdated: number;
+} {
+  let notificationsUpdated = 0;
+  let expensesUpdated = 0;
+  let incomesUpdated = 0;
+
+  for (const n of db.notifications) {
+    let changed = false;
+    const safeRaw =
+      n.status === 'ignored'
+        ? '[Redacted non-transaction alert]'
+        : redactSensitiveNotificationText(n.raw_text || '');
+    if (safeRaw !== n.raw_text) {
+      n.raw_text = safeRaw;
+      changed = true;
+    }
+    const safeTitle = n.title ? redactNotificationTitle(n.title) : null;
+    if (safeTitle !== n.title) {
+      n.title = safeTitle;
+      changed = true;
+    }
+    if (n.counterparty) {
+      const safeCp = sanitizeStoredOtpText(n.counterparty, n.app_name || 'Bank Alert').slice(0, 150);
+      if (safeCp !== n.counterparty) {
+        n.counterparty = safeCp;
+        changed = true;
+      }
+    }
+    if (n.category && (hasOtpSignal(n.category) || /\[(?:redacted|security warning redacted)\]/i.test(n.category))) {
+      const safeCat = sanitizeStoredOtpText(n.category, n.tx_type === 'income' ? 'Other' : 'other').slice(0, 100);
+      if (safeCat !== n.category) {
+        n.category = safeCat;
+        changed = true;
+      }
+    }
+    if (changed) notificationsUpdated += 1;
+  }
+
+  const autoSuffixRe = /(\s*\(via [^)]+\)(?:\s*\[Auto\])?)$/i;
+  for (const exp of db.expenses) {
+    const desc = exp.description || '';
+    if (!desc) continue;
+    if (hasOtpSignal(desc) || /\[(?:redacted|security warning redacted)\]/i.test(desc)) {
+      const suffixMatch = desc.match(autoSuffixRe);
+      const suffix = suffixMatch ? suffixMatch[1] : '';
+      const head = suffix ? desc.slice(0, desc.length - suffix.length) : desc;
+      const bankFallback = extractKnownBankLabel(head) || 'Payment Alert';
+      const safeHead = sanitizeStoredOtpText(head, bankFallback);
+      const safeDesc = `${safeHead || bankFallback}${suffix}`.trim().slice(0, 250);
+      if (safeDesc !== exp.description) {
+        exp.description = safeDesc;
+        expensesUpdated += 1;
+      }
+    }
+  }
+
+  for (const inc of db.incomes) {
+    let changed = false;
+    if (inc.source && (hasOtpSignal(inc.source) || /\[(?:redacted|security warning redacted)\]/i.test(inc.source))) {
+      inc.source = sanitizeStoredOtpText(inc.source, 'Other').slice(0, 100);
+      changed = true;
+    }
+    if (inc.note && (hasOtpSignal(inc.note) || /\[(?:redacted|security warning redacted)\]/i.test(inc.note))) {
+      inc.note = sanitizeStoredOtpText(inc.note, 'Auto-tracked payment').slice(0, 255);
+      changed = true;
+    }
+    if (changed) incomesUpdated += 1;
+  }
+
+  return { notificationsUpdated, expensesUpdated, incomesUpdated };
+}
+
 function enrichExistingTransaction(
   db: InMemoryStore,
   existingCapture: CapturedNotificationRecord,
   counterparty: string,
   appName: string,
 ): void {
-  const newCp = counterparty.trim();
-  const oldCp = (existingCapture.counterparty || '').trim();
+  const newCp = sanitizeStoredOtpText(counterparty).trim();
+  const oldCp = sanitizeStoredOtpText(existingCapture.counterparty || '').trim();
   if (!newCp || GENERIC_COUNTERPARTIES.has(newCp.toLowerCase())) return;
   if (oldCp && !GENERIC_COUNTERPARTIES.has(oldCp.toLowerCase()) && oldCp.length >= newCp.length) return;
 
@@ -616,7 +793,7 @@ export function processAndIngestNotification(
     Math.abs(amt - Math.round(amt)) < 0.01
       ? `₹${Math.round(amt).toLocaleString('en-IN')}`
       : `₹${amt.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
-  const cp = parsed.counterparty || parsed.app_name;
+  const cp = sanitizeStoredOtpText(parsed.counterparty, parsed.app_name) || parsed.app_name;
 
   if (dryRun) {
     return {

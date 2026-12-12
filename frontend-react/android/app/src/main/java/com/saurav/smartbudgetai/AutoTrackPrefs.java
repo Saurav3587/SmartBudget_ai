@@ -36,6 +36,7 @@ public final class AutoTrackPrefs {
     private static final String PREFS_NAME = "kuberix_autotrack_prefs";
     private static final String KEY_ENABLED = "enabled";
     private static final String KEY_TOKEN = "jwt_token";
+    private static final String KEY_TOKEN_EXPIRES_AT = "token_expires_at_ms";
     private static final String KEY_API_BASE = "api_base_url";
     private static final String DEFAULT_TRUSTED_HOST = "smartbudget-ai-c8sf.onrender.com";
     private static final String KEYSTORE_ALIAS = "kuberix_autotrack_token_key";
@@ -139,6 +140,10 @@ public final class AutoTrackPrefs {
     }
 
     public static void saveConfig(Context ctx, boolean enabled, String token, String apiBaseUrl) {
+        saveConfig(ctx, enabled, token, apiBaseUrl, 0L);
+    }
+
+    public static void saveConfig(Context ctx, boolean enabled, String token, String apiBaseUrl, long expiresAtMs) {
         SharedPreferences.Editor ed = prefs(ctx).edit();
         ed.putBoolean(KEY_ENABLED, enabled);
 
@@ -158,6 +163,7 @@ public final class AutoTrackPrefs {
                 // Untrusted origin: clear stored base AND any token bound to it.
                 ed.remove(KEY_API_BASE);
                 ed.remove(KEY_TOKEN);
+                ed.remove(KEY_TOKEN_EXPIRES_AT);
                 ed.apply();
                 return;
             }
@@ -167,12 +173,19 @@ public final class AutoTrackPrefs {
             String trimmed = token.trim();
             if (trimmed.isEmpty()) {
                 ed.remove(KEY_TOKEN);
+                ed.remove(KEY_TOKEN_EXPIRES_AT);
             } else {
                 String encrypted = encryptToken(trimmed);
                 if (encrypted != null) {
                     ed.putString(KEY_TOKEN, encrypted);
+                    if (expiresAtMs > 0L) {
+                        ed.putLong(KEY_TOKEN_EXPIRES_AT, expiresAtMs);
+                    } else {
+                        ed.remove(KEY_TOKEN_EXPIRES_AT);
+                    }
                 } else {
                     ed.remove(KEY_TOKEN); // never persist plaintext
+                    ed.remove(KEY_TOKEN_EXPIRES_AT);
                 }
             }
         }
@@ -180,7 +193,11 @@ public final class AutoTrackPrefs {
     }
 
     public static void clearToken(Context ctx) {
-        prefs(ctx).edit().remove(KEY_TOKEN).apply();
+        prefs(ctx).edit().remove(KEY_TOKEN).remove(KEY_TOKEN_EXPIRES_AT).apply();
+    }
+
+    public static long getTokenExpiresAtMs(Context ctx) {
+        return prefs(ctx).getLong(KEY_TOKEN_EXPIRES_AT, 0L);
     }
 
     public static boolean isEnabled(Context ctx) {
@@ -210,7 +227,7 @@ public final class AutoTrackPrefs {
         if (stored == null || stored.isEmpty()) return "";
         if (isTrustedApiBaseUrl(ctx, stored)) return stored;
         // Stored origin no longer trusted: clear it and its token.
-        prefs(ctx).edit().remove(KEY_API_BASE).remove(KEY_TOKEN).apply();
+        prefs(ctx).edit().remove(KEY_API_BASE).remove(KEY_TOKEN).remove(KEY_TOKEN_EXPIRES_AT).apply();
         return "";
     }
 }

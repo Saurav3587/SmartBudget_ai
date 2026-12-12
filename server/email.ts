@@ -33,6 +33,9 @@ async function sendBrevoEmail(
   if (!(apiKey && senderEmail)) {
     throw new Error('Email service is not configured.');
   }
+  if (process.env.NODE_ENV === 'test') {
+    return;
+  }
 
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 10_000);

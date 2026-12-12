@@ -34,6 +34,7 @@ import {
   fetchScopedAutoTrackToken,
   getAccessToken,
   getAutoTrackToken,
+  getAutoTrackTokenExpiresAtMs,
   onAccessTokenChange,
   refreshSession,
   setAccessToken,
@@ -43,6 +44,7 @@ import {
   clearAutoTrackPrefs,
   clearNativeAutoTrack,
   clearSavedServerUrl,
+  fetchNativeAutoTrackStatus,
   getAutoTrackEnabledPref,
   getSavedServerUrl,
   hasEnvApiBaseUrl,
@@ -306,45 +308,78 @@ export function App() {
     return () => setUnauthorizedHandler(null);
   }, [resetClientSession, showToast]);
 
-  const syncNativeWithScopedToken = useCallback(async () => {
-    if (!androidNative) return;
-    if (!getAutoTrackEnabledPref()) {
-      await syncNativeAutoTrack(false, '');
-      return;
-    }
-    const token = (await fetchScopedAutoTrackToken()) || getAccessToken();
-    if (token) {
-      await syncNativeAutoTrack(true, token);
-    }
-  }, [androidNative]);
+  const forceAutoTrackRotateRef = useRef(false);
+  const autoTrackSyncPromiseRef = useRef<Promise<void> | null>(null);
 
-  // Keep Android Auto-Track token in sync with EVERY rotation (refresh,
-  // password/contact change), and clear it on logout/session loss. We mint
-  // a scoped 30-day Auto-Track token so background ingestion does not stop
-  // after 60 minutes.
+  const syncNativeWithScopedToken = useCallback(
+    async (forceMint = false) => {
+      if (!androidNative) return;
+      if (!forceMint && autoTrackSyncPromiseRef.current) {
+        await autoTrackSyncPromiseRef.current;
+        return;
+      }
+      const run = (async () => {
+        if (!getAutoTrackEnabledPref()) {
+          await syncNativeAutoTrack(false, '');
+          return;
+        }
+        // Only mint a scoped Auto-Track token when first setting up, when forced
+        // after security rotation, or when <24h remain before expiry — never on
+        // routine 60-minute access-token refreshes.
+        const REFRESH_WITHIN_MS = 24 * 60 * 60 * 1000;
+        if (!forceMint) {
+          const memExp = getAutoTrackTokenExpiresAtMs();
+          if (getAutoTrackToken() && memExp && memExp - Date.now() > REFRESH_WITHIN_MS) {
+            return;
+          }
+          const nativeStatus = await fetchNativeAutoTrackStatus();
+          if (
+            nativeStatus?.hasToken &&
+            nativeStatus.enabled &&
+            typeof nativeStatus.tokenExpiresAtMs === 'number' &&
+            nativeStatus.tokenExpiresAtMs - Date.now() > REFRESH_WITHIN_MS
+          ) {
+            return;
+          }
+        }
+        const token = (await fetchScopedAutoTrackToken()) || getAccessToken();
+        if (token) {
+          await syncNativeAutoTrack(true, token, undefined, getAutoTrackTokenExpiresAtMs() ?? undefined);
+        }
+      })();
+      autoTrackSyncPromiseRef.current = run;
+      try {
+        await run;
+      } finally {
+        if (autoTrackSyncPromiseRef.current === run) {
+          autoTrackSyncPromiseRef.current = null;
+        }
+      }
+    },
+    [androidNative],
+  );
+
+  // Sync Android Auto-Track on login/security rotation, clear on logout/session loss.
   useEffect(() => {
     if (!androidNative) return;
     return onAccessTokenChange((token) => {
-      if (token) void syncNativeWithScopedToken();
+      const force = forceAutoTrackRotateRef.current;
+      forceAutoTrackRotateRef.current = false;
+      if (token) void syncNativeWithScopedToken(force);
       else void clearNativeAutoTrack();
     });
   }, [androidNative, syncNativeWithScopedToken]);
 
-  // On returning to the foreground (remember-me background resume), refresh
-  // the short-lived token so Auto-Track and the ledger are current again.
+  // On returning to the foreground, refresh the short-lived web session token.
   useEffect(() => {
     if (!currentUserId) return;
     const onVisible = () => {
       if (document.visibilityState !== 'visible') return;
-      void refreshSession().then((refreshed) => {
-        if (refreshed?.access_token && androidNative) {
-          void syncNativeWithScopedToken();
-        }
-      });
+      void refreshSession();
     };
     document.addEventListener('visibilitychange', onVisible);
     return () => document.removeEventListener('visibilitychange', onVisible);
-  }, [currentUserId, androidNative, syncNativeWithScopedToken]);
+  }, [currentUserId]);
 
   // Online/offline + SW update listeners (#25)
   useEffect(() => {
@@ -1881,14 +1916,14 @@ export function App() {
               profilePhoto={profilePhoto}
               onUserUpdated={(nextUser, rotatedToken) => {
                 if (rotatedToken) {
+                  forceAutoTrackRotateRef.current = true;
                   setAccessToken(rotatedToken);
-                  if (androidNative) void syncNativeWithScopedToken();
                 }
                 setUser(nextUser);
               }}
               onTokenRotated={(rotatedToken) => {
+                forceAutoTrackRotateRef.current = true;
                 setAccessToken(rotatedToken);
-                if (androidNative) void syncNativeWithScopedToken();
               }}
               onPhotoUpdated={(photo) => {
                 setProfilePhotoState({ userId: user.user_id, photo });

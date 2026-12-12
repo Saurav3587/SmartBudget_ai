@@ -19,6 +19,7 @@ const IDEMPOTENT_POST_PATHS = [
 
 let accessToken: string | null = null;
 let autoTrackToken: string | null = null;
+let autoTrackTokenExpiresAtMs: number | null = null;
 const HEAVY_UPLOAD_PATHS = ['/api/imports/scan-receipt', '/api/imports/parse-statement'];
 export const DEFAULT_TIMEOUT_MS = 20_000;
 export const HEAVY_TIMEOUT_MS = 35_000;
@@ -76,21 +77,46 @@ export function getAutoTrackToken(): string | null {
   return autoTrackToken;
 }
 
-export function setAutoTrackToken(token: string | null): void {
+export function getAutoTrackTokenExpiresAtMs(): number | null {
+  return autoTrackTokenExpiresAtMs;
+}
+
+export function setAutoTrackToken(token: string | null, expiresAt?: string | number | null): void {
   const next = token && token.trim() ? token.trim() : null;
   autoTrackToken = next;
+  if (!next) {
+    autoTrackTokenExpiresAtMs = null;
+    return;
+  }
+  if (typeof expiresAt === 'number' && Number.isFinite(expiresAt) && expiresAt > 0) {
+    autoTrackTokenExpiresAtMs = expiresAt;
+  } else if (typeof expiresAt === 'string' && expiresAt) {
+    const parsed = Date.parse(expiresAt);
+    autoTrackTokenExpiresAtMs = Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+  } else {
+    autoTrackTokenExpiresAtMs = null;
+  }
+}
+
+export function clearAutoTrackToken(): void {
+  autoTrackToken = null;
+  autoTrackTokenExpiresAtMs = null;
 }
 
 export function setAccessToken(token: string | null): void {
   const next = token && token.trim() ? token.trim() : null;
   if (next === accessToken) return;
   accessToken = next;
-  if (!next) autoTrackToken = null;
+  if (!next) {
+    autoTrackToken = null;
+    autoTrackTokenExpiresAtMs = null;
+  }
   notifyTokenListeners();
 }
 
 export function clearAccessToken(): void {
   autoTrackToken = null;
+  autoTrackTokenExpiresAtMs = null;
   setAccessToken(null);
 }
 
@@ -111,9 +137,12 @@ export async function fetchScopedAutoTrackToken(): Promise<string | null> {
       return accessToken;
     }
     if (!res.ok) return null;
-    const data = (await res.json().catch(() => null)) as { autotrack_token?: string } | null;
+    const data = (await res.json().catch(() => null)) as {
+      autotrack_token?: string;
+      expires_at?: string;
+    } | null;
     const scoped = data?.autotrack_token?.trim() || null;
-    if (scoped) setAutoTrackToken(scoped);
+    if (scoped) setAutoTrackToken(scoped, data?.expires_at);
     return scoped;
   } catch {
     return null;

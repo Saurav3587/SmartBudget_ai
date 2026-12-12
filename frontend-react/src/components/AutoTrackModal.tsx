@@ -1,7 +1,14 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { Bell, Eye, EyeOff, RefreshCw, Shield, Smartphone, Trash2 } from 'lucide-react';
 import { ModalDialog } from './ModalDialog';
-import { authFetch, fetchScopedAutoTrackToken, getAccessToken, getAutoTrackToken } from '../services/authSession';
+import {
+  authFetch,
+  clearAutoTrackToken,
+  fetchScopedAutoTrackToken,
+  getAccessToken,
+  getAutoTrackToken,
+  getAutoTrackTokenExpiresAtMs,
+} from '../services/authSession';
 import {
   clearNativeAutoTrack,
   clearSavedServerUrl,
@@ -177,17 +184,16 @@ export const AutoTrackModal: React.FC<AutoTrackModalProps> = ({
     if (androidNative) {
       if (next) {
         const token = (await fetchScopedAutoTrackToken()) || getAccessToken() || '';
-        const updated = await syncNativeAutoTrack(true, token);
+        const updated = await syncNativeAutoTrack(true, token, undefined, getAutoTrackTokenExpiresAtMs() ?? undefined);
         if (updated) setNativeStatus(updated);
       } else {
         const atToken = getAutoTrackToken();
-        if (atToken) {
-          void authFetch('/api/auth/autotrack-token', {
-            method: 'DELETE',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ autotrack_token: atToken }),
-          }).catch(() => {});
-        }
+        clearAutoTrackToken();
+        await authFetch('/api/auth/autotrack-token', {
+          method: 'DELETE',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(atToken ? { autotrack_token: atToken } : {}),
+        }).catch(() => {});
         const updated = await syncNativeAutoTrack(false, '');
         if (updated) setNativeStatus(updated);
       }
@@ -298,7 +304,12 @@ export const AutoTrackModal: React.FC<AutoTrackModalProps> = ({
     setServerUrlInput(saved);
     if (androidNative) {
       const token = enabled ? (await fetchScopedAutoTrackToken()) || getAccessToken() || '' : '';
-      const st = await syncNativeAutoTrack(enabled, token, saved);
+      const st = await syncNativeAutoTrack(
+        enabled,
+        token,
+        saved,
+        enabled ? (getAutoTrackTokenExpiresAtMs() ?? undefined) : undefined,
+      );
       if (st) setNativeStatus(st);
     }
     onShowToast('Trusted server URL updated');

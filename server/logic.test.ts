@@ -25,6 +25,7 @@ import {
   parseNotificationPayload,
   processAndIngestNotification,
   redactSensitiveNotificationText,
+  scrubOtpLeaksInStore,
 } from './notifications.ts';
 import { generateFallbackFinancialAdvice } from './advisor.ts';
 import { InMemoryStore, store } from './store.ts';
@@ -362,15 +363,6 @@ test('express server enforces hardened auth, HttpOnly refresh cookies, OTP race 
     assert.equal(addExp2.headers.get('x-idempotent-replay'), 'true');
     assert.equal(((await addExp2.json()) as { id: number }).id, exp1Body.id);
 
-    // Full-history CSV export escapes spreadsheet formulas (#28)
-    const csvRes = await fetch(`${base}/api/transactions/export.csv`, {
-      headers: { Authorization: `Bearer ${token}` },
-    });
-    assert.equal(csvRes.status, 200);
-    const csvText = await csvRes.text();
-    assert.match(csvText, /'=SUM\(A1:A2\) Lunch/);
-    assert.match(csvText, /2026-03-14/);
-
     // Server-synced budgets preserve 0 and null + custom categories (#19, #20)
     const putBudget = await fetch(`${base}/api/budgets`, {
       method: 'PUT',
@@ -424,6 +416,16 @@ test('express server enforces hardened auth, HttpOnly refresh cookies, OTP race 
     });
     assert.equal(confirmVerify.status, 200);
     assert.equal(((await confirmVerify.json()) as { user: { email_verified: boolean } }).user.email_verified, true);
+
+    // Full-history CSV export after email verification escapes spreadsheet formulas and sets no-store (#28)
+    const csvRes = await fetch(`${base}/api/transactions/export.csv`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    assert.equal(csvRes.status, 200);
+    assert.equal(csvRes.headers.get('cache-control'), 'no-store');
+    const csvText = await csvRes.text();
+    assert.match(csvText, /'=SUM\(A1:A2\) Lunch/);
+    assert.match(csvText, /2026-03-14/);
 
     // Parallel OTP password-reset race protection (#9) — only ONE of two concurrent requests may succeed!
     const raceUser = await fetch(`${base}/api/auth/register`, {
@@ -734,6 +736,218 @@ test('scoped Auto-Track token is restricted to ingest, survives 60m access expir
     const parsedShort = verifyAutoTrackToken(shortAt.token);
     assert.ok(parsedShort && parsedShort.rm === false);
   } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test('CSV export gate matches email verification + no-store, single active Auto-Track JTI replaces/revokes, and OTP counterparty leaks are stripped/scrubbed', async () => {
+  process.env.KUBERIX_PERSIST = '0';
+  store.reset();
+  const prevBrevoKey = process.env.BREVO_API_KEY;
+  const prevBrevoSender = process.env.BREVO_SENDER_EMAIL;
+  process.env.BREVO_API_KEY = 'test-key-present';
+  process.env.BREVO_SENDER_EMAIL = 'noreply@example.com';
+
+  const app = await createConfiguredApp({ skipFrontend: true });
+  const server = app.listen(0, '127.0.0.1');
+  await new Promise<void>((resolve) => server.once('listening', () => resolve()));
+  try {
+    const addr = server.address() as AddressInfo;
+    const base = `http://127.0.0.1:${addr.port}`;
+
+    const regRes = await fetch(`${base}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Security Gate User',
+        email: 'gate.test@example.com',
+        phone: '+919822334455',
+        password: 'Kuberix@2026!',
+        remember_me: true,
+      }),
+    });
+    assert.equal(regRes.status, 201);
+    const { access_token: token, user } = (await regRes.json()) as {
+      access_token: string;
+      user: { user_id: string };
+    };
+
+    // 1. Unverified user must be blocked 403 on CSV export just like JSON export/delete
+    const csvBlocked = await fetch(`${base}/api/transactions/export.csv`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    assert.equal(csvBlocked.status, 403);
+    const blockedBody = (await csvBlocked.json()) as { code?: string };
+    assert.equal(blockedBody.code, 'email_unverified');
+
+    const jsonBlocked = await fetch(`${base}/api/auth/export`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    assert.equal(jsonBlocked.status, 403);
+
+    // Mark user verified, verify CSV export succeeds with Cache-Control: no-store
+    const stored = store.users.find((u) => u.user_id === user.user_id)!;
+    stored.email_verified = true;
+
+    const csvOk = await fetch(`${base}/api/transactions/export.csv`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    assert.equal(csvOk.status, 200);
+    assert.equal(csvOk.headers.get('cache-control'), 'no-store');
+
+    const jsonOk = await fetch(`${base}/api/auth/export`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    assert.equal(jsonOk.status, 200);
+    assert.equal(jsonOk.headers.get('cache-control'), 'no-store');
+
+    // 2. Single active Auto-Track JTI: minting B immediately invalidates A; DELETE / logout clears active record
+    const mintA = await fetch(`${base}/api/auth/autotrack-token`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    assert.equal(mintA.status, 200);
+    const tokenA = ((await mintA.json()) as { autotrack_token: string }).autotrack_token;
+
+    const mintB = await fetch(`${base}/api/auth/autotrack-token`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    assert.equal(mintB.status, 200);
+    const tokenB = ((await mintB.json()) as { autotrack_token: string }).autotrack_token;
+
+    // Old token A must be rejected immediately with 401
+    const useA = await fetch(`${base}/api/notifications/ingest`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tokenA}` },
+      body: JSON.stringify({ app_name: 'GPay', text: 'Rs. 120 paid to Tea Stall', timestamp_ms: Date.now() }),
+    });
+    assert.equal(useA.status, 401);
+
+    // Token B works cleanly and safely strips OTP patterns from counterparty & description
+    const useB = await fetch(`${base}/api/notifications/ingest`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tokenB}` },
+      body: JSON.stringify({
+        package_name: 'com.google.android.apps.messaging',
+        app_name: 'Messages',
+        title: 'HDFC Bank Alert',
+        text: 'Rs. 640.00 paid to Swiggy OTP is 849201, code 1234. Do not share with anyone.',
+        timestamp_ms: Date.now(),
+      }),
+    });
+    assert.equal(useB.status, 200);
+    const useBJson = (await useB.json()) as {
+      status: string;
+      transaction: { description: string };
+    };
+    assert.equal(useBJson.status, 'created');
+    assert.ok(!useBJson.transaction.description.includes('849201'));
+    assert.ok(!useBJson.transaction.description.includes('1234'));
+    assert.ok(!/otp|do not share|code/i.test(useBJson.transaction.description));
+
+    // SMS with OTP and no clean merchant falls back to bank/app label only (never SMS text)
+    const fallbackOtpSms = await fetch(`${base}/api/notifications/ingest`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tokenB}` },
+      body: JSON.stringify({
+        package_name: 'com.google.android.apps.messaging',
+        app_name: 'Messages',
+        title: 'Bank SMS',
+        text: 'INR 350.00 debited from HDFC Bank A/c XX4021 for OTP is 998877 verification code 4455 do not share.',
+        timestamp_ms: Date.now(),
+      }),
+    });
+    assert.equal(fallbackOtpSms.status, 200);
+    const fallbackJson = (await fallbackOtpSms.json()) as { transaction: { description: string } };
+    assert.ok(!fallbackJson.transaction.description.includes('998877'));
+    assert.ok(!fallbackJson.transaction.description.includes('4455'));
+    assert.ok(!/otp|do not share/i.test(fallbackJson.transaction.description));
+
+    // Even include_raw=1 returns redacted raw_text cleanly (never raw OTPs)
+    const logsRawRes = await fetch(`${base}/api/notifications/logs?include_raw=1`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    assert.equal(logsRawRes.status, 200);
+    const logsBody = (await logsRawRes.json()) as {
+      logs: Array<{ raw_text: string; counterparty: string | null }>;
+    };
+    for (const row of logsBody.logs) {
+      assert.ok(!row.raw_text.includes('849201'));
+      assert.ok(!row.raw_text.includes('998877'));
+      assert.ok(!/do\s+not\s+share/i.test(row.raw_text));
+      assert.ok(!/\b(849201|998877|1234|4455)\b/.test(row.counterparty || ''));
+    }
+
+    // Legacy store scrubber clears historical leaks across notifications, expenses, and incomes
+    store.expenses.push({
+      id: store.nextId('expense'),
+      user_id: user.user_id,
+      amount: 250,
+      category: 'other',
+      description: 'Swiggy OTP is 556677 code 9876 Do not share (via Messages) [Auto]',
+      created_at: new Date().toISOString(),
+    });
+    store.notifications.push({
+      id: store.nextId('notification'),
+      user_id: user.user_id,
+      package_name: 'com.android.mms',
+      app_name: 'Messages',
+      source_kind: 'sms',
+      title: 'OTP is 556677',
+      raw_text: 'Rs. 250 paid to Swiggy OTP is 556677 code 9876 do not share with anyone',
+      fingerprint: 'legacy-fp',
+      utr_ref: null,
+      tx_type: 'expense',
+      amount: 250,
+      category: 'other',
+      counterparty: 'Swiggy OTP is 556677 Do not share',
+      status: 'created',
+      dedup_reason: null,
+      linked_tx_id: null,
+      linked_capture_id: null,
+      received_at: new Date().toISOString(),
+    });
+    const scrubbed = scrubOtpLeaksInStore(store);
+    assert.ok(scrubbed.expensesUpdated >= 1 && scrubbed.notificationsUpdated >= 1);
+    const cleanExp = store.expenses.find((e) => e.amount === 250)!;
+    assert.ok(!cleanExp.description!.includes('556677') && !/otp|do not share|9876/i.test(cleanExp.description!));
+
+    // Disable via DELETE revokes active token B immediately
+    const delAt = await fetch(`${base}/api/auth/autotrack-token`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    assert.equal(delAt.status, 200);
+    const useBAfterDel = await fetch(`${base}/api/notifications/ingest`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tokenB}` },
+      body: JSON.stringify({ app_name: 'GPay', text: 'Rs. 90 paid to Cafe', timestamp_ms: Date.now() }),
+    });
+    assert.equal(useBAfterDel.status, 401);
+
+    // Mint C then logout WITHOUT sending C in logout body -> active record cleared, C fails 401!
+    const mintC = await fetch(`${base}/api/auth/autotrack-token`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    const tokenC = ((await mintC.json()) as { autotrack_token: string }).autotrack_token;
+    const logoutWithoutBody = await fetch(`${base}/api/auth/logout`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    assert.equal(logoutWithoutBody.status, 200);
+    const useCAfterLogout = await fetch(`${base}/api/notifications/ingest`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tokenC}` },
+      body: JSON.stringify({ app_name: 'GPay', text: 'Rs. 90 paid to Cafe', timestamp_ms: Date.now() }),
+    });
+    assert.equal(useCAfterLogout.status, 401);
+  } finally {
+    if (prevBrevoKey === undefined) delete process.env.BREVO_API_KEY;
+    else process.env.BREVO_API_KEY = prevBrevoKey;
+    if (prevBrevoSender === undefined) delete process.env.BREVO_SENDER_EMAIL;
+    else process.env.BREVO_SENDER_EMAIL = prevBrevoSender;
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 });
