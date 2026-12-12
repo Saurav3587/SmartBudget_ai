@@ -177,6 +177,7 @@ export function App() {
   // Toast with optional Undo action (#21)
   const [toast, setToast] = useState<ToastState | null>(null);
   const toastTimerRef = useRef<number | null>(null);
+  const toastRef = useRef<ToastState | null>(null);
 
   // Ledger state
   const [summary, setSummary] = useState<DashboardSummary>({
@@ -238,18 +239,37 @@ export function App() {
 
   const monthOptions = useMemo(() => buildMonthOptions(), []);
 
-  const showToast = useCallback((message: string, undoTx?: Transaction | null, undoToken?: string | null) => {
+  const scheduleToastDismiss = useCallback((ms: number) => {
     if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
-    setToast({
+    toastTimerRef.current = window.setTimeout(() => {
+      toastRef.current = null;
+      setToast(null);
+      toastTimerRef.current = null;
+    }, ms);
+  }, []);
+
+  const showToast = useCallback((message: string, undoTx?: Transaction | null, undoToken?: string | null) => {
+    // Never let a plain toast overwrite a pending Undo — the restore
+    // opportunity (and its server token) would be lost.
+    if (toastRef.current?.undoTx && !undoTx) return;
+    const next: ToastState = {
       message,
       undoTx: undoTx ?? null,
       undoToken: undoToken ?? null,
       undoIdempotencyKey: undoTx ? createIdempotencyKey() : undefined,
-    });
-    toastTimerRef.current = window.setTimeout(() => {
-      setToast(null);
-      toastTimerRef.current = null;
-    }, undoTx ? 6500 : 3500);
+    };
+    toastRef.current = next;
+    setToast(next);
+    // Undo stays available well beyond a glance (server token lasts 10 min);
+    // hover/focus pauses the countdown below.
+    scheduleToastDismiss(undoTx ? 30000 : 3500);
+  }, [scheduleToastDismiss]);
+
+  const dismissToast = useCallback(() => {
+    if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = null;
+    toastRef.current = null;
+    setToast(null);
   }, []);
 
   const resetClientSession = useCallback(() => {
@@ -268,6 +288,7 @@ export function App() {
     setTxFilter('all');
     setActivityTx(null);
     setConfirmDeleteTxId(null);
+    toastRef.current = null;
     setToast(null);
     setSelectedMonth(currentMonthKey());
     setAuthError('');
@@ -1739,9 +1760,9 @@ export function App() {
                       {transactions.slice(0, 8).map((tx) => (
                         <div key={`${tx.type}-${tx.id}`} className="tx-row">
                           <div className="tx-row-main">
-                            <strong>{tx.title}</strong>
+                            <strong>{isBalanceHidden ? maskAmountsInText(tx.title) : tx.title}</strong>
                             <span>
-                              {tx.description} · {formatDate(tx.created_at)}
+                              {isBalanceHidden ? maskAmountsInText(tx.description) : tx.description} · {formatDate(tx.created_at)}
                             </span>
                           </div>
                           <div className="tx-row-right">
@@ -1821,6 +1842,10 @@ export function App() {
                 disabled={exportingCsv}
                 onClick={async () => {
                   if (exportingCsv) return;
+                  if (isBalanceHidden) {
+                    showToast('Show balances before exporting — a hidden export would have blank amounts');
+                    return;
+                  }
                   setExportingCsv(true);
                   const res = await downloadTransactionsCsv(
                     selectedMonth === 'all' ? null : selectedMonth,
@@ -1884,7 +1909,7 @@ export function App() {
                     return (
                       <div key={key} className="tx-row">
                         <div className="tx-row-main">
-                          <strong>{tx.title}</strong>
+                          <strong>{isBalanceHidden ? maskAmountsInText(tx.title) : tx.title}</strong>
                           <span>
                             {isBalanceHidden ? maskAmountsInText(tx.description) : tx.description} ·{' '}
                             {formatDate(tx.created_at)}
@@ -1998,6 +2023,7 @@ export function App() {
         {activeTab === 'profile' && (
           <Suspense fallback={<div className="lazy-loading-card">Loading profile…</div>}>
             <ProfileView
+              isBalanceHidden={isBalanceHidden}
               user={user}
               profilePhoto={profilePhoto}
               onUserUpdated={(nextUser, rotatedToken) => {
@@ -2353,7 +2379,19 @@ export function App() {
 
       {/* Toast Dock with Undo Support (#21, #23) */}
       {toast && (
-        <div className="toast-dock" aria-live="polite">
+        <div
+          className="toast-dock"
+          role="status"
+          aria-live="polite"
+          onMouseEnter={() => {
+            if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
+          }}
+          onMouseLeave={() => scheduleToastDismiss(toast.undoTx ? 15000 : 3500)}
+          onFocus={() => {
+            if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
+          }}
+          onBlur={() => scheduleToastDismiss(toast.undoTx ? 15000 : 3500)}
+        >
           <div className="toast-msg">
             <span>{toast.message}</span>
             {toast.undoTx && (
@@ -2361,11 +2399,20 @@ export function App() {
                 type="button"
                 className="toast-undo-btn"
                 disabled={undoing}
+                autoFocus
                 onClick={() => void handleUndoDelete()}
               >
                 {undoing ? 'Restoring…' : 'Undo'}
               </button>
             )}
+            <button
+              type="button"
+              className="toast-undo-btn"
+              aria-label="Dismiss notification"
+              onClick={dismissToast}
+            >
+              ×
+            </button>
           </div>
         </div>
       )}

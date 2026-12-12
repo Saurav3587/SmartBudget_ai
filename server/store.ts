@@ -733,57 +733,114 @@ const TABLE_V2_SPECS: ReadonlyArray<{
   },
 ];
 
-async function migrateTablesToV2(pool: Pool): Promise<void> {
-  await pool.query(
-    `CREATE TABLE IF NOT EXISTS schema_migrations (version INT PRIMARY KEY, applied_at DATETIME DEFAULT CURRENT_TIMESTAMP)`,
-  );
-  const [mig] = await pool.query<RowDataPacket[]>('SELECT version FROM schema_migrations WHERE version = 2');
-  if (Array.isArray(mig) && mig.length > 0) return;
+export const TIDB_MIGRATION_LOCK_NAME = 'kuberix_schema_migration_v2';
 
+type MigrationLockConnection = {
+  query: (sql: string, params?: unknown[]) => Promise<unknown>;
+};
+
+/**
+ * Serialize schema migration across instances/deploy overlap with a MySQL
+ * advisory lock held on one dedicated connection. GET_LOCK returns 1 when
+ * acquired, 0 on timeout and NULL on error; anything but 1 is fatal so two
+ * migrators can never race shadow-table swaps.
+ */
+export async function withTiDbMigrationLock<T>(
+  conn: MigrationLockConnection,
+  fn: () => Promise<T>,
+  timeoutSeconds = 60,
+): Promise<T> {
+  const result = (await conn.query('SELECT GET_LOCK(?, ?) AS acquired', [
+    TIDB_MIGRATION_LOCK_NAME,
+    timeoutSeconds,
+  ])) as [Array<{ acquired?: unknown }>, unknown] | Array<{ acquired?: unknown }>;
+  const rows = (Array.isArray(result) && Array.isArray(result[0]) ? result[0] : result) as Array<{
+    acquired?: unknown;
+  }>;
+  if (Number(rows?.[0]?.acquired) !== 1) {
+    throw new Error('Could not acquire TiDB schema migration lock; another instance may be migrating');
+  }
+  try {
+    return await fn();
+  } finally {
+    await conn.query('SELECT RELEASE_LOCK(?)', [TIDB_MIGRATION_LOCK_NAME]).catch(() => {});
+  }
+}
+
+async function migrateTablesToV2(pool: Pool): Promise<void> {
   const migConn = await pool.getConnection();
   try {
-    await migConn.query('SET FOREIGN_KEY_CHECKS = 0');
-    for (const spec of TABLE_V2_SPECS) {
-      const [idCols] = await migConn.query<RowDataPacket[]>(`SHOW COLUMNS FROM \`${spec.table}\` LIKE 'id'`);
-      const idType = String(idCols[0]?.Type || '').toLowerCase();
-      if (idType.startsWith('varchar(64)')) {
-        continue;
-      }
-
-      const shadowTable = `${spec.table}_v2_mig`;
-      const backupTable = `${spec.table}_v2_old`;
-      await migConn.query(`DROP TABLE IF EXISTS \`${shadowTable}\`, \`${backupTable}\``);
-      const shadowDdl = spec.ddl.replace(
-        new RegExp(`CREATE TABLE IF NOT EXISTS ${spec.table}\\b`),
-        `CREATE TABLE \`${shadowTable}\``,
+    await withTiDbMigrationLock(migConn as unknown as MigrationLockConnection, async () => {
+      // Re-check inside the lock: a concurrent instance may have finished
+      // the migration while this one waited to acquire it.
+      await migConn.query(
+        `CREATE TABLE IF NOT EXISTS schema_migrations (version INT PRIMARY KEY, applied_at DATETIME DEFAULT CURRENT_TIMESTAMP)`,
       );
-      await migConn.query(shadowDdl);
+      const [mig] = await migConn.query<RowDataPacket[]>('SELECT version FROM schema_migrations WHERE version = 2');
+      if (Array.isArray(mig) && mig.length > 0) return;
 
-      const colList = spec.columns.map((c) => `\`${c}\``).join(', ');
-      const selectExprs = spec.columns
-        .map((c) => {
-          if (c === 'id') return 'CAST(`id` AS CHAR(64))';
-          if (c === 'linked_tx_id' || c === 'linked_capture_id') {
-            return `CASE WHEN \`${c}\` IS NULL THEN NULL ELSE CAST(\`${c}\` AS CHAR(64)) END`;
+      await migConn.query('SET FOREIGN_KEY_CHECKS = 0');
+      try {
+        for (const spec of TABLE_V2_SPECS) {
+          const [idCols] = await migConn.query<RowDataPacket[]>(`SHOW COLUMNS FROM \`${spec.table}\` LIKE 'id'`);
+          const idType = String(idCols[0]?.Type || '').toLowerCase();
+          if (idType.startsWith('varchar(64)')) {
+            continue;
           }
-          return `\`${c}\``;
-        })
-        .join(', ');
 
-      await migConn.query(`INSERT INTO \`${shadowTable}\` (${colList}) SELECT ${selectExprs} FROM \`${spec.table}\``);
-      await migConn.query(`RENAME TABLE \`${spec.table}\` TO \`${backupTable}\`, \`${shadowTable}\` TO \`${spec.table}\``);
-      await migConn.query(`DROP TABLE \`${backupTable}\``);
-    }
+          const shadowTable = `${spec.table}_v2_mig`;
+          const backupTable = `${spec.table}_v2_old`;
+          // Only the shadow table is disposable. A retained _v2_old backup
+          // from an earlier attempt is preserved under a timestamped name
+          // instead of being dropped, so rollback data is never destroyed
+          // by a retry.
+          await migConn.query(`DROP TABLE IF EXISTS \`${shadowTable}\``);
+          const [existingBackup] = await migConn.query<RowDataPacket[]>(
+            'SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?',
+            [backupTable],
+          );
+          if (Array.isArray(existingBackup) && existingBackup.length > 0) {
+            const retained = `${backupTable}_${Math.floor(Date.now() / 1000)}`.slice(0, 64);
+            await migConn.query(`RENAME TABLE \`${backupTable}\` TO \`${retained}\``);
+            console.log(`[store] Retained earlier migration backup as ${retained}`);
+          }
+          const shadowDdl = spec.ddl.replace(
+            new RegExp(`CREATE TABLE IF NOT EXISTS ${spec.table}\\b`),
+            `CREATE TABLE \`${shadowTable}\``,
+          );
+          await migConn.query(shadowDdl);
 
-    await migConn.query('ALTER TABLE captured_notifications MODIFY linked_tx_id VARCHAR(64) NULL, MODIFY linked_capture_id VARCHAR(64) NULL');
-    await migConn.query('ALTER TABLE incomes MODIFY amount DECIMAL(19,2) NOT NULL');
-    await migConn.query('ALTER TABLE expenses MODIFY amount DECIMAL(19,2) NOT NULL');
-    await migConn.query('ALTER TABLE holdings MODIFY quantity DECIMAL(19,8) NOT NULL, MODIFY average_buy_price DECIMAL(19,2) NOT NULL');
-    await migConn.query('ALTER TABLE captured_notifications MODIFY amount DECIMAL(19,2) NULL');
-    await migConn.query('ALTER TABLE user_budgets MODIFY overall_limit DECIMAL(19,2) NULL');
-    await migConn.query('INSERT INTO schema_migrations (version) VALUES (2)');
+          const colList = spec.columns.map((c) => `\`${c}\``).join(', ');
+          const selectExprs = spec.columns
+            .map((c) => {
+              if (c === 'id') return 'CAST(`id` AS CHAR(64))';
+              if (c === 'linked_tx_id' || c === 'linked_capture_id') {
+                return `CASE WHEN \`${c}\` IS NULL THEN NULL ELSE CAST(\`${c}\` AS CHAR(64)) END`;
+              }
+              return `\`${c}\``;
+            })
+            .join(', ');
+
+          await migConn.query(`INSERT INTO \`${shadowTable}\` (${colList}) SELECT ${selectExprs} FROM \`${spec.table}\``);
+          await migConn.query(`RENAME TABLE \`${spec.table}\` TO \`${backupTable}\`, \`${shadowTable}\` TO \`${spec.table}\``);
+          // Backup table is intentionally retained (not dropped in the same
+          // run) so a bad migration can be rolled back manually. Drop
+          // *_v2_old tables only after verifying production data.
+          console.log(`[store] Migration backup retained as ${backupTable}`);
+        }
+
+        await migConn.query('ALTER TABLE captured_notifications MODIFY linked_tx_id VARCHAR(64) NULL, MODIFY linked_capture_id VARCHAR(64) NULL');
+        await migConn.query('ALTER TABLE incomes MODIFY amount DECIMAL(19,2) NOT NULL');
+        await migConn.query('ALTER TABLE expenses MODIFY amount DECIMAL(19,2) NOT NULL');
+        await migConn.query('ALTER TABLE holdings MODIFY quantity DECIMAL(19,8) NOT NULL, MODIFY average_buy_price DECIMAL(19,2) NOT NULL');
+        await migConn.query('ALTER TABLE captured_notifications MODIFY amount DECIMAL(19,2) NULL');
+        await migConn.query('ALTER TABLE user_budgets MODIFY overall_limit DECIMAL(19,2) NULL');
+        await migConn.query('INSERT INTO schema_migrations (version) VALUES (2)');
+      } finally {
+        await migConn.query('SET FOREIGN_KEY_CHECKS = 1').catch(() => {});
+      }
+    });
   } finally {
-    await migConn.query('SET FOREIGN_KEY_CHECKS = 1').catch(() => {});
     migConn.release();
   }
 }

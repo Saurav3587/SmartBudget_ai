@@ -32,7 +32,8 @@ import {
   scrubOtpLeaksInStore,
 } from './notifications.ts';
 import { generateFallbackFinancialAdvice, queryGeminiAdvisor } from './advisor.ts';
-import { InMemoryStore, store } from './store.ts';
+import { InMemoryStore, store, withTiDbMigrationLock } from './store.ts';
+import { maskFreeTextAmounts } from './routes.ts';
 import { createConfiguredApp, isAllowedOriginBySuffix } from '../server.ts';
 
 test('password complexity validation enforces 8-64 chars with letters, digits, and symbols', () => {
@@ -1097,16 +1098,12 @@ test('CSV export gate matches email verification + no-store, single active Auto-
     };
     assert.ok(!budgetGetAfter.custom_categories.includes('#hash-cat'));
 
-    // Hidden JSON export masks ledger amounts and budgets
-    const maskedExport = (await (
-      await fetch(`${base}/api/auth/export?hide_balances=1`, { headers: { Authorization: `Bearer ${token}` } })
-    ).json()) as {
-      incomes: Array<{ amount: number | null }>;
-      expenses: Array<{ amount: number | null }>;
-      budgets: { overall_limit: number | null } | null;
-    };
-    assert.ok(maskedExport.expenses.length > 0 && maskedExport.expenses.every((e) => e.amount === null));
-    assert.ok(!maskedExport.budgets || maskedExport.budgets.overall_limit === null);
+    // Hidden JSON export is blocked (it would be a blank, unusable backup)
+    const maskedExportRes = await fetch(`${base}/api/auth/export?hide_balances=1`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    assert.equal(maskedExportRes.status, 409);
+    assert.equal(((await maskedExportRes.json()) as { code?: string }).code, 'balances_hidden');
 
     // Search by IST YYYY-MM-DD date works on /api/transactions
     const todayIst = new Date(Date.now() + 5.5 * 60 * 60 * 1000).toISOString().slice(0, 10);
@@ -1897,6 +1894,107 @@ test('fix5: hide-balances budget/advisor/undo, analytics trend, Hindi OTP', asyn
     const note = store.notifications.find((n) => String(n.id) === String(noteId))!;
     assert.equal(String(note.linked_tx_id), String(goodBody.id));
     assert.equal(store.expenses.filter((e) => e.user_id === regBody.user.user_id).length, 1);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+
+test('remaining fixes: Hindi middle-word OTP, migration lock, hide free-text/search/export', async () => {
+  for (const phrase of [
+    'आपका कोड है 123456',
+    '123456 आपका सत्यापन कोड है',
+    'verification number is 123456',
+    'आपका सत्यापन कोड है १२३४५६',
+    'code number is 123456',
+  ]) {
+    assert.equal(hasOtpLeak(phrase), true, phrase);
+    assert.ok(!redactSensitiveNotificationText(phrase).includes('123456'), phrase);
+    const scan = scanOtpLeaksInExports({
+      expenses: [{ id: 1, category: 'food', description: phrase }],
+      incomes: [], budgets: [], notifications: [], holdings: [], watchlist: [],
+    } as never);
+    assert.equal(scan.clean, false, phrase);
+  }
+  assert.equal(hasOtpLeak('Paid Rs 123456 to Swiggy'), false);
+  assert.equal(hasOtpLeak('verification fee 500'), false);
+  const parsed = parseNotificationPayload(
+    'com.google.android.apps.messaging', 'Messages', 'HDFC Bank',
+    'Rs 500 debited from HDFC Bank. आपका कोड है 123456',
+  );
+  assert.ok(!JSON.stringify(parsed).includes('123456'));
+
+  // Migration lock: acquired -> fn runs + release; timeout -> fn never runs.
+  const calls: string[] = [];
+  const okConn = {
+    query: async (sql: string) => {
+      calls.push(sql);
+      return sql.includes('GET_LOCK') ? [[{ acquired: 1 }], []] : [[], []];
+    },
+  };
+  assert.equal(await withTiDbMigrationLock(okConn, async () => 'done'), 'done');
+  assert.ok(calls.some((c) => c.includes('RELEASE_LOCK')));
+  let ran = false;
+  const busyConn = { query: async () => [[{ acquired: 0 }], []] };
+  await assert.rejects(withTiDbMigrationLock(busyConn, async () => { ran = true; }));
+  assert.equal(ran, false);
+
+  assert.equal(maskFreeTextAmounts('paid 5000 rent'), 'paid [hidden] rent');
+  assert.equal(maskFreeTextAmounts('rent 5,000 due'), 'rent [hidden] due');
+  assert.equal(maskFreeTextAmounts('2 tickets'), '2 tickets');
+
+  process.env.KUBERIX_PERSIST = '0';
+  store.reset();
+  const app = await createConfiguredApp({ skipFrontend: true });
+  const server = app.listen(0, '127.0.0.1');
+  await new Promise<void>((resolve) => server.once('listening', () => resolve()));
+  try {
+    const addr = server.address() as AddressInfo;
+    const base = `http://127.0.0.1:${addr.port}`;
+    const reg = await fetch(`${base}/api/auth/register`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'Hide Fix', email: 'hidefix@example.com', phone: '+919800000077', password: 'Kuberix@2026!' }),
+    });
+    assert.equal(reg.status, 201);
+    const regBody = (await reg.json()) as { access_token: string; user: { user_id: string } };
+    const me = store.users.find((u) => u.user_id === regBody.user.user_id)!;
+    me.email_verified = true;
+    const auth = { 'Content-Type': 'application/json', Authorization: `Bearer ${regBody.access_token}` };
+    const hidden = { ...auth, 'X-Kuberix-Hide-Balances': '1' };
+
+    const bad = await fetch(`${base}/api/expenses/`, {
+      method: 'POST', headers: auth,
+      body: JSON.stringify({ amount: 100, category: 'food', description: 'आपका कोड है 123456' }),
+    });
+    assert.equal(bad.status, 422);
+
+    const good = await fetch(`${base}/api/expenses/`, {
+      method: 'POST', headers: auth,
+      body: JSON.stringify({ amount: 5000, category: 'rent 5000', description: 'paid 5000 rent' }),
+    });
+    assert.equal(good.status, 200);
+
+    const hiddenList = await (await fetch(`${base}/api/transactions/?q=rent`, { headers: hidden })).json() as {
+      total: number; transactions: Array<{ title: string; description: string; amount: number | null }>;
+    };
+    assert.equal(hiddenList.total, 1);
+    assert.ok(!JSON.stringify(hiddenList).includes('5000'), JSON.stringify(hiddenList));
+    assert.equal(hiddenList.transactions[0].amount, null);
+
+    // Search must not be an amount-guessing oracle while hidden.
+    const oracle = await (await fetch(`${base}/api/transactions/?q=5000`, { headers: hidden })).json() as { total: number };
+    assert.equal(oracle.total, 0);
+
+    // Hidden exports are blocked instead of producing a blank backup.
+    for (const path of ['/api/transactions/export.csv', '/api/auth/export']) {
+      const res = await fetch(`${base}${path}`, { headers: hidden });
+      assert.equal(res.status, 409, path);
+      const body = (await res.json()) as { code?: string };
+      assert.equal(body.code, 'balances_hidden');
+    }
+    const visibleCsv = await fetch(`${base}/api/transactions/export.csv`, { headers: auth });
+    assert.equal(visibleCsv.status, 200);
+    assert.ok((await visibleCsv.text()).includes('5000'));
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }

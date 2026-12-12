@@ -276,7 +276,11 @@ export function redactSensitiveText(raw: string, hideAmounts = false): string {
 export function maskAmountsInText(text: string): string {
   return text
     .replace(/(?:₹|rs\.?|inr|\$)\s*[\d,]+(?:\.\d{1,2})?/gi, '••••')
-    .replace(/\b[\d,]+(?:\.\d{1,2})?\s*(?:rupees?|rs\.?|inr)\b/gi, '••••');
+    .replace(/\b[\d,]+(?:\.\d{1,2})?\s*(?:rupees?|rs\.?|inr)\b/gi, '••••')
+    // Bare amounts ("paid 5000 rent", "rent 5,000", "499.00"); small counts stay.
+    .replace(/\b\d{1,3}(?:,\d{2,3})+(?:\.\d{1,2})?\b/g, '••••')
+    .replace(/\b\d+\.\d{2}\b/g, '••••')
+    .replace(/\b\d{3,}(?:\.\d{1,2})?\b/g, '••••');
 }
 
 const SAFE_LINK_RE = /^(https?:\/\/|mailto:)/i;

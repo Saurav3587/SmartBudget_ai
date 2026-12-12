@@ -721,10 +721,25 @@ function hideBalancesRequested(req: Request): boolean {
 }
 
 /** Mask currency amounts embedded in free text (descriptions/notes) when hidden. */
-function maskFreeTextAmounts(text: string | null | undefined): string {
+export function maskFreeTextAmounts(text: string | null | undefined): string {
   return String(text || '')
-    .replace(/(?:₹|rs\.?|inr)\s*[0-9][0-9,]*(?:\.[0-9]{1,2})?/gi, '[hidden]')
-    .replace(/\b[0-9][0-9,]*(?:\.[0-9]{1,2})?\s*(?:₹|rs\.?|inr)\b/gi, '[hidden]');
+    .replace(/(?:₹|rs\.?|inr|\$)\s*[0-9][0-9,]*(?:\.[0-9]{1,2})?/gi, '[hidden]')
+    .replace(/\b[0-9][0-9,]*(?:\.[0-9]{1,2})?\s*(?:₹|rs\.?|inr|rupees?)\b/gi, '[hidden]')
+    // Bare amounts ("paid 5000 rent", "rent 5,000", "499.00") — 3+ digit,
+    // comma-grouped or decimal numbers. Small counts ("2 tickets") stay.
+    .replace(/\b\d{1,3}(?:,\d{2,3})+(?:\.\d{1,2})?\b/g, '[hidden]')
+    .replace(/\b\d+\.\d{2}\b/g, '[hidden]')
+    .replace(/\b\d{3,}(?:\.\d{1,2})?\b/g, '[hidden]');
+}
+
+function rejectHiddenExport(req: Request, res: Response): boolean {
+  if (!hideBalancesRequested(req)) return false;
+  res.setHeader('Cache-Control', 'no-store');
+  res.status(409).json({
+    detail: 'Show balances before exporting. A hidden-balances export would have blank amounts and is not a usable backup.',
+    code: 'balances_hidden',
+  });
+  return true;
 }
 
 
@@ -1333,6 +1348,7 @@ export function createApiRouter(): Router {
   router.post('/auth/revoke-sessions', requireAuth, logoutAllHandler);
 
   router.get('/auth/export', requireAuth, requireVerifiedEmail, (req: AuthenticatedRequest, res: Response) => {
+    if (rejectHiddenExport(req, res)) return;
     const userId = req.currentUser!.user_id;
     const user = store.users.find((u) => u.user_id === userId)!;
     res.setHeader('Cache-Control', 'no-store');
@@ -2239,9 +2255,11 @@ export function createApiRouter(): Router {
     res.json({
       overall_limit: hideBalances ? null : existing.overall_limit,
       category_limits: hideBalances
-        ? Object.fromEntries(Object.keys(existing.category_limits || {}).map((k) => [k, null]))
+        ? Object.fromEntries(Object.keys(existing.category_limits || {}).map((k) => [maskFreeTextAmounts(k), null]))
         : existing.category_limits,
-      custom_categories: existing.custom_categories,
+      custom_categories: hideBalances
+        ? (existing.custom_categories || []).map((c) => maskFreeTextAmounts(c))
+        : existing.custom_categories,
       updated_at: existing.updated_at,
     });
   });
@@ -2473,17 +2491,26 @@ export function createApiRouter(): Router {
       return;
     }
     const q = typeof req.query.q === 'string' ? req.query.q.trim().toLowerCase().slice(0, 100) : '';
+    const hideBalances = hideBalancesRequested(req);
+    const visible = (text: string | null | undefined) =>
+      (hideBalances ? maskFreeTextAmounts(text || '') : text || '').toLowerCase();
     const items = store.incomes
       .filter((i) => i.user_id === req.currentUser!.user_id && isInDateRange(i.created_at, parsedMonth.range))
       .filter(
         (i) =>
           !q ||
-          i.source.toLowerCase().includes(q) ||
-          (i.note || '').toLowerCase().includes(q) ||
-          (!hideBalancesRequested(req) && String(i.amount).includes(q)),
+          visible(i.source).includes(q) ||
+          visible(i.note).includes(q) ||
+          (!hideBalances && String(i.amount).includes(q)),
       )
       .sort((a, b) => b.created_at.localeCompare(a.created_at) || String(b.id).localeCompare(String(a.id)));
-    sendPaginatedList<unknown>(req, res, hideBalancesRequested(req) ? items.map((i) => ({ ...i, amount: null })) : items);
+    sendPaginatedList<unknown>(
+      req,
+      res,
+      hideBalances
+        ? items.map((i) => ({ ...i, amount: null, source: maskFreeTextAmounts(i.source), note: i.note ? maskFreeTextAmounts(i.note) : i.note }))
+        : items,
+    );
   });
 
   router.delete('/income/:id', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
@@ -2570,18 +2597,27 @@ export function createApiRouter(): Router {
       return;
     }
     const q = typeof req.query.q === 'string' ? req.query.q.trim().toLowerCase().slice(0, 100) : '';
+    const hideBalances = hideBalancesRequested(req);
+    const visible = (text: string | null | undefined) =>
+      (hideBalances ? maskFreeTextAmounts(text || '') : text || '').toLowerCase();
     const items = store.expenses
       .filter((e) => e.user_id === req.currentUser!.user_id && isInDateRange(e.created_at, parsedMonth.range))
       .filter(
         (e) =>
           !q ||
-          e.category.toLowerCase().includes(q) ||
-          (e.description || '').toLowerCase().includes(q) ||
-          (!hideBalancesRequested(req) && String(e.amount).includes(q)) ||
+          visible(e.category).includes(q) ||
+          visible(e.description).includes(q) ||
+          (!hideBalances && String(e.amount).includes(q)) ||
           istDateOf(e.created_at).includes(q),
       )
       .sort((a, b) => b.created_at.localeCompare(a.created_at) || String(b.id).localeCompare(String(a.id)));
-    sendPaginatedList<unknown>(req, res, hideBalancesRequested(req) ? items.map((e) => ({ ...e, amount: null })) : items);
+    sendPaginatedList<unknown>(
+      req,
+      res,
+      hideBalances
+        ? items.map((e) => ({ ...e, amount: null, category: maskFreeTextAmounts(e.category), description: e.description ? maskFreeTextAmounts(e.description) : e.description }))
+        : items,
+    );
   });
 
   router.put('/expenses/:id', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
@@ -2703,6 +2739,7 @@ export function createApiRouter(): Router {
   // TRANSACTIONS (UNIFIED LEDGER + FULL CSV EXPORT)
   // =========================================================
   router.get('/transactions/export.csv', requireAuth, requireVerifiedEmail, (req: AuthenticatedRequest, res: Response) => {
+    if (rejectHiddenExport(req, res)) return;
     const userId = req.currentUser!.user_id;
     const parsedMonth = parseMonthQuery(req.query.month);
     if (!parsedMonth.ok) {
@@ -2776,23 +2813,23 @@ export function createApiRouter(): Router {
       ...incomes.map((inc) => ({
         id: inc.id,
         type: 'income' as const,
-        title: inc.source || 'Income',
-        description: inc.note || 'Income received',
+        title: hideBalances ? maskFreeTextAmounts(inc.source || 'Income') : inc.source || 'Income',
+        description: hideBalances ? maskFreeTextAmounts(inc.note || 'Income received') : inc.note || 'Income received',
         amount: hideBalances ? null : inc.amount,
         created_at: inc.created_at,
-        source: inc.source,
-        note: inc.note,
+        source: hideBalances ? maskFreeTextAmounts(inc.source) : inc.source,
+        note: hideBalances && inc.note ? maskFreeTextAmounts(inc.note) : inc.note,
         notification_id: notificationByTxId.get(String(inc.id)) ?? null,
       })),
       ...expenses.map((exp) => ({
         id: exp.id,
         type: 'expense' as const,
-        title: exp.category,
-        description: exp.description || 'No description',
+        title: hideBalances ? maskFreeTextAmounts(exp.category) : exp.category,
+        description: hideBalances ? maskFreeTextAmounts(exp.description || 'No description') : exp.description || 'No description',
         amount: hideBalances ? null : exp.amount,
         created_at: exp.created_at,
-        category: exp.category,
-        note: exp.description,
+        category: hideBalances ? maskFreeTextAmounts(exp.category) : exp.category,
+        note: hideBalances && exp.description ? maskFreeTextAmounts(exp.description) : exp.description,
         notification_id: notificationByTxId.get(String(exp.id)) ?? null,
       })),
     ].sort(
@@ -2886,10 +2923,10 @@ export function createApiRouter(): Router {
       total_expenses: maskNum(totalExpenses),
       balance: maskNum(balance),
       savings: maskNum(balance),
-      expense_categories: Array.from(catMap.entries()).map(([category, amount]) => ({ category, amount: maskNum(amount) })),
+      expense_categories: Array.from(catMap.entries()).map(([category, amount]) => ({ category: hideBalances ? maskFreeTextAmounts(category) : category, amount: maskNum(amount) })),
       all_time_savings: maskNum(allTimeSavings),
       current_month_expenses: maskNum(currentMonthExpensesTotal),
-      current_month_categories: Array.from(curCatMap.entries()).map(([category, amount]) => ({ category, amount: maskNum(amount) })),
+      current_month_categories: Array.from(curCatMap.entries()).map(([category, amount]) => ({ category: hideBalances ? maskFreeTextAmounts(category) : category, amount: maskNum(amount) })),
     });
   });
 
@@ -2965,8 +3002,8 @@ export function createApiRouter(): Router {
       total_transactions: incomes.length + expenses.length,
       income_transactions: incomes.length,
       expense_transactions: expenses.length,
-      highest_spending_category: categories[0] ? { category: categories[0].category, amount: maskNum(categories[0].amount) } : null,
-      expense_categories: categories.map((c) => ({ category: c.category, amount: maskNum(c.amount) })),
+      highest_spending_category: categories[0] ? { category: hideBalances ? maskFreeTextAmounts(categories[0].category) : categories[0].category, amount: maskNum(categories[0].amount) } : null,
+      expense_categories: categories.map((c) => ({ category: hideBalances ? maskFreeTextAmounts(c.category) : c.category, amount: maskNum(c.amount) })),
       categories_truncated: allCategories.length > categories.length,
       monthly_income: Array.from(monthlyIncMap.entries())
         .sort(([a], [b]) => a.localeCompare(b))
@@ -3188,6 +3225,12 @@ export function createApiRouter(): Router {
     try {
       const result = await extractUpiOrReceipt(imageData, abort.signal, consumeAiQuota);
       if (abort.signal.aborted || res.writableEnded) return;
+      if (hideBalancesRequested(req) && result && typeof result === 'object') {
+        const r = result as unknown as Record<string, unknown>;
+        for (const key of ['description', 'note', 'notes', 'merchant', 'category', 'warning']) {
+          if (typeof r[key] === 'string') r[key] = maskFreeTextAmounts(r[key] as string);
+        }
+      }
       res.json(result);
     } catch (err) {
       if (abort.signal.aborted || res.writableEnded) return;
@@ -3212,6 +3255,13 @@ export function createApiRouter(): Router {
     try {
       const result = await parseBankStatement(fileName, fileData, abort.signal, consumeAiQuota);
       if (abort.signal.aborted || res.writableEnded) return;
+      if (hideBalancesRequested(req)) {
+        for (const tx of result.transactions as unknown as Array<Record<string, unknown>>) {
+          for (const key of ['description', 'category', 'note', 'merchant']) {
+            if (typeof tx[key] === 'string') tx[key] = maskFreeTextAmounts(tx[key] as string);
+          }
+        }
+      }
       if (result.transactions.length === 0) {
         res.status(422).json({
           detail: 'No transactions could be extracted from this statement. Check the file format and try again.',
@@ -3451,8 +3501,16 @@ export function createApiRouter(): Router {
         utr_ref: maskUtrForDisplay(row.utr_ref),
         tx_type: row.tx_type,
         amount: hideBalances ? null : row.amount,
-        category: row.category ? sanitizeStoredOtpText(row.category, row.category) : null,
-        counterparty: row.counterparty ? sanitizeStoredOtpText(row.counterparty, row.app_name) : null,
+        category: row.category
+          ? hideBalances
+            ? maskFreeTextAmounts(sanitizeStoredOtpText(row.category, row.category))
+            : sanitizeStoredOtpText(row.category, row.category)
+          : null,
+        counterparty: row.counterparty
+          ? hideBalances
+            ? maskFreeTextAmounts(sanitizeStoredOtpText(row.counterparty, row.app_name))
+            : sanitizeStoredOtpText(row.counterparty, row.app_name)
+          : null,
         status: row.status,
         dedup_reason: row.dedup_reason,
         linked_tx_id: row.linked_tx_id,

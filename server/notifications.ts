@@ -211,19 +211,26 @@ const OTP_DIGITS_4_TO_9 = '(?:\\d(?:[\\s-]\\d){3,8}|\\d{2,4}(?:[\\s-]\\d{2,4}){1
 
 // Hindi OTP keywords (कोड / सत्यापन कोड / ओटीपी / पासकोड) and bare
 // "verification 123456" (no "code" word). Digits are normalized first, so
-// Devanagari digits are covered. Keyword must sit next to the digits so
-// legitimate text like "verification fee 500" or "Paid Rs 123456" is safe.
+// Devanagari digits are covered. A few filler words may sit between the
+// keyword and the digits ("आपका कोड है 123456", "verification number is
+// 123456", "123456 आपका सत्यापन कोड है"), but the keyword must still be
+// present so legitimate text like "verification fee 500" or
+// "Paid Rs 123456" is safe.
 const OTP_KEYWORD_HINDI = '(?:ओटीपी|पासकोड|सत्यापन(?:\\s*कोड)?|कोड)';
+const OTP_KEYWORD_MIXED = `(?:${OTP_KEYWORD_HINDI}|verification(?:\\s*(?:code|number))?|code(?:\\s*number)?)`;
+const OTP_FILLER_WORD = '(?:है|हैं|था|नंबर|number|no\\.?|is|was|your|my|the|आपका|आपकी|मेरा|मेरी|यह|ये)';
+const OTP_KEYWORD_PREFIX = `(?<![A-Za-z])(?:(?:आपका|आपकी|मेरा|मेरी|your|my|the)\\s+)?${OTP_KEYWORD_MIXED}(?:\\s+${OTP_FILLER_WORD}){0,3}[\\s:=#_-]*`;
+const OTP_KEYWORD_SUFFIX = `(?:\\s+${OTP_FILLER_WORD}){0,3}\\s+${OTP_KEYWORD_MIXED}(?:\\s+(?:है|हैं|is|was))?`;
 const HINDI_OTP_SIGNAL_RE = new RegExp(
-  `(?:${OTP_KEYWORD_HINDI}|verification(?:\\s*code)?)[\\s:=#_-]*(?:is\\s*[:=-]?\\s*)?${OTP_DIGITS_4_TO_9}(?!\\d)|(?<!\\d)${OTP_DIGITS_4_TO_9}(?:\\s+(?:is|for)\\s+|\\s*[-:]\\s*|\\s+)(?:${OTP_KEYWORD_HINDI}|verification)`,
+  `${OTP_KEYWORD_PREFIX}${OTP_DIGITS_4_TO_9}(?!\\d)|(?<!\\d)${OTP_DIGITS_4_TO_9}${OTP_KEYWORD_SUFFIX}`,
   'i',
 );
 const HINDI_OTP_REDACT_RE = new RegExp(
-  `((?:${OTP_KEYWORD_HINDI}|verification(?:\\s*code)?)[\\s:=#_-]*(?:is\\s*[:=-]?\\s*)?)${OTP_DIGITS_4_TO_9}(?!\\d)|(?<!\\d)${OTP_DIGITS_4_TO_9}(?=(?:\\s+(?:is|for)\\s+|\\s*[-:]\\s*|\\s+)(?:${OTP_KEYWORD_HINDI}|verification))`,
+  `(${OTP_KEYWORD_PREFIX})${OTP_DIGITS_4_TO_9}(?!\\d)|(?<!\\d)${OTP_DIGITS_4_TO_9}(?=${OTP_KEYWORD_SUFFIX})`,
   'gi',
 );
 const HINDI_OTP_STRIP_RE = new RegExp(
-  `(?:${OTP_KEYWORD_HINDI}|verification(?:\\s*code)?)[\\s:=#_-]*(?:is\\s*[:=-]?\\s*)?${OTP_DIGITS_4_TO_9}(?!\\d)[^.\\n;]*|(?<!\\d)${OTP_DIGITS_4_TO_9}(?:\\s+(?:is|for)\\s+|\\s*[-:]\\s*|\\s+)(?:${OTP_KEYWORD_HINDI}|verification)[^.\\n;]*`,
+  `${OTP_KEYWORD_PREFIX}${OTP_DIGITS_4_TO_9}(?!\\d)[^.\\n;]*|(?<!\\d)${OTP_DIGITS_4_TO_9}${OTP_KEYWORD_SUFFIX}[^.\\n;]*`,
   'gi',
 );
 

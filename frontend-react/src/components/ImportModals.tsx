@@ -6,6 +6,7 @@ import {
   DEFAULT_EXPENSE_CATEGORIES,
   INCOME_SOURCES,
   formatApiError,
+  maskAmountsInText,
   maskCurrency,
   titleCaseCategory,
   todayYmd,
@@ -360,11 +361,13 @@ export const ImportModals: React.FC<ImportModalsProps> = ({
                 <label className="field-label">
                   <span>Amount (INR)</span>
                   <input
-                    type="number"
+                    type={isBalanceHidden ? 'password' : 'number'}
+                    inputMode="decimal"
                     step="0.01"
                     min="0.01"
                     className="ledger-input"
                     value={rAmount}
+                    aria-label={isBalanceHidden ? 'Amount (hidden)' : 'Amount (INR)'}
                     onChange={(e) => { receiptIdemKeyRef.current = null; setRAmount(e.target.value); }}
                     required
                   />
@@ -405,9 +408,10 @@ export const ImportModals: React.FC<ImportModalsProps> = ({
               <label className="field-label">
                 <span>Note / Merchant</span>
                 <input
-                  type="text"
+                  type={isBalanceHidden ? 'password' : 'text'}
                   className="ledger-input"
                   value={rDesc}
+                  aria-label={isBalanceHidden ? 'Note / Merchant (hidden)' : 'Note / Merchant'}
                   onChange={(e) => { receiptIdemKeyRef.current = null; setRDesc(e.target.value); }}
                   maxLength={255}
                 />
@@ -493,9 +497,9 @@ export const ImportModals: React.FC<ImportModalsProps> = ({
                     />
                     <div className="stmt-review-main">
                       <strong>
-                        {row.category} · {row.date}
+                        {isBalanceHidden ? maskAmountsInText(row.category) : row.category} · {row.date}
                       </strong>
-                      <span>{row.description || 'Statement entry'}</span>
+                      <span>{isBalanceHidden ? maskAmountsInText(row.description || 'Statement entry') : row.description || 'Statement entry'}</span>
                     </div>
                     <strong className={row.type === 'income' ? 'amt-in' : 'amt-out'}>
                       {row.type === 'income' ? '+' : '−'}

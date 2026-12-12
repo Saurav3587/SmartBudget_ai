@@ -30,6 +30,7 @@ interface ProfileViewProps {
   onOpenTerms: () => void;
   onShowToast: (msg: string) => void;
   onBackHome: () => void;
+  isBalanceHidden?: boolean;
 }
 
 /** Downscale large profile photos cleanly client-side so standard mobile photos upload reliably. */
@@ -84,6 +85,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   onOpenTerms,
   onShowToast,
   onBackHome,
+  isBalanceHidden = false,
 }) => {
   // Profile details form
   const [name, setName] = useState(user.name || '');
@@ -399,6 +401,10 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
 
   const handleExportJson = async () => {
     if (exportingJson) return;
+    if (isBalanceHidden) {
+      onShowToast('Show balances before exporting — a hidden export would have blank amounts');
+      return;
+    }
     setExportingJson(true);
     try {
       const res = await authFetch('/api/auth/export');
@@ -431,6 +437,10 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
 
   const handleExportCsv = async () => {
     if (exportingCsv) return;
+    if (isBalanceHidden) {
+      onShowToast('Show balances before exporting — a hidden export would have blank amounts');
+      return;
+    }
     setExportingCsv(true);
     const result = await downloadTransactionsCsv(null);
     setExportingCsv(false);
