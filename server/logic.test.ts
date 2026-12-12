@@ -25,6 +25,7 @@ import {
   parseNotificationPayload,
   processAndIngestNotification,
   redactSensitiveNotificationText,
+  scanOtpLeaksInExports,
   scrubOtpLeaksInStore,
 } from './notifications.ts';
 import { generateFallbackFinancialAdvice } from './advisor.ts';
@@ -879,14 +880,30 @@ test('CSV export gate matches email verification + no-store, single active Auto-
       assert.ok(!/\b(849201|998877|1234|4455)\b/.test(row.counterparty || ''));
     }
 
-    // Legacy store scrubber clears historical leaks across notifications, expenses, and incomes
+    // Legacy store scrubber clears historical leaks across notifications, expenses (category + description), incomes, and budgets (custom_categories + category_limits)
     store.expenses.push({
       id: store.nextId('expense'),
       user_id: user.user_id,
       amount: 250,
-      category: 'other',
+      category: 'Swiggy OTP is 556677',
       description: 'Swiggy OTP is 556677 code 9876 Do not share (via Messages) [Auto]',
       created_at: new Date().toISOString(),
+    });
+    store.incomes.push({
+      id: store.nextId('income'),
+      user_id: user.user_id,
+      amount: 500,
+      source: 'UPI • OTP is 112233 Do not share',
+      note: 'Auto-tracked code 1122',
+      created_at: new Date().toISOString(),
+    });
+    store.budgets.push({
+      id: store.nextId('budget'),
+      user_id: user.user_id,
+      overall_limit: 10000,
+      category_limits: { 'swiggy otp is 556677': 1500, food: 3000 },
+      custom_categories: ['swiggy otp is 556677', 'pets'],
+      updated_at: new Date().toISOString(),
     });
     store.notifications.push({
       id: store.nextId('notification'),
@@ -900,7 +917,7 @@ test('CSV export gate matches email verification + no-store, single active Auto-
       utr_ref: null,
       tx_type: 'expense',
       amount: 250,
-      category: 'other',
+      category: 'Swiggy OTP is 556677',
       counterparty: 'Swiggy OTP is 556677 Do not share',
       status: 'created',
       dedup_reason: null,
@@ -909,9 +926,96 @@ test('CSV export gate matches email verification + no-store, single active Auto-
       received_at: new Date().toISOString(),
     });
     const scrubbed = scrubOtpLeaksInStore(store);
-    assert.ok(scrubbed.expensesUpdated >= 1 && scrubbed.notificationsUpdated >= 1);
+    assert.ok(
+      scrubbed.expensesUpdated >= 1 &&
+        scrubbed.expenseCategoriesUpdated >= 1 &&
+        scrubbed.expenseDescriptionsUpdated >= 1 &&
+        scrubbed.incomesUpdated >= 1 &&
+        scrubbed.budgetsUpdated >= 1 &&
+        scrubbed.budgetCategoriesCleaned >= 1 &&
+        scrubbed.budgetLimitsCleaned >= 1 &&
+        scrubbed.notificationsUpdated >= 1,
+    );
     const cleanExp = store.expenses.find((e) => e.amount === 250)!;
+    assert.equal(cleanExp.category, 'other');
     assert.ok(!cleanExp.description!.includes('556677') && !/otp|do not share|9876/i.test(cleanExp.description!));
+    const cleanInc = store.incomes.find((i) => i.amount === 500)!;
+    assert.equal(cleanInc.source, 'Other');
+    assert.ok(!/1122|code|otp/i.test(cleanInc.note || ''));
+    const cleanBudget = store.budgets.find((b) => b.user_id === user.user_id)!;
+    assert.deepEqual(cleanBudget.custom_categories, ['pets']);
+    assert.equal(cleanBudget.category_limits['swiggy otp is 556677'], undefined);
+    assert.equal(cleanBudget.category_limits.other, 1500);
+
+    // Export scanner confirms zero remaining OTP leaks across all tables
+    const exportScan = scanOtpLeaksInExports(store.snapshot());
+    assert.equal(exportScan.clean, true);
+    assert.equal(exportScan.findings.length, 0);
+
+    // CLI --dry-run test against isolated file store verifies ZERO writes happen
+    const dryTmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kuberix-dryrun-'));
+    try {
+      const dryFile = path.join(dryTmpDir, 'store.json');
+      fs.writeFileSync(
+        dryFile,
+        JSON.stringify({
+          version: 1,
+          users: [
+            {
+              id: 'u1',
+              user_id: 'SBDRY1',
+              name: 'Dry',
+              email: 'dry@example.com',
+              phone: null,
+              password_hash: 'h',
+              profile_photo: null,
+              created_at: new Date().toISOString(),
+            },
+          ],
+          expenses: [
+            {
+              id: 'e1',
+              user_id: 'SBDRY1',
+              amount: 100,
+              category: 'Vendor OTP is 432199',
+              description: 'Vendor OTP is 432199 Do not share',
+              created_at: new Date().toISOString(),
+            },
+          ],
+          incomes: [],
+          watchlist: [],
+          holdings: [],
+          notifications: [],
+          passwordResetOtps: [],
+          emailVerificationOtps: [],
+          budgets: [
+            {
+              id: 'b1',
+              user_id: 'SBDRY1',
+              overall_limit: 5000,
+              category_limits: { 'vendor otp is 432199': 500 },
+              custom_categories: ['vendor otp is 432199'],
+              updated_at: new Date().toISOString(),
+            },
+          ],
+        }),
+        'utf8',
+      );
+      const beforeText = fs.readFileSync(dryFile, 'utf8');
+      const dryOut = execFileSync(
+        process.execPath,
+        [path.resolve('node_modules/tsx/dist/cli.mjs'), 'server/cleanup-otp-leaks.ts', '--dry-run'],
+        {
+          cwd: process.cwd(),
+          env: { ...process.env, KUBERIX_PERSIST: '1', KUBERIX_DATA_FILE: dryFile, DATABASE_URL: '' },
+          encoding: 'utf8',
+        },
+      );
+      assert.match(dryOut, /DRY RUN \(zero writes made\): would update .*\(categories=1, descriptions=1\).*\(custom_categories=1, category_limits=1\)/);
+      assert.equal(fs.readFileSync(dryFile, 'utf8'), beforeText);
+    } finally {
+      fs.rmSync(dryTmpDir, { recursive: true, force: true });
+    }
 
     // Disable via DELETE revokes active token B immediately
     const delAt = await fetch(`${base}/api/auth/autotrack-token`, {

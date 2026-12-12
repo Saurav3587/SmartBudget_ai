@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { categorizeNarration } from './imports.ts';
-import type { CapturedNotificationRecord, InMemoryStore } from './store.ts';
+import type { CapturedNotificationRecord, InMemoryStore, StoreSnapshot } from './store.ts';
 
 const UPI_APP_PACKAGES: Record<string, string> = {
   'com.phonepe.app': 'PhonePe',
@@ -194,10 +194,20 @@ export function detectTxType(fullText: string): 'income' | 'expense' | null {
 }
 
 const OTP_SIGNAL_RE =
-  /\b(?:otp|one[\s-]?time\s+password|verification\s+code|auth(?:entication)?\s+code|security\s+code|do\s+not\s+share|don'?t\s+share|never\s+share)\b|\bcode\s*(?:is|:|=|-)?\s*\d{3,8}\b|\b\d{3,8}\s+(?:is\s+(?:the\s+|your\s+)?)?(?:otp|verification\s+code|code)\b/i;
+  /\b(?:otp|one[\s-]?time\s+password|verification\s+code|auth(?:entication)?\s+code|security\s+code|do\s+not\s+share|don'?t\s+share|never\s+share)\b|\b(?:code|pin|passcode|cvv)\s*(?:is|:|=|-)?\s*\d{3,8}\b|\b\d{3,8}\s+(?:is\s+(?:the\s+|your\s+)?)?(?:otp|verification\s+code|code|pin)\b/i;
+
+const REDACTED_MARKER_RE = /\[(?:redacted|security warning redacted)\]/i;
+
+const UNREDACTED_OTP_IN_RAW_RE =
+  /\b(?:otp|one[\s-]?time\s+password|verification\s+code|auth(?:entication)?\s+code|security\s+code|code|passcode|pin|cvv)\b[^0-9.\n;]{0,24}\d{3,8}\b|\b\d{3,8}\b(?=\s*(?:is\s+(?:the\s+|your\s+)?)?(?:otp|verification\s+code|one[\s-]?time\s+password))|\b(?:do\s+not|don'?t|never)\s+share\b/i;
 
 export function hasOtpSignal(raw: string): boolean {
   return OTP_SIGNAL_RE.test(raw || '');
+}
+
+export function hasOtpLeak(raw: string | null | undefined): boolean {
+  const s = raw || '';
+  return hasOtpSignal(s) || REDACTED_MARKER_RE.test(s);
 }
 
 /**
@@ -214,7 +224,7 @@ export function stripOtpAndSecurityClauses(raw: string): string {
       /\b\d{3,8}\s+(?:is\s+(?:the\s+|your\s+)?)?(?:otp|one[\s-]?time\s+password|verification\s+code|code|pin)\b[^.\n;]*/gi,
       ' ',
     )
-    .replace(/\b(?:code)\s*(?:is|:|=|-)?\s*\d{3,8}\b[^.\n;]*/gi, ' ')
+    .replace(/\b(?:code)\s*(?:is\s*[:=-]?|[:=-])?\s*(?:\d{3,8}\b|\[redacted\])[^.\n;]*/gi, ' ')
     .replace(/\b(?:do\s+not|don'?t|never)\s+share\b[^.\n;]*/gi, ' ')
     .replace(/\s+/g, ' ')
     .trim();
@@ -468,28 +478,45 @@ export function redactNotificationTitle(title: string): string | null {
 export function sanitizeStoredOtpText(raw: string | null | undefined, fallback = ''): string {
   const text = (raw || '').trim();
   if (!text) return fallback;
-  const cleaned = stripOtpAndSecurityClauses(redactSensitiveNotificationText(text))
+  const cleaned = stripOtpAndSecurityClauses(
+    redactSensitiveNotificationText(stripOtpAndSecurityClauses(text)),
+  )
     .replace(/\[(?:redacted|security warning redacted)\]/gi, ' ')
     .replace(/\s+/g, ' ')
     .replace(/^[\s.,:;\-|/\\]+|[\s.,:;\-|/\\]+$/g, '')
     .trim();
-  if (!cleaned || hasOtpSignal(cleaned)) return fallback;
+  if (!cleaned || hasOtpLeak(cleaned)) return fallback;
   return cleaned;
 }
 
-/**
- * One-time / repeatable scrubber for legacy stored rows in notifications,
- * expenses, and incomes so previously saved OTPs/codes/"do not share" strings
- * are permanently removed.
- */
-export function scrubOtpLeaksInStore(db: InMemoryStore): {
+export interface OtpScrubReport {
   notificationsUpdated: number;
   expensesUpdated: number;
+  expenseCategoriesUpdated: number;
+  expenseDescriptionsUpdated: number;
   incomesUpdated: number;
-} {
+  budgetsUpdated: number;
+  budgetCategoriesCleaned: number;
+  budgetLimitsCleaned: number;
+}
+
+/**
+ * Repeatable scrubber for legacy stored rows in notifications, expenses
+ * (both category and description), incomes (source and note), and budgets
+ * (`custom_categories` and `category_limits`) so previously saved OTPs/codes/
+ * "do not share" strings cannot appear in UI or CSV/JSON exports.
+ */
+export function scrubOtpLeaksInStore(
+  db: Pick<InMemoryStore, 'notifications' | 'expenses' | 'incomes' | 'budgets'>,
+): OtpScrubReport {
   let notificationsUpdated = 0;
   let expensesUpdated = 0;
+  let expenseCategoriesUpdated = 0;
+  let expenseDescriptionsUpdated = 0;
   let incomesUpdated = 0;
+  let budgetsUpdated = 0;
+  let budgetCategoriesCleaned = 0;
+  let budgetLimitsCleaned = 0;
 
   for (const n of db.notifications) {
     let changed = false;
@@ -513,8 +540,8 @@ export function scrubOtpLeaksInStore(db: InMemoryStore): {
         changed = true;
       }
     }
-    if (n.category && (hasOtpSignal(n.category) || /\[(?:redacted|security warning redacted)\]/i.test(n.category))) {
-      const safeCat = sanitizeStoredOtpText(n.category, n.tx_type === 'income' ? 'Other' : 'other').slice(0, 100);
+    if (n.category && hasOtpLeak(n.category)) {
+      const safeCat = n.tx_type === 'income' ? 'Other' : 'other';
       if (safeCat !== n.category) {
         n.category = safeCat;
         changed = true;
@@ -525,9 +552,14 @@ export function scrubOtpLeaksInStore(db: InMemoryStore): {
 
   const autoSuffixRe = /(\s*\(via [^)]+\)(?:\s*\[Auto\])?)$/i;
   for (const exp of db.expenses) {
+    let expChanged = false;
+    if (exp.category && hasOtpLeak(exp.category)) {
+      exp.category = 'other';
+      expChanged = true;
+      expenseCategoriesUpdated += 1;
+    }
     const desc = exp.description || '';
-    if (!desc) continue;
-    if (hasOtpSignal(desc) || /\[(?:redacted|security warning redacted)\]/i.test(desc)) {
+    if (desc && hasOtpLeak(desc)) {
       const suffixMatch = desc.match(autoSuffixRe);
       const suffix = suffixMatch ? suffixMatch[1] : '';
       const head = suffix ? desc.slice(0, desc.length - suffix.length) : desc;
@@ -536,25 +568,151 @@ export function scrubOtpLeaksInStore(db: InMemoryStore): {
       const safeDesc = `${safeHead || bankFallback}${suffix}`.trim().slice(0, 250);
       if (safeDesc !== exp.description) {
         exp.description = safeDesc;
-        expensesUpdated += 1;
+        expChanged = true;
+        expenseDescriptionsUpdated += 1;
       }
     }
+    if (expChanged) expensesUpdated += 1;
   }
 
   for (const inc of db.incomes) {
     let changed = false;
-    if (inc.source && (hasOtpSignal(inc.source) || /\[(?:redacted|security warning redacted)\]/i.test(inc.source))) {
-      inc.source = sanitizeStoredOtpText(inc.source, 'Other').slice(0, 100);
+    if (inc.source && hasOtpLeak(inc.source)) {
+      inc.source = 'Other';
       changed = true;
     }
-    if (inc.note && (hasOtpSignal(inc.note) || /\[(?:redacted|security warning redacted)\]/i.test(inc.note))) {
+    if (inc.note && hasOtpLeak(inc.note)) {
       inc.note = sanitizeStoredOtpText(inc.note, 'Auto-tracked payment').slice(0, 255);
       changed = true;
     }
     if (changed) incomesUpdated += 1;
   }
 
-  return { notificationsUpdated, expensesUpdated, incomesUpdated };
+  for (const b of db.budgets) {
+    let changed = false;
+    if (Array.isArray(b.custom_categories)) {
+      const nextCustom: string[] = [];
+      for (const cat of b.custom_categories) {
+        if (hasOtpLeak(cat)) {
+          changed = true;
+          budgetCategoriesCleaned += 1;
+          continue;
+        }
+        nextCustom.push(cat);
+      }
+      if (changed) {
+        b.custom_categories = nextCustom;
+      }
+    }
+
+    if (b.category_limits && typeof b.category_limits === 'object') {
+      const nextLimits: Record<string, number | null> = { ...b.category_limits };
+      for (const [key, val] of Object.entries(b.category_limits)) {
+        if (hasOtpLeak(key)) {
+          if (val !== null && val !== undefined && nextLimits.other === undefined) {
+            nextLimits.other = val;
+          }
+          delete nextLimits[key];
+          changed = true;
+          budgetLimitsCleaned += 1;
+        }
+      }
+      if (changed) {
+        b.category_limits = nextLimits;
+      }
+    }
+
+    if (changed) {
+      b.updated_at = new Date().toISOString();
+      budgetsUpdated += 1;
+    }
+  }
+
+  return {
+    notificationsUpdated,
+    expensesUpdated,
+    expenseCategoriesUpdated,
+    expenseDescriptionsUpdated,
+    incomesUpdated,
+    budgetsUpdated,
+    budgetCategoriesCleaned,
+    budgetLimitsCleaned,
+  };
+}
+
+export interface ExportOtpFinding {
+  table: 'expenses' | 'incomes' | 'budgets' | 'notifications' | 'holdings' | 'watchlist';
+  field: string;
+  id: string;
+}
+
+/**
+ * Verify exported ledger & backup fields (CSV + JSON exports) contain zero
+ * remaining OTP/code/"do not share" leaks without printing sensitive data.
+ */
+export function scanOtpLeaksInExports(
+  snap: Pick<StoreSnapshot, 'expenses' | 'incomes' | 'budgets' | 'notifications' | 'holdings' | 'watchlist'>,
+): { clean: boolean; findings: ExportOtpFinding[] } {
+  const findings: ExportOtpFinding[] = [];
+
+  for (const exp of snap.expenses) {
+    const id = String(exp.id);
+    if (hasOtpLeak(exp.category)) findings.push({ table: 'expenses', field: 'category', id });
+    if (hasOtpLeak(exp.description)) findings.push({ table: 'expenses', field: 'description', id });
+  }
+  for (const inc of snap.incomes) {
+    const id = String(inc.id);
+    if (hasOtpLeak(inc.source)) findings.push({ table: 'incomes', field: 'source', id });
+    if (hasOtpLeak(inc.note)) findings.push({ table: 'incomes', field: 'note', id });
+  }
+  for (const b of snap.budgets) {
+    const id = String(b.id);
+    for (const cat of b.custom_categories || []) {
+      if (hasOtpLeak(cat)) {
+        findings.push({ table: 'budgets', field: 'custom_categories', id });
+        break;
+      }
+    }
+    for (const key of Object.keys(b.category_limits || {})) {
+      if (hasOtpLeak(key)) {
+        findings.push({ table: 'budgets', field: 'category_limits', id });
+        break;
+      }
+    }
+  }
+  for (const n of snap.notifications) {
+    const id = String(n.id);
+    const exportedRaw = n.status === 'ignored' ? '[Redacted non-transaction alert]' : redactSensitiveNotificationText(n.raw_text || '');
+    if (UNREDACTED_OTP_IN_RAW_RE.test(exportedRaw)) {
+      findings.push({ table: 'notifications', field: 'raw_text', id });
+    }
+    if (UNREDACTED_OTP_IN_RAW_RE.test(n.raw_text || '')) {
+      findings.push({ table: 'notifications', field: 'stored_raw_text', id });
+    }
+    if (hasOtpLeak(n.title) && UNREDACTED_OTP_IN_RAW_RE.test(n.title || '')) {
+      findings.push({ table: 'notifications', field: 'title', id });
+    }
+    if (hasOtpLeak(n.counterparty)) {
+      findings.push({ table: 'notifications', field: 'counterparty', id });
+    }
+    if (hasOtpLeak(n.category)) {
+      findings.push({ table: 'notifications', field: 'category', id });
+    }
+  }
+  for (const h of snap.holdings) {
+    const id = String(h.id);
+    if (hasOtpLeak(h.asset_name) || hasOtpLeak(h.asset_symbol)) {
+      findings.push({ table: 'holdings', field: 'asset_name', id });
+    }
+  }
+  for (const w of snap.watchlist) {
+    const id = String(w.id);
+    if (hasOtpLeak(w.asset_name) || hasOtpLeak(w.asset_symbol)) {
+      findings.push({ table: 'watchlist', field: 'asset_name', id });
+    }
+  }
+
+  return { clean: findings.length === 0, findings };
 }
 
 function enrichExistingTransaction(

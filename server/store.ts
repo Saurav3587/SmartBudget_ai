@@ -1561,8 +1561,10 @@ export async function commitMutation<T>(
   return outcome;
 }
 
-export async function closeStore(): Promise<void> {
-  await saveStoreNow();
+export async function closeStore(options: { skipSave?: boolean } = {}): Promise<void> {
+  if (!options.skipSave) {
+    await saveStoreNow();
+  }
   if (dbPool) {
     await dbPool.end().catch(() => {});
     dbPool = null;
