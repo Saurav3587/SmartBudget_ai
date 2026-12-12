@@ -189,16 +189,346 @@ export function saveIdempotentResponse(
   idempotencyCache.set(scopeKey, { status, body, expiresAt: Date.now() + ttlMs });
 }
 
+
+export type StoreCollectionKey =
+  | 'users' | 'incomes' | 'expenses' | 'watchlist' | 'holdings'
+  | 'notifications' | 'passwordResetOtps' | 'emailVerificationOtps' | 'budgets';
+
+export const STORE_COLLECTIONS: StoreCollectionKey[] = [
+  'users', 'incomes', 'expenses', 'watchlist', 'holdings',
+  'notifications', 'passwordResetOtps', 'emailVerificationOtps', 'budgets',
+];
+
+export const TABLE_BY_COLLECTION: Record<StoreCollectionKey, string> = {
+  users: 'users',
+  incomes: 'incomes',
+  expenses: 'expenses',
+  watchlist: 'watchlist_items',
+  holdings: 'holdings',
+  notifications: 'captured_notifications',
+  passwordResetOtps: 'password_reset_otps',
+  emailVerificationOtps: 'email_verification_otps',
+  budgets: 'user_budgets',
+};
+
+const COLLECTION_BY_TABLE = Object.fromEntries(
+  Object.entries(TABLE_BY_COLLECTION).map(([collection, table]) => [table, collection]),
+) as Record<string, StoreCollectionKey>;
+
+type AnyRecord = { id: RecordId; user_id?: string };
+
+interface JournalEntry {
+  collection: StoreCollectionKey;
+  id: string;
+  existed: boolean;
+  before: AnyRecord | null;
+}
+
+interface MutationJournal {
+  entries: Map<string, JournalEntry>;
+  arrayBefore: Map<StoreCollectionKey, AnyRecord[]>;
+}
+
+export interface RowDelta {
+  inserts: Array<{ collection: StoreCollectionKey; row: AnyRecord }>;
+  updates: Array<{ collection: StoreCollectionKey; row: AnyRecord; before: AnyRecord | null }>;
+  deletes: Array<{ collection: StoreCollectionKey; id: string; before: AnyRecord | null }>;
+  touchedRows: number;
+}
+
+// Row-level sync state. knownRefs/knownIds describe the last state this
+// process has reconciled with TiDB; rowVersions is the optimistic-concurrency
+// guard for every UPDATE/DELETE. A mutation journals only rows it touches,
+// so committing one expense never clones or hashes the whole database.
+const knownIds = new Map<StoreCollectionKey, Set<string>>();
+const knownRefs = new Map<StoreCollectionKey, Map<string, AnyRecord>>();
+const rowVersions = new Map<string, Map<string, number>>();
+let lastChangeSeq = 0;
+const ownChangeSeqs = new Set<number>();
+let activeJournal: MutationJournal | null = null;
+let applyingRemote = false;
+let skipRefreshOnceForTests = false;
+let untrackedDirty = false;
+let lastDeltaStats: RowDelta | null = null;
+
+for (const collection of STORE_COLLECTIONS) {
+  knownIds.set(collection, new Set());
+  knownRefs.set(collection, new Map());
+  rowVersions.set(TABLE_BY_COLLECTION[collection], new Map());
+}
+
+const proxyTarget = new WeakMap<object, object>();
+const recordProxyCache = new WeakMap<object, object>();
+const recordMeta = new WeakMap<object, { collection: StoreCollectionKey; id: string }>();
+
+function unwrap<T>(value: T): T {
+  if (value && typeof value === 'object') {
+    return (proxyTarget.get(value as object) as T) || value;
+  }
+  return value;
+}
+
+function deepUnwrapValue(input: unknown): unknown {
+  const raw = unwrap(input);
+  if (Array.isArray(raw)) return raw.map(deepUnwrapValue);
+  if (raw && typeof raw === 'object' && (raw as object).constructor === Object) {
+    return Object.fromEntries(Object.entries(raw as Record<string, unknown>).map(([k, v]) => [k, deepUnwrapValue(v)]));
+  }
+  return raw;
+}
+
+function cloneRecord<T>(row: T): T {
+  return structuredClone(deepUnwrapValue(row)) as T;
+}
+
+/** Deep-clone a value that may contain store row proxies (structuredClone rejects proxies). */
+export function clonePlain<T>(value: T): T {
+  return structuredClone(deepUnwrapValue(value)) as T;
+}
+
+function journalArray(collection: StoreCollectionKey, current: AnyRecord[]): void {
+  if (applyingRemote) return;
+  if (!activeJournal) {
+    untrackedDirty = true;
+    return;
+  }
+  if (!activeJournal.arrayBefore.has(collection)) {
+    activeJournal.arrayBefore.set(collection, [...current]);
+  }
+}
+
+function journalTouch(collection: StoreCollectionKey, raw: AnyRecord): void {
+  const id = String(raw.id);
+  if (applyingRemote) return;
+  if (!activeJournal) {
+    untrackedDirty = true;
+    return;
+  }
+  const key = `${collection}:${id}`;
+  if (!activeJournal.entries.has(key)) {
+    const existed = knownIds.get(collection)?.has(id) ?? false;
+    activeJournal.entries.set(key, {
+      collection,
+      id,
+      existed,
+      before: existed ? cloneRecord(raw) : null,
+    });
+  }
+}
+
+function wrapNested<T>(value: T, collection: StoreCollectionKey, root: AnyRecord): T {
+  if (!value || typeof value !== 'object') return value;
+  const raw = unwrap(value) as object;
+  const cached = recordProxyCache.get(raw);
+  if (cached) return cached as T;
+  const proxy = new Proxy(raw, {
+    get(target, prop, receiver) {
+      return wrapNested(Reflect.get(target, prop, receiver), collection, root);
+    },
+    set(target, prop, next) {
+      journalTouch(collection, root);
+      return Reflect.set(target, prop, deepUnwrapValue(next));
+    },
+    deleteProperty(target, prop) {
+      journalTouch(collection, root);
+      return Reflect.deleteProperty(target, prop);
+    },
+  });
+  proxyTarget.set(proxy, raw);
+  recordProxyCache.set(raw, proxy);
+  return proxy as T;
+}
+
+function wrapRecord<T extends AnyRecord>(collection: StoreCollectionKey, row: T): T {
+  if (!row || typeof row !== 'object') return row;
+  const raw = unwrap(row) as T;
+  const cached = recordProxyCache.get(raw);
+  if (cached) return cached as T;
+  const proxy = new Proxy(raw, {
+    get(target, prop, receiver) {
+      const value = Reflect.get(target, prop, receiver);
+      // Nested auth/budget state is part of the root row: mutating it must
+      // journal the root row, not silently escape the delta.
+      if (value && typeof value === 'object') return wrapNested(value, collection, raw);
+      return value;
+    },
+    set(target, prop, next) {
+      journalTouch(collection, raw);
+      return Reflect.set(target, prop, deepUnwrapValue(next));
+    },
+    deleteProperty(target, prop) {
+      journalTouch(collection, raw);
+      return Reflect.deleteProperty(target, prop);
+    },
+  });
+  proxyTarget.set(proxy, raw);
+  recordProxyCache.set(raw, proxy);
+  recordMeta.set(raw, { collection, id: String(raw.id) });
+  recordMeta.set(proxy, { collection, id: String(raw.id) });
+  return proxy as T;
+}
+
+function wrapCollection<T extends AnyRecord>(collection: StoreCollectionKey, rows: T[]): T[] {
+  const rawRows = rows.map((row) => wrapRecord(collection, row));
+  const raw = rawRows as unknown as AnyRecord[];
+  const proxy = new Proxy(raw, {
+    get(target, prop, receiver) {
+      const value = Reflect.get(target, prop, receiver);
+      if (typeof value === 'function') return value.bind(receiver);
+      return value;
+    },
+    set(target, prop, next) {
+      journalArray(collection, target);
+      const value =
+        next && typeof next === 'object' && !Array.isArray(next) && 'id' in (next as AnyRecord)
+          ? wrapRecord(collection, next as AnyRecord)
+          : next;
+      if (value && typeof value === 'object' && 'id' in (value as AnyRecord)) {
+        const row = unwrap(value) as AnyRecord;
+        if (activeJournal && !(knownIds.get(collection)?.has(String(row.id)))) {
+          const key = `${collection}:${String(row.id)}`;
+          if (!activeJournal.entries.has(key)) {
+            activeJournal.entries.set(key, { collection, id: String(row.id), existed: false, before: null });
+          }
+        }
+      }
+      return Reflect.set(target, prop, value);
+    },
+    deleteProperty(target, prop) {
+      journalArray(collection, target);
+      return Reflect.deleteProperty(target, prop);
+    },
+  });
+  proxyTarget.set(proxy, raw);
+  return proxy as unknown as T[];
+}
+
+function markKnown(collection: StoreCollectionKey, row: AnyRecord, version?: number): void {
+  const raw = unwrap(row);
+  const id = String(raw.id);
+  knownIds.get(collection)?.add(id);
+  knownRefs.get(collection)?.set(id, raw);
+  if (version !== undefined) {
+    rowVersions.get(TABLE_BY_COLLECTION[collection])?.set(id, version);
+  }
+}
+
+function forgetKnown(collection: StoreCollectionKey, id: string): void {
+  knownIds.get(collection)?.delete(id);
+  knownRefs.get(collection)?.delete(id);
+  rowVersions.get(TABLE_BY_COLLECTION[collection])?.delete(id);
+}
+
+function rebuildKnownState(): void {
+  for (const collection of STORE_COLLECTIONS) {
+    knownIds.get(collection)?.clear();
+    knownRefs.get(collection)?.clear();
+    const rows = (store as unknown as Record<StoreCollectionKey, AnyRecord[]>)[collection] || [];
+    for (const row of rows) markKnown(collection, row);
+  }
+}
+
+function planRowDelta(journal: MutationJournal): RowDelta {
+  const inserts: RowDelta['inserts'] = [];
+  const updates: RowDelta['updates'] = [];
+  const deletes: RowDelta['deletes'] = [];
+
+  for (const collection of STORE_COLLECTIONS) {
+    const rows = (store as unknown as Record<StoreCollectionKey, AnyRecord[]>)[collection] || [];
+    const current = new Map<string, AnyRecord>();
+    for (const row of rows) current.set(String(row.id), unwrap(row));
+    const known = knownIds.get(collection) || new Set<string>();
+    const refs = knownRefs.get(collection) || new Map<string, AnyRecord>();
+    const arrayBefore = journal.arrayBefore.get(collection) || [];
+
+    for (const [id, row] of current) {
+      const entry = journal.entries.get(`${collection}:${id}`);
+      if (!known.has(id)) {
+        inserts.push({ collection, row });
+      } else if (entry?.existed || refs.get(id) !== row) {
+        updates.push({ collection, row, before: entry?.before ?? (refs.get(id) ? cloneRecord(refs.get(id)!) : null) });
+      }
+    }
+    for (const id of known) {
+      if (!current.has(id)) {
+        const entry = journal.entries.get(`${collection}:${id}`);
+        const removed = arrayBefore.find((row) => String(row.id) === id);
+        deletes.push({
+          collection,
+          id,
+          before: entry?.before ?? (removed ? cloneRecord(removed) : refs.get(id) ? cloneRecord(refs.get(id)!) : null),
+        });
+      }
+    }
+  }
+
+  return {
+    inserts,
+    updates,
+    deletes,
+    touchedRows: inserts.length + updates.length + deletes.length,
+  };
+}
+
+function rollbackJournal(journal: MutationJournal): void {
+  applyingRemote = true;
+  try {
+  // Restore mutated/replaced/deleted row contents in place first, then the
+  // collection arrays (order + membership) captured on first array touch.
+  for (const entry of journal.entries.values()) {
+    if (!entry.existed || !entry.before) continue;
+    const knownRef = knownRefs.get(entry.collection)?.get(entry.id);
+    const currentRows = (store as unknown as Record<StoreCollectionKey, AnyRecord[]>)[entry.collection] || [];
+    const current = currentRows.find((row) => String(row.id) === entry.id);
+    const target = unwrap(current || knownRef) as AnyRecord | undefined;
+    if (!target) continue;
+    for (const key of Object.keys(target)) delete (target as Record<string, unknown>)[key];
+    Object.assign(target, cloneRecord(entry.before));
+  }
+  for (const [collection, before] of journal.arrayBefore) {
+    (store as unknown as Record<StoreCollectionKey, AnyRecord[]>)[collection] = [...before];
+  }
+  // Rows inserted into a collection whose array was never journaled through
+  // the proxy (defensive) are removed explicitly.
+  for (const entry of journal.entries.values()) {
+    if (entry.existed) continue;
+    const rows = (store as unknown as Record<StoreCollectionKey, AnyRecord[]>)[entry.collection] || [];
+    if (rows.some((row) => String(row.id) === entry.id) && !journal.arrayBefore.has(entry.collection)) {
+      (store as unknown as Record<StoreCollectionKey, AnyRecord[]>)[entry.collection] =
+        rows.filter((row) => String(row.id) !== entry.id);
+    }
+  }
+  } finally {
+    applyingRemote = false;
+  }
+}
+
 export class InMemoryStore {
-  users: UserRecord[] = [];
-  incomes: IncomeRecord[] = [];
-  expenses: ExpenseRecord[] = [];
-  watchlist: WatchlistRecord[] = [];
-  holdings: HoldingRecord[] = [];
-  notifications: CapturedNotificationRecord[] = [];
-  passwordResetOtps: PasswordResetOtpRecord[] = [];
-  emailVerificationOtps: EmailVerificationOtpRecord[] = [];
-  budgets: UserBudgetRecord[] = [];
+  declare users: UserRecord[];
+  declare incomes: IncomeRecord[];
+  declare expenses: ExpenseRecord[];
+  declare watchlist: WatchlistRecord[];
+  declare holdings: HoldingRecord[];
+  declare notifications: CapturedNotificationRecord[];
+  declare passwordResetOtps: PasswordResetOtpRecord[];
+  declare emailVerificationOtps: EmailVerificationOtpRecord[];
+  declare budgets: UserBudgetRecord[];
+
+  constructor() {
+    const backing = {} as Record<StoreCollectionKey, AnyRecord[]>;
+    for (const collection of STORE_COLLECTIONS) {
+      backing[collection] = wrapCollection(collection, []);
+      Object.defineProperty(this, collection, {
+        enumerable: true,
+        configurable: true,
+        get: () => backing[collection],
+        set: (rows: AnyRecord[]) => {
+          journalArray(collection, backing[collection]);
+          backing[collection] = wrapCollection(collection, Array.isArray(rows) ? rows : []);
+        },
+      });
+    }
+  }
 
   private nextIds = {
     user: 1,
@@ -218,16 +548,17 @@ export class InMemoryStore {
   }
 
   snapshot(): StoreSnapshot {
+    const raw = <T extends AnyRecord>(rows: T[]): T[] => rows.map((row) => unwrap(row));
     return {
-      users: this.users,
-      incomes: this.incomes,
-      expenses: this.expenses,
-      watchlist: this.watchlist,
-      holdings: this.holdings,
-      notifications: this.notifications,
-      passwordResetOtps: this.passwordResetOtps,
-      emailVerificationOtps: this.emailVerificationOtps,
-      budgets: this.budgets,
+      users: raw(this.users),
+      incomes: raw(this.incomes),
+      expenses: raw(this.expenses),
+      watchlist: raw(this.watchlist),
+      holdings: raw(this.holdings),
+      notifications: raw(this.notifications),
+      passwordResetOtps: raw(this.passwordResetOtps),
+      emailVerificationOtps: raw(this.emailVerificationOtps),
+      budgets: raw(this.budgets),
       nextIds: { ...this.nextIds },
     };
   }
@@ -311,6 +642,15 @@ export class InMemoryStore {
     this.emailVerificationOtps = [];
     this.budgets = [];
     lastSyncedRows.clear();
+    for (const collection of STORE_COLLECTIONS) {
+      knownIds.get(collection)?.clear();
+      knownRefs.get(collection)?.clear();
+      rowVersions.get(TABLE_BY_COLLECTION[collection])?.clear();
+    }
+    lastChangeSeq = 0;
+    ownChangeSeqs.clear();
+    untrackedDirty = false;
+    lastDeltaStats = null;
     idempotencyCache.clear();
     this.nextIds = {
       user: 1,
@@ -378,6 +718,8 @@ export interface StoreStatus {
   degraded: boolean;
   lastSyncAt: string | null;
   lastError: string | null;
+  changeSeq: number;
+  lastDeltaTouchedRows: number | null;
 }
 
 interface RowSyncMeta {
@@ -406,7 +748,7 @@ type SyncOutcome = 'committed' | 'reconciled' | 'failed';
 
 function cloneStoreSnapshot(snap: StoreSnapshot = store.snapshot()): StoreSnapshot {
   return {
-    users: snap.users.map((u) => structuredClone(u)),
+    users: snap.users.map((u) => clonePlain(u)),
     incomes: snap.incomes.map((i) => ({ ...i })),
     expenses: snap.expenses.map((e) => ({ ...e })),
     watchlist: snap.watchlist.map((w) => ({ ...w })),
@@ -545,6 +887,7 @@ const CREATE_TABLE_STATEMENTS = [
     profile_photo MEDIUMTEXT NULL,
     token_version INT NOT NULL DEFAULT 1,
     auth_state_json MEDIUMTEXT NULL,
+    row_version BIGINT NOT NULL DEFAULT 1,
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP
   )`,
   `CREATE TABLE IF NOT EXISTS incomes (
@@ -553,6 +896,7 @@ const CREATE_TABLE_STATEMENTS = [
     amount DECIMAL(19,2) NOT NULL,
     source VARCHAR(100) NOT NULL DEFAULT 'Salary',
     note VARCHAR(255) NULL,
+    row_version BIGINT NOT NULL DEFAULT 1,
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
     INDEX idx_incomes_user (user_id)
   )`,
@@ -562,6 +906,7 @@ const CREATE_TABLE_STATEMENTS = [
     amount DECIMAL(19,2) NOT NULL,
     category VARCHAR(100) NOT NULL,
     description VARCHAR(255) NULL,
+    row_version BIGINT NOT NULL DEFAULT 1,
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
     INDEX idx_expenses_user (user_id)
   )`,
@@ -571,6 +916,7 @@ const CREATE_TABLE_STATEMENTS = [
     asset_name VARCHAR(100) NOT NULL,
     asset_type VARCHAR(50) NOT NULL,
     asset_symbol VARCHAR(50) NULL,
+    row_version BIGINT NOT NULL DEFAULT 1,
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
     INDEX idx_watchlist_user (user_id)
   )`,
@@ -583,6 +929,7 @@ const CREATE_TABLE_STATEMENTS = [
     asset_currency VARCHAR(10) NOT NULL DEFAULT 'INR',
     quantity DECIMAL(19,8) NOT NULL,
     average_buy_price DECIMAL(19,2) NOT NULL,
+    row_version BIGINT NOT NULL DEFAULT 1,
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
     INDEX idx_holdings_user (user_id)
   )`,
@@ -604,6 +951,7 @@ const CREATE_TABLE_STATEMENTS = [
     dedup_reason VARCHAR(255) NULL,
     linked_tx_id VARCHAR(64) NULL,
     linked_capture_id VARCHAR(64) NULL,
+    row_version BIGINT NOT NULL DEFAULT 1,
     received_at DATETIME DEFAULT CURRENT_TIMESTAMP,
     INDEX idx_notif_user (user_id)
   )`,
@@ -615,6 +963,7 @@ const CREATE_TABLE_STATEMENTS = [
     attempts INT NOT NULL DEFAULT 0,
     used TINYINT(1) NOT NULL DEFAULT 0,
     expires_at DATETIME NOT NULL,
+    row_version BIGINT NOT NULL DEFAULT 1,
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
     INDEX idx_otp_user (user_id)
   )`,
@@ -626,6 +975,7 @@ const CREATE_TABLE_STATEMENTS = [
     attempts INT NOT NULL DEFAULT 0,
     used TINYINT(1) NOT NULL DEFAULT 0,
     expires_at DATETIME NOT NULL,
+    row_version BIGINT NOT NULL DEFAULT 1,
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
     INDEX idx_email_otp_user (user_id)
   )`,
@@ -635,6 +985,7 @@ const CREATE_TABLE_STATEMENTS = [
     overall_limit DECIMAL(19,2) NULL,
     category_limits_json TEXT NOT NULL,
     custom_categories_json TEXT NOT NULL,
+    row_version BIGINT NOT NULL DEFAULT 1,
     updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
   )`,
 ];
@@ -1011,188 +1362,121 @@ function parseAuthState(raw: unknown): Partial<UserRecord> {
   } catch { return {}; }
 }
 
-async function loadFromMysql(pool: Pool): Promise<void> {
-  const [userRows] = await q<RowDataPacket[]>(pool as never, 'SELECT * FROM users ORDER BY id ASC');
-  const [incRows] = await q<RowDataPacket[]>(pool as never, 'SELECT * FROM incomes ORDER BY id ASC');
-  const [expRows] = await q<RowDataPacket[]>(pool as never, 'SELECT * FROM expenses ORDER BY id ASC');
-  const [wlRows] = await q<RowDataPacket[]>(pool as never, 'SELECT * FROM watchlist_items ORDER BY id ASC');
-  const [holdRows] = await q<RowDataPacket[]>(pool as never, 'SELECT * FROM holdings ORDER BY id ASC');
-  const [notifRows] = await q<RowDataPacket[]>(pool as never, 'SELECT * FROM captured_notifications ORDER BY id ASC');
-  const [otpRows] = await q<RowDataPacket[]>(pool as never, 'SELECT * FROM password_reset_otps ORDER BY id ASC');
-  const [emailOtpRows] = await q<RowDataPacket[]>(pool as never, 'SELECT * FROM email_verification_otps ORDER BY id ASC');
-  const [budgetRows] = await q<RowDataPacket[]>(pool as never, 'SELECT * FROM user_budgets ORDER BY id ASC');
 
-  store.restore({
-    users: userRows.map((r: RowDataPacket) => ({
-      id: parseId(r.id),
-      user_id: String(r.user_id),
-      name: String(r.name),
-      email: r.email ? String(r.email) : null,
-      phone: r.phone ? String(r.phone) : null,
-      email_verified: Boolean(r.email_verified),
-      pending_email: r.pending_email ? String(r.pending_email) : null,
-      password_hash: String(r.password_hash),
-      profile_photo: r.profile_photo ? String(r.profile_photo) : null,
-      token_version: r.token_version !== undefined && r.token_version !== null ? Number(r.token_version) : 1,
-      ...parseAuthState(r.auth_state_json),
-      created_at: fromMysqlDatetime(r.created_at),
-    })),
-    incomes: incRows.map((r: RowDataPacket) => ({
-      id: parseId(r.id),
-      user_id: String(r.user_id),
-      amount: Number(r.amount),
-      source: String(r.source || 'Salary'),
-      note: r.note ? String(r.note) : null,
-      created_at: fromMysqlDatetime(r.created_at),
-    })),
-    expenses: expRows.map((r: RowDataPacket) => ({
-      id: parseId(r.id),
-      user_id: String(r.user_id),
-      amount: Number(r.amount),
-      category: String(r.category),
-      description: r.description ? String(r.description) : null,
-      created_at: fromMysqlDatetime(r.created_at),
-    })),
-    watchlist: wlRows.map((r: RowDataPacket) => ({
-      id: parseId(r.id),
-      user_id: String(r.user_id),
-      asset_name: String(r.asset_name),
-      asset_type: String(r.asset_type),
-      asset_symbol: r.asset_symbol ? String(r.asset_symbol) : null,
-      created_at: fromMysqlDatetime(r.created_at),
-    })),
-    holdings: holdRows.map((r: RowDataPacket) => ({
-      id: parseId(r.id),
-      user_id: String(r.user_id),
-      asset_name: String(r.asset_name),
-      asset_symbol: String(r.asset_symbol),
-      asset_type: String(r.asset_type || 'Stock'),
-      asset_currency: r.asset_currency ? String(r.asset_currency).toUpperCase() : 'INR',
-      quantity: Number(r.quantity),
-      average_buy_price: Number(r.average_buy_price),
-      created_at: fromMysqlDatetime(r.created_at),
-    })),
-    notifications: notifRows.map((r: RowDataPacket) => ({
-      id: parseId(r.id),
-      user_id: String(r.user_id),
-      package_name: String(r.package_name || 'unknown'),
-      app_name: String(r.app_name || 'Notification'),
-      source_kind: String(r.source_kind || 'other'),
-      title: r.title ? String(r.title) : null,
-      raw_text: String(r.raw_text || ''),
-      fingerprint: String(r.fingerprint || ''),
-      utr_ref: r.utr_ref ? String(r.utr_ref) : null,
-      tx_type: String(r.tx_type || 'ignored'),
-      amount: r.amount === null || r.amount === undefined ? null : Number(r.amount),
-      category: r.category ? String(r.category) : null,
-      counterparty: r.counterparty ? String(r.counterparty) : null,
-      status: String(r.status || 'ignored'),
-      dedup_reason: r.dedup_reason ? String(r.dedup_reason) : null,
-      linked_tx_id: r.linked_tx_id === null || r.linked_tx_id === undefined ? null : parseId(r.linked_tx_id),
-      linked_capture_id:
-        r.linked_capture_id === null || r.linked_capture_id === undefined ? null : parseId(r.linked_capture_id),
-      received_at: fromMysqlDatetime(r.received_at),
-    })),
-    passwordResetOtps: otpRows.map((r: RowDataPacket) => ({
-      id: parseId(r.id),
-      user_id: String(r.user_id),
-      email: String(r.email),
-      otp_hash: String(r.otp_hash),
-      attempts: Number(r.attempts || 0),
-      used: Boolean(r.used),
-      expires_at: fromMysqlDatetime(r.expires_at),
-      created_at: fromMysqlDatetime(r.created_at),
-    })),
-    emailVerificationOtps: emailOtpRows.map((r: RowDataPacket) => ({
-      id: parseId(r.id),
-      user_id: String(r.user_id),
-      email: String(r.email),
-      otp_hash: String(r.otp_hash),
-      attempts: Number(r.attempts || 0),
-      used: Boolean(r.used),
-      expires_at: fromMysqlDatetime(r.expires_at),
-      created_at: fromMysqlDatetime(r.created_at),
-    })),
-    budgets: budgetRows.map((r: RowDataPacket) => {
+function mapDbRow(collection: StoreCollectionKey, r: RowDataPacket): AnyRecord {
+  switch (collection) {
+    case 'users':
+      return {
+        id: parseId(r.id), user_id: String(r.user_id), name: String(r.name),
+        email: r.email ? String(r.email) : null, phone: r.phone ? String(r.phone) : null,
+        email_verified: Boolean(r.email_verified), pending_email: r.pending_email ? String(r.pending_email) : null,
+        password_hash: String(r.password_hash), profile_photo: r.profile_photo ? String(r.profile_photo) : null,
+        token_version: r.token_version !== undefined && r.token_version !== null ? Number(r.token_version) : 1,
+        ...parseAuthState(r.auth_state_json), created_at: fromMysqlDatetime(r.created_at),
+      } as unknown as AnyRecord;
+    case 'incomes':
+      return { id: parseId(r.id), user_id: String(r.user_id), amount: Number(r.amount), source: String(r.source || 'Salary'), note: r.note ? String(r.note) : null, created_at: fromMysqlDatetime(r.created_at) } as unknown as AnyRecord;
+    case 'expenses':
+      return { id: parseId(r.id), user_id: String(r.user_id), amount: Number(r.amount), category: String(r.category), description: r.description ? String(r.description) : null, created_at: fromMysqlDatetime(r.created_at) } as unknown as AnyRecord;
+    case 'watchlist':
+      return { id: parseId(r.id), user_id: String(r.user_id), asset_name: String(r.asset_name), asset_type: String(r.asset_type), asset_symbol: r.asset_symbol ? String(r.asset_symbol) : null, created_at: fromMysqlDatetime(r.created_at) } as unknown as AnyRecord;
+    case 'holdings':
+      return { id: parseId(r.id), user_id: String(r.user_id), asset_name: String(r.asset_name), asset_symbol: String(r.asset_symbol), asset_type: String(r.asset_type || 'Stock'), asset_currency: r.asset_currency ? String(r.asset_currency).toUpperCase() : 'INR', quantity: Number(r.quantity), average_buy_price: Number(r.average_buy_price), created_at: fromMysqlDatetime(r.created_at) } as unknown as AnyRecord;
+    case 'notifications':
+      return {
+        id: parseId(r.id), user_id: String(r.user_id), package_name: String(r.package_name || 'unknown'),
+        app_name: String(r.app_name || 'Notification'), source_kind: String(r.source_kind || 'other'),
+        title: r.title ? String(r.title) : null, raw_text: String(r.raw_text || ''), fingerprint: String(r.fingerprint || ''),
+        utr_ref: r.utr_ref ? String(r.utr_ref) : null, tx_type: String(r.tx_type || 'ignored'),
+        amount: r.amount === null || r.amount === undefined ? null : Number(r.amount),
+        category: r.category ? String(r.category) : null, counterparty: r.counterparty ? String(r.counterparty) : null,
+        status: String(r.status || 'ignored'), dedup_reason: r.dedup_reason ? String(r.dedup_reason) : null,
+        linked_tx_id: r.linked_tx_id === null || r.linked_tx_id === undefined ? null : parseId(r.linked_tx_id),
+        linked_capture_id: r.linked_capture_id === null || r.linked_capture_id === undefined ? null : parseId(r.linked_capture_id),
+        received_at: fromMysqlDatetime(r.received_at),
+      } as unknown as AnyRecord;
+    case 'passwordResetOtps':
+    case 'emailVerificationOtps':
+      return { id: parseId(r.id), user_id: String(r.user_id), email: String(r.email), otp_hash: String(r.otp_hash), attempts: Number(r.attempts || 0), used: Boolean(r.used), expires_at: fromMysqlDatetime(r.expires_at), created_at: fromMysqlDatetime(r.created_at) } as unknown as AnyRecord;
+    case 'budgets': {
       let categoryLimits: Record<string, number | null> = {};
       let customCategories: string[] = [];
-      try {
-        categoryLimits = JSON.parse(String(r.category_limits_json || '{}')) as Record<string, number | null>;
-      } catch {
-        categoryLimits = {};
-      }
+      try { categoryLimits = JSON.parse(String(r.category_limits_json || '{}')) as Record<string, number | null>; } catch { categoryLimits = {}; }
       try {
         const parsedCats = JSON.parse(String(r.custom_categories_json || '[]'));
         if (Array.isArray(parsedCats)) customCategories = parsedCats.map((c) => String(c));
-      } catch {
-        customCategories = [];
-      }
-      return {
-        id: parseId(r.id),
-        user_id: String(r.user_id),
-        overall_limit: r.overall_limit === null || r.overall_limit === undefined ? null : Number(r.overall_limit),
-        category_limits: categoryLimits,
-        custom_categories: customCategories,
-        updated_at: fromMysqlDatetime(r.updated_at),
-      };
-    }),
-  });
-  recordSnapshotHashes();
-}
-
-async function syncTableDiff<T extends { id: RecordId; user_id?: string }>(
-  conn: mysql.PoolConnection,
-  tableName: string,
-  rows: T[],
-  ops: {
-    insertSql: string;
-    insertParams: (row: T) => unknown[];
-    updateSql: string;
-    updateParams: (row: T) => unknown[];
-    updateWithPhotoSql?: string;
-    updateWithPhotoParams?: (row: T) => unknown[];
-  },
-  precomputedRows?: Map<string, RowSyncMeta>,
-): Promise<boolean> {
-  const prev = lastSyncedRows.get(tableName) || new Map<string, RowSyncMeta>();
-  const currentIds = new Set(rows.map((r) => String(r.id)));
-  const deletedIds: string[] = [];
-  for (const prevId of prev.keys()) {
-    if (!currentIds.has(prevId)) deletedIds.push(prevId);
-  }
-
-  let changed = false;
-  for (const deletedId of deletedIds) {
-    const owner = prev.get(deletedId)?.userId;
-    // User-checked delete: a stale instance must not delete another user's row.
-    if (owner) await q(conn as never, `DELETE FROM ${tableName} WHERE id = ? AND user_id = ?`, [deletedId, owner]);
-    else await q(conn as never, `DELETE FROM ${tableName} WHERE id = ?`, [deletedId]);
-    changed = true;
-  }
-
-  for (const row of rows) {
-    const idStr = String(row.id);
-    const nextMeta =
-      precomputedRows?.get(idStr) ??
-      computeRowSyncMeta(tableName, row as unknown as Record<string, unknown>);
-    const prevMeta = prev.get(idStr);
-    if (!prevMeta) {
-      // Explicit INSERT (never ON DUPLICATE KEY UPDATE) prevents silently overwriting another instance's row on ID collision
-      await q(conn as never, ops.insertSql, ops.insertParams(row));
-      changed = true;
-    } else {
-      const metaChanged = prevMeta.digest !== nextMeta.digest;
-      const photoChanged = tableName === 'users' && prevMeta.photoRef !== nextMeta.photoRef;
-      if (photoChanged && ops.updateWithPhotoSql && ops.updateWithPhotoParams) {
-        await checkedUpdate(conn, ops.updateWithPhotoSql, ops.updateWithPhotoParams(row));
-        changed = true;
-      } else if (metaChanged) {
-        await checkedUpdate(conn, ops.updateSql, ops.updateParams(row));
-        changed = true;
-      }
+      } catch { customCategories = []; }
+      return { id: parseId(r.id), user_id: String(r.user_id), overall_limit: r.overall_limit === null || r.overall_limit === undefined ? null : Number(r.overall_limit), category_limits: categoryLimits, custom_categories: customCategories, updated_at: fromMysqlDatetime(r.updated_at) } as unknown as AnyRecord;
     }
   }
-  return changed;
+}
+
+async function loadFromMysql(pool: Pool): Promise<void> {
+  const loaded = {} as Record<StoreCollectionKey, AnyRecord[]>;
+  const versions = {} as Record<StoreCollectionKey, Map<string, number>>;
+  for (const collection of STORE_COLLECTIONS) {
+    const table = TABLE_BY_COLLECTION[collection];
+    const [rows] = await q<RowDataPacket[]>(pool as never, `SELECT * FROM ${table} ORDER BY id ASC`);
+    loaded[collection] = rows.map((r: RowDataPacket) => mapDbRow(collection, r));
+    versions[collection] = new Map(rows.map((r: RowDataPacket) => [String(r.id), Number(r.row_version || 1)]));
+  }
+  applyingRemote = true;
+  try { store.restore(loaded as unknown as Partial<StoreSnapshot>); } finally { applyingRemote = false; }
+  rebuildKnownState();
+  for (const collection of STORE_COLLECTIONS) {
+    const tableVersions = rowVersions.get(TABLE_BY_COLLECTION[collection])!;
+    tableVersions.clear();
+    for (const [id, version] of versions[collection]) tableVersions.set(id, version);
+  }
+  recordSnapshotHashes();
+  try {
+    const [seqRows] = await q<RowDataPacket[]>(pool as never, 'SELECT COALESCE(MAX(seq), 0) AS max_seq FROM store_changes');
+    lastChangeSeq = Number(seqRows[0]?.max_seq || 0);
+  } catch {
+    lastChangeSeq = 0;
+  }
+  ownChangeSeqs.clear();
+  untrackedDirty = false;
+}
+
+/**
+ * Row-level schema (v3): optimistic-concurrency version on every table plus
+ * an append-only change log with tombstones. Other instances replay only
+ * rows changed since their last seq instead of reloading/overwriting a
+ * whole snapshot. Idempotent; safe on every boot and deploy overlap.
+ */
+async function ensureRowLevelSchema(pool: Pool): Promise<void> {
+  await q(pool as never, `CREATE TABLE IF NOT EXISTS store_changes (
+    seq BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    table_name VARCHAR(64) NOT NULL,
+    row_id VARCHAR(64) NOT NULL,
+    action VARCHAR(10) NOT NULL,
+    row_version BIGINT NOT NULL DEFAULT 1,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    INDEX idx_store_changes_seq (seq)
+  )`);
+  for (const collection of STORE_COLLECTIONS) {
+    const table = TABLE_BY_COLLECTION[collection];
+    const [cols] = await q<RowDataPacket[]>(pool as never, `SHOW COLUMNS FROM ${table} LIKE 'row_version'`);
+    if (!Array.isArray(cols) || cols.length === 0) {
+      await q(pool as never, `ALTER TABLE ${table} ADD COLUMN row_version BIGINT NOT NULL DEFAULT 1`);
+    }
+    const indexName = `idx_${table}_user_created`;
+    const dateColumn = collection === 'notifications' ? 'received_at' : collection === 'budgets' ? 'updated_at' : 'created_at';
+    const [indexes] = await q<RowDataPacket[]>(
+      pool as never,
+      'SELECT INDEX_NAME FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND INDEX_NAME = ?',
+      [table, indexName],
+    );
+    if (!Array.isArray(indexes) || indexes.length === 0) {
+      await q(pool as never, `CREATE INDEX ${indexName} ON ${table} (user_id, ${dateColumn})`).catch(() => {});
+    }
+  }
+  await q(pool as never, `CREATE TABLE IF NOT EXISTS schema_migrations (version INT PRIMARY KEY, applied_at DATETIME DEFAULT CURRENT_TIMESTAMP)`);
+  await q(pool as never, 'INSERT IGNORE INTO schema_migrations (version) VALUES (3)');
+  // Change-log retention: 30 days is far beyond any deploy overlap; an
+  // instance offline longer than that detects the gap and full-reloads.
+  await q(pool as never, 'DELETE FROM store_changes WHERE created_at < DATE_SUB(NOW(), INTERVAL 30 DAY)').catch(() => {});
 }
 
 async function checkedUpdate(conn: mysql.PoolConnection, sql: string, params: unknown[]): Promise<void> {
@@ -1229,196 +1513,343 @@ function isAmbiguousCommitError(err: unknown): boolean {
   );
 }
 
-async function syncStoreToMysql(frozen: StoreSnapshot): Promise<SyncOutcome> {
+
+interface RowOps {
+  insertSql: string;
+  insertParams: (row: AnyRecord) => unknown[];
+  updateSql: string;
+  updateParams: (row: AnyRecord) => unknown[];
+  updateWithPhotoSql?: string;
+  updateWithPhotoParams?: (row: AnyRecord) => unknown[];
+}
+
+function rowOps(collection: StoreCollectionKey): RowOps {
+  switch (collection) {
+    case 'users': return {
+      insertSql: `INSERT INTO users (id, user_id, name, email, phone, email_verified, pending_email, password_hash, profile_photo, token_version, auth_state_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      insertParams: (r) => { const u = r as unknown as UserRecord; return [u.id, u.user_id, u.name, u.email, u.phone, u.email_verified ? 1 : 0, u.pending_email ?? null, u.password_hash, u.profile_photo, u.token_version ?? 1, JSON.stringify(authStateOf(u)), toMysqlDatetime(u.created_at)]; },
+      updateSql: `UPDATE users SET name = ?, email = ?, phone = ?, email_verified = ?, pending_email = ?, password_hash = ?, token_version = ?, auth_state_json = ?, created_at = ? WHERE id = ? AND user_id = ?`,
+      updateParams: (r) => { const u = r as unknown as UserRecord; return [u.name, u.email, u.phone, u.email_verified ? 1 : 0, u.pending_email ?? null, u.password_hash, u.token_version ?? 1, JSON.stringify(authStateOf(u)), toMysqlDatetime(u.created_at), u.id, u.user_id]; },
+      updateWithPhotoSql: `UPDATE users SET name = ?, email = ?, phone = ?, email_verified = ?, pending_email = ?, password_hash = ?, profile_photo = ?, token_version = ?, auth_state_json = ?, created_at = ? WHERE id = ? AND user_id = ?`,
+      updateWithPhotoParams: (r) => { const u = r as unknown as UserRecord; return [u.name, u.email, u.phone, u.email_verified ? 1 : 0, u.pending_email ?? null, u.password_hash, u.profile_photo, u.token_version ?? 1, JSON.stringify(authStateOf(u)), toMysqlDatetime(u.created_at), u.id, u.user_id]; },
+    };
+    case 'incomes': return {
+      insertSql: `INSERT INTO incomes (id, user_id, amount, source, note, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
+      insertParams: (r) => { const i = r as unknown as IncomeRecord; return [i.id, i.user_id, i.amount, i.source, i.note ?? null, toMysqlDatetime(i.created_at)]; },
+      updateSql: `UPDATE incomes SET amount = ?, source = ?, note = ?, created_at = ? WHERE id = ? AND user_id = ?`,
+      updateParams: (r) => { const i = r as unknown as IncomeRecord; return [i.amount, i.source, i.note ?? null, toMysqlDatetime(i.created_at), i.id, i.user_id]; },
+    };
+    case 'expenses': return {
+      insertSql: `INSERT INTO expenses (id, user_id, amount, category, description, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
+      insertParams: (r) => { const e = r as unknown as ExpenseRecord; return [e.id, e.user_id, e.amount, e.category, e.description, toMysqlDatetime(e.created_at)]; },
+      updateSql: `UPDATE expenses SET amount = ?, category = ?, description = ?, created_at = ? WHERE id = ? AND user_id = ?`,
+      updateParams: (r) => { const e = r as unknown as ExpenseRecord; return [e.amount, e.category, e.description, toMysqlDatetime(e.created_at), e.id, e.user_id]; },
+    };
+    case 'watchlist': return {
+      insertSql: `INSERT INTO watchlist_items (id, user_id, asset_name, asset_type, asset_symbol, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
+      insertParams: (r) => { const w = r as unknown as WatchlistRecord; return [w.id, w.user_id, w.asset_name, w.asset_type, w.asset_symbol, toMysqlDatetime(w.created_at)]; },
+      updateSql: `UPDATE watchlist_items SET asset_name = ?, asset_type = ?, asset_symbol = ?, created_at = ? WHERE id = ? AND user_id = ?`,
+      updateParams: (r) => { const w = r as unknown as WatchlistRecord; return [w.asset_name, w.asset_type, w.asset_symbol, toMysqlDatetime(w.created_at), w.id, w.user_id]; },
+    };
+    case 'holdings': return {
+      insertSql: `INSERT INTO holdings (id, user_id, asset_name, asset_symbol, asset_type, asset_currency, quantity, average_buy_price, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      insertParams: (r) => { const h = r as unknown as HoldingRecord; return [h.id, h.user_id, h.asset_name, h.asset_symbol, h.asset_type, h.asset_currency || 'INR', h.quantity, h.average_buy_price, toMysqlDatetime(h.created_at)]; },
+      updateSql: `UPDATE holdings SET asset_name = ?, asset_symbol = ?, asset_type = ?, asset_currency = ?, quantity = ?, average_buy_price = ?, created_at = ? WHERE id = ? AND user_id = ?`,
+      updateParams: (r) => { const h = r as unknown as HoldingRecord; return [h.asset_name, h.asset_symbol, h.asset_type, h.asset_currency || 'INR', h.quantity, h.average_buy_price, toMysqlDatetime(h.created_at), h.id, h.user_id]; },
+    };
+    case 'notifications': return {
+      insertSql: `INSERT INTO captured_notifications (id, user_id, package_name, app_name, source_kind, title, raw_text, fingerprint, utr_ref, tx_type, amount, category, counterparty, status, dedup_reason, linked_tx_id, linked_capture_id, received_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      insertParams: (r) => { const n = r as unknown as CapturedNotificationRecord; return [n.id, n.user_id, n.package_name, n.app_name, n.source_kind, n.title, n.raw_text, n.fingerprint, n.utr_ref, n.tx_type, n.amount, n.category, n.counterparty, n.status, n.dedup_reason, n.linked_tx_id, n.linked_capture_id, toMysqlDatetime(n.received_at)]; },
+      updateSql: `UPDATE captured_notifications SET package_name = ?, app_name = ?, source_kind = ?, title = ?, raw_text = ?, fingerprint = ?, utr_ref = ?, tx_type = ?, amount = ?, category = ?, counterparty = ?, status = ?, dedup_reason = ?, linked_tx_id = ?, linked_capture_id = ?, received_at = ? WHERE id = ? AND user_id = ?`,
+      updateParams: (r) => { const n = r as unknown as CapturedNotificationRecord; return [n.package_name, n.app_name, n.source_kind, n.title, n.raw_text, n.fingerprint, n.utr_ref, n.tx_type, n.amount, n.category, n.counterparty, n.status, n.dedup_reason, n.linked_tx_id, n.linked_capture_id, toMysqlDatetime(n.received_at), n.id, n.user_id]; },
+    };
+    case 'passwordResetOtps': return {
+      insertSql: `INSERT INTO password_reset_otps (id, user_id, email, otp_hash, attempts, used, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      insertParams: (r) => { const o = r as unknown as PasswordResetOtpRecord; return [o.id, o.user_id, o.email, o.otp_hash, o.attempts, o.used ? 1 : 0, toMysqlDatetime(o.expires_at), toMysqlDatetime(o.created_at)]; },
+      updateSql: `UPDATE password_reset_otps SET email = ?, otp_hash = ?, attempts = ?, used = ?, expires_at = ?, created_at = ? WHERE id = ? AND user_id = ?`,
+      updateParams: (r) => { const o = r as unknown as PasswordResetOtpRecord; return [o.email, o.otp_hash, o.attempts, o.used ? 1 : 0, toMysqlDatetime(o.expires_at), toMysqlDatetime(o.created_at), o.id, o.user_id]; },
+    };
+    case 'emailVerificationOtps': return {
+      insertSql: `INSERT INTO email_verification_otps (id, user_id, email, otp_hash, attempts, used, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      insertParams: (r) => { const o = r as unknown as EmailVerificationOtpRecord; return [o.id, o.user_id, o.email, o.otp_hash, o.attempts, o.used ? 1 : 0, toMysqlDatetime(o.expires_at), toMysqlDatetime(o.created_at)]; },
+      updateSql: `UPDATE email_verification_otps SET email = ?, otp_hash = ?, attempts = ?, used = ?, expires_at = ?, created_at = ? WHERE id = ? AND user_id = ?`,
+      updateParams: (r) => { const o = r as unknown as EmailVerificationOtpRecord; return [o.email, o.otp_hash, o.attempts, o.used ? 1 : 0, toMysqlDatetime(o.expires_at), toMysqlDatetime(o.created_at), o.id, o.user_id]; },
+    };
+    case 'budgets': return {
+      insertSql: `INSERT INTO user_budgets (id, user_id, overall_limit, category_limits_json, custom_categories_json, updated_at) VALUES (?, ?, ?, ?, ?, ?)`,
+      insertParams: (r) => { const b = r as unknown as UserBudgetRecord; return [b.id, b.user_id, b.overall_limit, JSON.stringify(b.category_limits || {}), JSON.stringify(b.custom_categories || []), toMysqlDatetime(b.updated_at)]; },
+      updateSql: `UPDATE user_budgets SET overall_limit = ?, category_limits_json = ?, custom_categories_json = ?, updated_at = ? WHERE id = ? AND user_id = ?`,
+      updateParams: (r) => { const b = r as unknown as UserBudgetRecord; return [b.overall_limit, JSON.stringify(b.category_limits || {}), JSON.stringify(b.custom_categories || []), toMysqlDatetime(b.updated_at), b.id, b.user_id]; },
+    };
+  }
+}
+
+function versionedInsertSql(sql: string): string {
+  return sql.replace(/\)\s*VALUES\s*\(([^)]*)\)/i, (_m, values: string) => `, row_version) VALUES (${values}, 1)`);
+}
+
+function versionedUpdateSql(sql: string): string {
+  return sql.replace(/\bSET\s+/i, 'SET row_version = row_version + 1, ') + ' AND row_version = ?';
+}
+
+async function insertChangeLog(
+  conn: mysql.PoolConnection,
+  collection: StoreCollectionKey,
+  id: string,
+  action: 'upsert' | 'delete',
+  version: number,
+): Promise<void> {
+  const [res] = await q<[{ insertId?: number }]>(conn as never,
+    'INSERT INTO store_changes (table_name, row_id, action, row_version) VALUES (?, ?, ?, ?)',
+    [TABLE_BY_COLLECTION[collection], id, action, version]);
+  if (res?.insertId) ownChangeSeqs.add(Number(res.insertId));
+}
+
+function applyDeltaToKnown(delta: RowDelta): void {
+  for (const { collection, row } of delta.inserts) {
+    markKnown(collection, row, 1);
+    lastSyncedRows.get(TABLE_BY_COLLECTION[collection])?.set(String(row.id), computeRowSyncMeta(TABLE_BY_COLLECTION[collection], row as unknown as Record<string, unknown>));
+  }
+  for (const { collection, row } of delta.updates) {
+    const table = TABLE_BY_COLLECTION[collection];
+    const nextVersion = (rowVersions.get(table)?.get(String(row.id)) || 1) + 1;
+    markKnown(collection, row, nextVersion);
+    lastSyncedRows.get(table)?.set(String(row.id), computeRowSyncMeta(table, row as unknown as Record<string, unknown>));
+  }
+  for (const { collection, id } of delta.deletes) {
+    forgetKnown(collection, id);
+    lastSyncedRows.get(TABLE_BY_COLLECTION[collection])?.delete(id);
+  }
+  lastDeltaStats = delta;
+  untrackedDirty = false;
+}
+
+/**
+ * Commit only the rows a mutation touched, in one TiDB transaction.
+ * Every UPDATE/DELETE is version-checked: a stale instance that somehow
+ * missed the change-log refresh fails with a conflict instead of
+ * overwriting a newer row or resurrecting a deleted one. Each change is
+ * appended to store_changes in the same transaction for other instances.
+ */
+async function syncDeltaToMysql(delta: RowDelta): Promise<SyncOutcome> {
   if (!dbPool) return 'failed';
-  const nextHashes = buildSnapshotHashes(frozen);
+  if (delta.touchedRows === 0) {
+    lastDeltaStats = delta;
+    return 'committed';
+  }
   const conn = await dbPool.getConnection();
   let commitStarted = false;
   try {
     await conn.beginTransaction();
-    await syncTableDiff(conn, 'users', frozen.users, {
-      insertSql: `INSERT INTO users (id, user_id, name, email, phone, email_verified, pending_email, password_hash, profile_photo, token_version, auth_state_json, created_at)
-                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      insertParams: (u) => [
-        u.id,
-        u.user_id,
-        u.name,
-        u.email,
-        u.phone,
-        u.email_verified ? 1 : 0,
-        u.pending_email ?? null,
-        u.password_hash,
-        u.profile_photo,
-        u.token_version ?? 1,
-        JSON.stringify(authStateOf(u)),
-        toMysqlDatetime(u.created_at),
-      ],
-      updateSql: `UPDATE users
-                  SET name = ?, email = ?, phone = ?, email_verified = ?, pending_email = ?, password_hash = ?, token_version = ?, auth_state_json = ?, created_at = ?
-                  WHERE id = ? AND user_id = ?`,
-      updateParams: (u) => [
-        u.name,
-        u.email,
-        u.phone,
-        u.email_verified ? 1 : 0,
-        u.pending_email ?? null,
-        u.password_hash,
-        u.token_version ?? 1,
-        JSON.stringify(authStateOf(u)),
-        toMysqlDatetime(u.created_at),
-        u.id,
-        u.user_id,
-      ],
-      updateWithPhotoSql: `UPDATE users
-                           SET name = ?, email = ?, phone = ?, email_verified = ?, pending_email = ?, password_hash = ?, profile_photo = ?, token_version = ?, auth_state_json = ?, created_at = ?
-                           WHERE id = ? AND user_id = ?`,
-      updateWithPhotoParams: (u) => [
-        u.name,
-        u.email,
-        u.phone,
-        u.email_verified ? 1 : 0,
-        u.pending_email ?? null,
-        u.password_hash,
-        u.profile_photo,
-        u.token_version ?? 1,
-        JSON.stringify(authStateOf(u)),
-        toMysqlDatetime(u.created_at),
-        u.id,
-        u.user_id,
-      ],
-    }, nextHashes.get('users'));
-    await syncTableDiff(conn, 'incomes', frozen.incomes, {
-      insertSql: `INSERT INTO incomes (id, user_id, amount, source, note, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
-      insertParams: (i) => [i.id, i.user_id, i.amount, i.source, i.note ?? null, toMysqlDatetime(i.created_at)],
-      updateSql: `UPDATE incomes SET amount = ?, source = ?, note = ?, created_at = ? WHERE id = ? AND user_id = ?`,
-      updateParams: (i) => [i.amount, i.source, i.note ?? null, toMysqlDatetime(i.created_at), i.id, i.user_id],
-    }, nextHashes.get('incomes'));
-    await syncTableDiff(conn, 'expenses', frozen.expenses, {
-      insertSql: `INSERT INTO expenses (id, user_id, amount, category, description, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
-      insertParams: (e) => [e.id, e.user_id, e.amount, e.category, e.description, toMysqlDatetime(e.created_at)],
-      updateSql: `UPDATE expenses SET amount = ?, category = ?, description = ?, created_at = ? WHERE id = ? AND user_id = ?`,
-      updateParams: (e) => [e.amount, e.category, e.description, toMysqlDatetime(e.created_at), e.id, e.user_id],
-    }, nextHashes.get('expenses'));
-    await syncTableDiff(conn, 'watchlist_items', frozen.watchlist, {
-      insertSql: `INSERT INTO watchlist_items (id, user_id, asset_name, asset_type, asset_symbol, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
-      insertParams: (w) => [w.id, w.user_id, w.asset_name, w.asset_type, w.asset_symbol, toMysqlDatetime(w.created_at)],
-      updateSql: `UPDATE watchlist_items SET asset_name = ?, asset_type = ?, asset_symbol = ?, created_at = ? WHERE id = ? AND user_id = ?`,
-      updateParams: (w) => [w.asset_name, w.asset_type, w.asset_symbol, toMysqlDatetime(w.created_at), w.id, w.user_id],
-    }, nextHashes.get('watchlist_items'));
-    await syncTableDiff(conn, 'holdings', frozen.holdings, {
-      insertSql: `INSERT INTO holdings (id, user_id, asset_name, asset_symbol, asset_type, asset_currency, quantity, average_buy_price, created_at)
-                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      insertParams: (h) => [
-        h.id,
-        h.user_id,
-        h.asset_name,
-        h.asset_symbol,
-        h.asset_type,
-        h.asset_currency || 'INR',
-        h.quantity,
-        h.average_buy_price,
-        toMysqlDatetime(h.created_at),
-      ],
-      updateSql: `UPDATE holdings
-                  SET asset_name = ?, asset_symbol = ?, asset_type = ?, asset_currency = ?, quantity = ?, average_buy_price = ?, created_at = ?
-                  WHERE id = ? AND user_id = ?`,
-      updateParams: (h) => [
-        h.asset_name,
-        h.asset_symbol,
-        h.asset_type,
-        h.asset_currency || 'INR',
-        h.quantity,
-        h.average_buy_price,
-        toMysqlDatetime(h.created_at),
-        h.id,
-        h.user_id,
-      ],
-    }, nextHashes.get('holdings'));
-    await syncTableDiff(conn, 'captured_notifications', frozen.notifications, {
-      insertSql: `INSERT INTO captured_notifications (
-                    id, user_id, package_name, app_name, source_kind, title, raw_text, fingerprint,
-                    utr_ref, tx_type, amount, category, counterparty, status, dedup_reason, linked_tx_id, linked_capture_id, received_at
-                  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      insertParams: (n) => [
-        n.id, n.user_id, n.package_name, n.app_name, n.source_kind, n.title, n.raw_text, n.fingerprint,
-        n.utr_ref, n.tx_type, n.amount, n.category, n.counterparty, n.status, n.dedup_reason,
-        n.linked_tx_id, n.linked_capture_id, toMysqlDatetime(n.received_at),
-      ],
-      updateSql: `UPDATE captured_notifications
-                  SET package_name = ?, app_name = ?, source_kind = ?, title = ?, raw_text = ?, fingerprint = ?,
-                      utr_ref = ?, tx_type = ?, amount = ?, category = ?, counterparty = ?, status = ?,
-                      dedup_reason = ?, linked_tx_id = ?, linked_capture_id = ?, received_at = ?
-                  WHERE id = ? AND user_id = ?`,
-      updateParams: (n) => [
-        n.package_name, n.app_name, n.source_kind, n.title, n.raw_text, n.fingerprint,
-        n.utr_ref, n.tx_type, n.amount, n.category, n.counterparty, n.status,
-        n.dedup_reason, n.linked_tx_id, n.linked_capture_id, toMysqlDatetime(n.received_at), n.id, n.user_id,
-      ],
-    }, nextHashes.get('captured_notifications'));
-    await syncTableDiff(conn, 'password_reset_otps', frozen.passwordResetOtps, {
-      insertSql: `INSERT INTO password_reset_otps (id, user_id, email, otp_hash, attempts, used, expires_at, created_at)
-                  VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-      insertParams: (o) => [
-        o.id, o.user_id, o.email, o.otp_hash, o.attempts, o.used ? 1 : 0, toMysqlDatetime(o.expires_at), toMysqlDatetime(o.created_at),
-      ],
-      updateSql: `UPDATE password_reset_otps SET email = ?, otp_hash = ?, attempts = ?, used = ?, expires_at = ?, created_at = ? WHERE id = ? AND user_id = ?`,
-      updateParams: (o) => [o.email, o.otp_hash, o.attempts, o.used ? 1 : 0, toMysqlDatetime(o.expires_at), toMysqlDatetime(o.created_at), o.id, o.user_id],
-    }, nextHashes.get('password_reset_otps'));
-    await syncTableDiff(conn, 'email_verification_otps', frozen.emailVerificationOtps, {
-      insertSql: `INSERT INTO email_verification_otps (id, user_id, email, otp_hash, attempts, used, expires_at, created_at)
-                  VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-      insertParams: (o) => [
-        o.id, o.user_id, o.email, o.otp_hash, o.attempts, o.used ? 1 : 0, toMysqlDatetime(o.expires_at), toMysqlDatetime(o.created_at),
-      ],
-      updateSql: `UPDATE email_verification_otps SET email = ?, otp_hash = ?, attempts = ?, used = ?, expires_at = ?, created_at = ? WHERE id = ? AND user_id = ?`,
-      updateParams: (o) => [o.email, o.otp_hash, o.attempts, o.used ? 1 : 0, toMysqlDatetime(o.expires_at), toMysqlDatetime(o.created_at), o.id, o.user_id],
-    }, nextHashes.get('email_verification_otps'));
-    await syncTableDiff(conn, 'user_budgets', frozen.budgets, {
-      insertSql: `INSERT INTO user_budgets (id, user_id, overall_limit, category_limits_json, custom_categories_json, updated_at)
-                  VALUES (?, ?, ?, ?, ?, ?)`,
-      insertParams: (b) => [
-        b.id,
-        b.user_id,
-        b.overall_limit,
-        JSON.stringify(b.category_limits || {}),
-        JSON.stringify(b.custom_categories || []),
-        toMysqlDatetime(b.updated_at),
-      ],
-      updateSql: `UPDATE user_budgets
-                  SET overall_limit = ?, category_limits_json = ?, custom_categories_json = ?, updated_at = ?
-                  WHERE id = ? AND user_id = ?`,
-      updateParams: (b) => [
-        b.overall_limit,
-        JSON.stringify(b.category_limits || {}),
-        JSON.stringify(b.custom_categories || []),
-        toMysqlDatetime(b.updated_at),
-        b.id,
-        b.user_id,
-      ],
-    }, nextHashes.get('user_budgets'));
+    const order = new Map(STORE_COLLECTIONS.map((c, i) => [c, i]));
+    const inserts = [...delta.inserts].sort((a, b) => (order.get(a.collection) || 0) - (order.get(b.collection) || 0));
+    const deletes = [...delta.deletes].sort((a, b) => (order.get(b.collection) || 0) - (order.get(a.collection) || 0));
+
+    for (const { collection, row } of inserts) {
+      const ops = rowOps(collection);
+      await q(conn as never, versionedInsertSql(ops.insertSql), ops.insertParams(unwrap(row)));
+      await insertChangeLog(conn, collection, String(row.id), 'upsert', 1);
+    }
+    for (const { collection, row, before } of delta.updates) {
+      const table = TABLE_BY_COLLECTION[collection];
+      const expected = rowVersions.get(table)?.get(String(row.id)) || 1;
+      const ops = rowOps(collection);
+      const photoChanged =
+        collection === 'users' &&
+        (before as unknown as UserRecord | null)?.profile_photo !== (row as unknown as UserRecord).profile_photo;
+      const sql = photoChanged && ops.updateWithPhotoSql ? ops.updateWithPhotoSql : ops.updateSql;
+      const params = photoChanged && ops.updateWithPhotoParams ? ops.updateWithPhotoParams(unwrap(row)) : ops.updateParams(unwrap(row));
+      await checkedUpdate(conn, versionedUpdateSql(sql), [...params, expected]);
+      await insertChangeLog(conn, collection, String(row.id), 'upsert', expected + 1);
+    }
+    for (const { collection, id, before } of deletes) {
+      const table = TABLE_BY_COLLECTION[collection];
+      const expected = rowVersions.get(table)?.get(id) || 1;
+      const owner = before?.user_id;
+      const [res] = owner
+        ? await q<[{ affectedRows?: number }]>(conn as never, `DELETE FROM ${table} WHERE id = ? AND user_id = ? AND row_version = ?`, [id, owner, expected])
+        : await q<[{ affectedRows?: number }]>(conn as never, `DELETE FROM ${table} WHERE id = ? AND row_version = ?`, [id, expected]);
+      if (res && typeof res.affectedRows === 'number' && res.affectedRows === 0) {
+        throw new Error('Concurrent modification conflict: row changed or deleted by another instance.');
+      }
+      await insertChangeLog(conn, collection, id, 'delete', expected + 1);
+    }
 
     commitStarted = true;
     await conn.commit();
-    lastSyncedRows = nextHashes;
+    applyDeltaToKnown(delta);
     lastSyncAt = new Date().toISOString(); lastSyncError = null;
     return 'committed';
   } catch (err) {
     if (!commitStarted || !isAmbiguousCommitError(err)) {
       await conn.rollback().catch(() => {});
     } else if (dbPool) {
-      // Ambiguous transport drop during commit: DB is authoritative. Adopt it
-      // so in-memory state stays aligned with TiDB instead of rolling back over it.
       try {
         await loadFromMysql(dbPool);
         lastSyncAt = new Date().toISOString(); lastSyncError = null;
         return 'reconciled';
-      } catch { /* fall through to failure */ }
+      } catch { /* fall through */ }
     }
     lastSyncError = err instanceof Error ? err.message : String(err);
-    console.error('[store] TiDB/MySQL sync error:', lastSyncError);
+    console.error('[store] TiDB/MySQL row-delta sync error:', lastSyncError);
     return 'failed';
   } finally {
     conn.release();
+  }
+}
+
+/** Fallback delta for direct (non-commitMutation) writes, e.g. shutdown flush. */
+function planHashDelta(): RowDelta {
+  const journal: MutationJournal = { entries: new Map(), arrayBefore: new Map() };
+  for (const collection of STORE_COLLECTIONS) {
+    const table = TABLE_BY_COLLECTION[collection];
+    const prev = lastSyncedRows.get(table) || new Map<string, RowSyncMeta>();
+    const rows = (store as unknown as Record<StoreCollectionKey, AnyRecord[]>)[collection] || [];
+    for (const row of rows) {
+      const id = String(row.id);
+      if (!knownIds.get(collection)?.has(id)) continue;
+      const meta = computeRowSyncMeta(table, unwrap(row) as unknown as Record<string, unknown>);
+      const prevMeta = prev.get(id);
+      const photoChanged = collection === 'users' && prevMeta?.photoRef !== meta.photoRef;
+      if (prevMeta && (prevMeta.digest !== meta.digest || photoChanged)) {
+        const before = knownRefs.get(collection)?.get(id) ? cloneRecord(knownRefs.get(collection)!.get(id)!) : null;
+        if (collection === 'users' && before) {
+          (before as unknown as UserRecord).profile_photo = prevMeta?.photoRef ?? null;
+        }
+        journal.entries.set(`${collection}:${id}`, { collection, id, existed: true, before });
+      }
+    }
+  }
+  return planRowDelta(journal);
+}
+
+let refreshMutex: Promise<void> = Promise.resolve();
+let lastRefreshAtMs = 0;
+
+/**
+ * Replay other instances' committed row changes (incl. delete tombstones)
+ * since this process last looked. One indexed change-log query when idle;
+ * only changed rows are fetched. This is what makes reads and mutation
+ * decisions on a second instance see the first instance's writes.
+ */
+export async function refreshStoreFromDb(force = false): Promise<boolean> {
+  if (persistenceMode !== 'tidb' || !dbPool || activeJournal) return true;
+  if (!force && Date.now() - lastRefreshAtMs < 100) return true;
+  let ok = true;
+  const run = refreshMutex.then(async () => {
+    if (!dbPool || activeJournal) return;
+    try {
+      const [minRows] = await q<RowDataPacket[]>(dbPool as never, 'SELECT MIN(seq) AS min_seq FROM store_changes');
+      const minSeq = minRows[0]?.min_seq === null || minRows[0]?.min_seq === undefined ? null : Number(minRows[0].min_seq);
+      if (minSeq !== null && lastChangeSeq > 0 && lastChangeSeq < minSeq - 1) {
+        await loadFromMysql(dbPool);
+        lastRefreshAtMs = Date.now();
+        return;
+      }
+      for (;;) {
+        const [changes] = await q<RowDataPacket[]>(dbPool as never,
+          'SELECT seq, table_name, row_id, action, row_version FROM store_changes WHERE seq > ? ORDER BY seq ASC LIMIT 500',
+          [lastChangeSeq]);
+        if (!Array.isArray(changes) || changes.length === 0) break;
+        applyingRemote = true;
+        try {
+        for (const change of changes) {
+          const seq = Number(change.seq);
+          if (!ownChangeSeqs.has(seq)) {
+            const collection = COLLECTION_BY_TABLE[String(change.table_name)];
+            const id = String(change.row_id);
+            if (collection) {
+              if (String(change.action) === 'delete') {
+                const deletedUserId = collection === 'users' ? knownRefs.get('users')?.get(id)?.user_id : undefined;
+                const rows = (store as unknown as Record<StoreCollectionKey, AnyRecord[]>)[collection] || [];
+                (store as unknown as Record<StoreCollectionKey, AnyRecord[]>)[collection] =
+                  rows.filter((row) => String(row.id) !== id);
+                forgetKnown(collection, id);
+                lastSyncedRows.get(TABLE_BY_COLLECTION[collection])?.delete(id);
+                if (collection === 'users') {
+                  // Tombstone for a user also drops any owned rows that a
+                  // manual/external delete left behind locally.
+                  if (deletedUserId) deleteUserRecords(deletedUserId);
+                }
+              } else {
+                const table = TABLE_BY_COLLECTION[collection];
+                const [rows] = await q<RowDataPacket[]>(dbPool as never, `SELECT * FROM ${table} WHERE id = ?`, [id]);
+                if (!Array.isArray(rows) || rows.length === 0) {
+                  const current = (store as unknown as Record<StoreCollectionKey, AnyRecord[]>)[collection] || [];
+                  (store as unknown as Record<StoreCollectionKey, AnyRecord[]>)[collection] =
+                    current.filter((row) => String(row.id) !== id);
+                  forgetKnown(collection, id);
+                } else {
+                  const record = mapDbRow(collection, rows[0]);
+                  const current = (store as unknown as Record<StoreCollectionKey, AnyRecord[]>)[collection] || [];
+                  const idx = current.findIndex((row) => String(row.id) === id);
+                  if (idx >= 0) {
+                    const next = [...current];
+                    next[idx] = record;
+                    (store as unknown as Record<StoreCollectionKey, AnyRecord[]>)[collection] = next;
+                  } else {
+                    // Unique-per-user rows (budget) replace a stale local id.
+                    const withoutSameUser = collection === 'budgets'
+                      ? current.filter((row) => row.user_id !== record.user_id)
+                      : current;
+                    (store as unknown as Record<StoreCollectionKey, AnyRecord[]>)[collection] = [...withoutSameUser, record];
+                  }
+                  markKnown(collection, record, Number(rows[0].row_version || change.row_version || 1));
+                  lastSyncedRows.get(table)?.set(id, computeRowSyncMeta(table, record as unknown as Record<string, unknown>));
+                }
+              }
+            }
+          } else {
+            ownChangeSeqs.delete(seq);
+          }
+          if (seq > lastChangeSeq) lastChangeSeq = seq;
+        }
+        } finally {
+          applyingRemote = false;
+        }
+        if (changes.length < 500) break;
+      }
+      lastRefreshAtMs = Date.now();
+      lastSyncError = null;
+    } catch (err) {
+      ok = false;
+      lastSyncError = err instanceof Error ? err.message : String(err);
+      console.error('[store] Change-log refresh failed:', lastSyncError);
+    }
+  });
+  refreshMutex = run.catch(() => {});
+  await run;
+  return ok;
+}
+
+export const STORE_MUTATION_LOCK_NAME = 'kuberix_store_mutation';
+
+/**
+ * Serialize mutations across instances with a MySQL advisory lock held
+ * while this process refreshes, decides, and commits its row delta.
+ * Reads stay lock-free via the change log; writes can no longer interleave
+ * on stale state. Version checks remain as the second line of defence.
+ */
+async function withStoreMutationLock<T>(fn: () => Promise<T>): Promise<T> {
+  if (persistenceMode !== 'tidb' || !dbPool) return fn();
+  const conn = await dbPool.getConnection();
+  let acquired = false;
+  try {
+    const [rows] = await q<RowDataPacket[]>(conn as never, 'SELECT GET_LOCK(?, ?) AS acquired', [STORE_MUTATION_LOCK_NAME, 15]);
+    acquired = Number(rows?.[0]?.acquired) === 1;
+    if (!acquired) throw new Error('Could not acquire store mutation lock; another instance is writing');
+    return await fn();
+  } finally {
+    if (acquired) {
+      const released = await q(conn as never, 'SELECT RELEASE_LOCK(?)', [STORE_MUTATION_LOCK_NAME]).then(() => true).catch(() => false);
+      if (!released && typeof (conn as { destroy?: unknown }).destroy === 'function') {
+        (conn as unknown as { destroy: () => void }).destroy();
+      } else {
+        conn.release();
+      }
+    } else {
+      conn.release();
+    }
   }
 }
 
@@ -1524,6 +1955,11 @@ function saveToDataFileNow(frozen: StoreSnapshot = store.snapshot()): boolean {
 }
 
 export function resetStorePersistenceForTests(): void {
+  if (dbPool) {
+    const pool = dbPool;
+    dbPool = null;
+    void pool.end().catch(() => {});
+  }
   initialized = false;
   initPromise = null;
   persistenceMode = 'memory';
@@ -1536,6 +1972,11 @@ export function resetStorePersistenceForTests(): void {
   lastSyncError = null;
   healthProbePromise = null;
   healthProbeLastAtMs = 0;
+  lastChangeSeq = 0;
+  ownChangeSeqs.clear();
+  untrackedDirty = false;
+  lastDeltaStats = null;
+  lastRefreshAtMs = 0;
 }
 
 export async function initStorePersistence(): Promise<void> {
@@ -1555,6 +1996,7 @@ export async function initStorePersistence(): Promise<void> {
       }
       persistenceMode = 'memory';
       persistenceReason = 'persistence disabled via KUBERIX_PERSIST=0';
+      rebuildKnownState();
       initialized = true;
       return;
     }
@@ -1615,6 +2057,7 @@ export async function initStorePersistence(): Promise<void> {
           await ensureColumn('users', 'auth_state_json', 'auth_state_json MEDIUMTEXT NULL');
           // Versioned migration: UUID-capable IDs + DECIMAL money (uses shadow-table swap on legacy INT clustered PKs in TiDB).
           await migrateTablesToV2(dbPool);
+          await ensureRowLevelSchema(dbPool);
 
           await loadFromMysql(dbPool);
           persistenceMode = 'tidb';
@@ -1658,6 +2101,8 @@ export async function initStorePersistence(): Promise<void> {
     if (targetFile) {
       dataFilePath = targetFile;
       loadFromDataFile(dataFilePath);
+      rebuildKnownState();
+      recordSnapshotHashes();
       persistenceMode = 'file';
       persistenceReason = explicitFile ? 'KUBERIX_DATA_FILE is set' : 'default production JSON file';
     }
@@ -1673,62 +2118,106 @@ export async function initStorePersistence(): Promise<void> {
   return initPromise;
 }
 
-async function flushFrozenSnapshot(frozen: StoreSnapshot): Promise<SyncOutcome> {
-  if (persistenceMode === 'memory') return 'failed';
-  let result: SyncOutcome = 'failed';
-  const run = flushMutex.then(async () => {
-    if (persistenceMode === 'tidb' && dbPool) {
-      result = await syncStoreToMysql(frozen);
-    } else if (persistenceMode === 'file') {
-      result = saveToDataFileNow(frozen) ? 'committed' : 'failed';
-    }
-  });
-  flushMutex = run.catch(() => {});
-  await run;
-  return result;
-}
 
-/** Flush store mutations to TiDB/MySQL or JSON file safely via a promise mutex. */
+/** Flush any direct (non-commitMutation) writes as a row delta. */
 export async function saveStoreNow(): Promise<boolean> {
-  const outcome = await flushFrozenSnapshot(cloneStoreSnapshot(store.snapshot()));
+  if (persistenceMode === 'memory') {
+    applyDeltaToKnown(planHashDelta());
+    return true;
+  }
+  if (persistenceMode === 'file') {
+    const ok = saveToDataFileNow(cloneStoreSnapshot(store.snapshot()));
+    if (ok) applyDeltaToKnown(planHashDelta());
+    return ok;
+  }
+  if (!untrackedDirty) return true;
+  const outcome = await syncDeltaToMysql(planHashDelta());
   return outcome === 'committed';
 }
 
 /**
- * Execute an in-memory mutation and atomically persist it.
- * If persistence fails in tidb/file mode, rolls back the in-memory store so no
- * poison row can block subsequent syncs and routes can fail explicitly with 503.
+ * Execute an in-memory mutation and persist only the rows it touched.
+ * TiDB mode: advisory lock across instances -> replay change log -> journal
+ * touched rows -> one version-checked transactional delta + change-log
+ * append. No whole-store clone/hash. On conflict/failure the journal is
+ * rolled back exactly and authoritative state is replayed, so a stale
+ * instance can neither overwrite nor resurrect rows.
  */
 export async function commitMutation<T>(
   mutator: () => T,
 ): Promise<{ ok: true; value: T } | { ok: false; error?: unknown }> {
+  if (activeJournal) {
+    // Nested commit joins the outer journal/transaction.
+    return { ok: true, value: mutator() };
+  }
   let outcome: { ok: true; value: T } | { ok: false; error?: unknown } = { ok: false };
   const run = mutationMutex.then(async () => {
-    const needsPersistence = persistenceMode !== 'memory';
-    const rollbackPoint = cloneStoreSnapshot(store.snapshot());
-    try {
-      const value = mutator();
-      pruneStaleStoreRecords();
-      if (!needsPersistence) {
+    const execute = async (): Promise<void> => {
+      if (persistenceMode === 'tidb') {
+        if (skipRefreshOnceForTests) {
+          skipRefreshOnceForTests = false;
+        } else {
+          await refreshStoreFromDb(true);
+        }
+      }
+      const journal: MutationJournal = { entries: new Map(), arrayBefore: new Map() };
+      activeJournal = journal;
+      let value: T;
+      try {
+        value = mutator();
+        pruneStaleStoreRecords();
+      } catch (err) {
+        activeJournal = null;
+        rollbackJournal(journal);
+        throw err;
+      }
+      activeJournal = null;
+      const delta = planRowDelta(journal);
+
+      if (persistenceMode === 'memory') {
+        applyDeltaToKnown(delta);
         outcome = { ok: true, value };
         return;
       }
-      const syncPoint = cloneStoreSnapshot(store.snapshot());
-      const syncOutcome = await flushFrozenSnapshot(syncPoint);
+      if (persistenceMode === 'file') {
+        // Dev-only fallback keeps the atomic JSON file; production is TiDB.
+        const saved = saveToDataFileNow(cloneStoreSnapshot(store.snapshot()));
+        if (!saved) {
+          rollbackJournal(journal);
+          outcome = { ok: false };
+          return;
+        }
+        applyDeltaToKnown(delta);
+        outcome = { ok: true, value };
+        return;
+      }
+      const syncOutcome = await syncDeltaToMysql(delta);
       if (syncOutcome === 'reconciled') {
-        // Store already reflects freshly reloaded authoritative DB state; do not
-        // restore rollbackPoint over it, while failing explicitly so caller knows commit wasn't confirmed.
         outcome = { ok: false, error: 'ambiguous_commit_reconciled' };
         return;
       }
       if (syncOutcome !== 'committed') {
-        store.restore(rollbackPoint);
-        outcome = { ok: false };
+        rollbackJournal(journal);
+        await refreshStoreFromDb(true);
+        outcome = { ok: false, error: lastSyncError || 'store_sync_failed' };
         return;
       }
       outcome = { ok: true, value };
+    };
+
+    try {
+      if (persistenceMode === 'tidb') {
+        await withStoreMutationLock(execute);
+      } else {
+        await execute();
+      }
     } catch (err) {
-      store.restore(rollbackPoint);
+      if (outcome.ok) throw err;
+      // Lock acquisition failure is a clean conflict, not a crash.
+      if (err instanceof Error && err.message.includes('store mutation lock')) {
+        outcome = { ok: false, error: err.message };
+        return;
+      }
       throw err;
     }
   });
@@ -1783,5 +2272,57 @@ export function getStoreStatus(): StoreStatus {
     degraded: Boolean(lastSyncError) || (process.env.NODE_ENV === 'production' && persistenceMode !== 'tidb'),
     lastSyncAt,
     lastError: lastSyncError,
+    changeSeq: lastChangeSeq,
+    lastDeltaTouchedRows: lastDeltaStats?.touchedRows ?? null,
   };
 }
+
+
+/** Test-only hooks for two-instance row-sync simulation with a fake pool. */
+export const __storeTestHooks = {
+  async loadFromMysql(pool: Pool): Promise<void> {
+    dbPool = pool;
+    persistenceMode = 'tidb';
+    persistenceReason = 'fake tidb (tests)';
+    initialized = true;
+    await loadFromMysql(pool);
+  },
+  snapshotSyncState(): unknown {
+    return structuredClone({
+      snapshot: store.snapshot(),
+      versions: [...rowVersions.entries()].map(([table, map]) => [table, [...map.entries()]]),
+      lastChangeSeq,
+    });
+  },
+  restoreSyncState(raw: unknown): void {
+    const state = raw as {
+      snapshot: StoreSnapshot;
+      versions: Array<[string, Array<[string, number]>]>;
+      lastChangeSeq: number;
+    };
+    applyingRemote = true;
+    try {
+      store.restore(structuredClone(state.snapshot));
+    } finally {
+      applyingRemote = false;
+    }
+    rebuildKnownState();
+    for (const [table, entries] of state.versions) {
+      rowVersions.set(table, new Map(entries));
+    }
+    recordSnapshotHashes();
+    lastChangeSeq = state.lastChangeSeq;
+    ownChangeSeqs.clear();
+    untrackedDirty = false;
+    lastRefreshAtMs = 0;
+  },
+  skipNextRefresh(): void {
+    skipRefreshOnceForTests = true;
+  },
+  lastDelta(): RowDelta | null {
+    return lastDeltaStats;
+  },
+  changeSeq(): number {
+    return lastChangeSeq;
+  },
+};

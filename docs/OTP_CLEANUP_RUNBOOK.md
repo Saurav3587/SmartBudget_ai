@@ -4,7 +4,9 @@ The cleanup script is **manual by design** — deploying code does not scrub old
 rows. Run it once against production TiDB, in this exact order:
 
 1. **Pause the Render service** (or deploy during a quiet window) so no writes
-   race the cleanup. Keep `numInstances: 1` — the store is single-instance.
+   race the cleanup. The store is row-level and version-checked, but a quiet
+   window keeps the backup/export spot-checks unambiguous. Keep
+   `numInstances: 1` for now — rate limiters/idempotency are process-local.
 2. **Take a separate TiDB backup** in the TiDB Cloud console. Do not rely only
    on the script's local JSON backup (it contains password hashes + old OTPs).
 3. Set the production environment (`DATABASE_URL`, `SECRET_KEY`, `NODE_ENV=production`)

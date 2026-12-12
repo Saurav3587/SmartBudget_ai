@@ -54,7 +54,7 @@
 - **Node.js 20+** (`.nvmrc` pins Node `22`)
 - **npm**
 
-> **Single-instance note:** `render.yaml` sets `numInstances: 1` because in-memory store diffs, rate limiters, idempotency cache, and AI quota counters reside in the single Node process (backed persistently by TiDB Cloud).
+> **Database note:** TiDB persistence is row-level — mutations journal only touched rows and commit them in one version-checked transaction with a `store_changes` change-log append; other instances replay changed rows (including delete tombstones) and writes serialize on a MySQL advisory lock, so a stale instance cannot overwrite or resurrect rows. `render.yaml` still sets `numInstances: 1` because rate limiters, the idempotency cache, and the global AI quota counter are process-local.
 
 ### Run Locally
 ```bash

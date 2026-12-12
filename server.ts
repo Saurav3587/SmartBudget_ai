@@ -13,7 +13,7 @@ import {
   requireAutoTrackAuth,
   type UserSecurityFields,
 } from './server/security.ts';
-import { closeStore, commitMutation, getStoreStatus, initStorePersistence, store } from './server/store.ts';
+import { closeStore, commitMutation, getStoreStatus, initStorePersistence, refreshStoreFromDb, store } from './server/store.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -421,6 +421,15 @@ export async function createConfiguredApp(options: { skipFrontend?: boolean } = 
     };
     next();
   };
+
+  // Row-level multi-instance freshness: replay other instances' committed
+  // row changes (throttled, one indexed change-log query when idle) before
+  // serving API reads/writes. Mutations additionally force-refresh under
+  // the cross-instance advisory lock inside commitMutation.
+  app.use('/api', async (_req: Request, _res: Response, next: NextFunction) => {
+    await refreshStoreFromDb();
+    next();
+  });
 
   // Authenticate + rate-limit BEFORE parsing large bodies, so an
   // unauthenticated flood cannot force 16 MB JSON parsing.

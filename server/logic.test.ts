@@ -43,7 +43,7 @@ import {
   stripEmbeddedBareCodes,
 } from './notifications.ts';
 import { generateFallbackFinancialAdvice, queryGeminiAdvisor } from './advisor.ts';
-import { InMemoryStore, legacyMigrationBackupDropSql, store, withTiDbMigrationLock } from './store.ts';
+import { __storeTestHooks, commitMutation, InMemoryStore, legacyMigrationBackupDropSql, resetStorePersistenceForTests, store, withTiDbMigrationLock } from './store.ts';
 import { maskFreeTextAmounts } from './routes.ts';
 import { createConfiguredApp, isAllowedOriginBySuffix } from '../server.ts';
 
@@ -2368,4 +2368,163 @@ test('live-fix: advisor honours one-sentence brevity in fallback', () => {
   assert.ok(!reply.includes('\n'));
   assert.ok(reply.endsWith('not financial advice.')); assert.ok(!reply.includes('. '));
   assert.ok(reply.includes('-₹2,000.00'));
+});
+
+
+test('row-level DB: two instances interleave without stale overwrite or resurrection', async () => {
+  // Minimal fake TiDB pool implementing exactly the SQL shapes store.ts
+  // emits for load / change-log refresh / version-checked delta commit.
+  type FakeRow = Record<string, unknown>;
+  const tables = new Map<string, Map<string, FakeRow>>();
+  const table = (name: string) => {
+    if (!tables.has(name)) tables.set(name, new Map());
+    return tables.get(name)!;
+  };
+  const changes: Array<{ seq: number; table_name: string; row_id: string; action: string; row_version: number }> = [];
+  let seq = 0;
+  const query = async (input: unknown, params: unknown[] = []) => {
+    const sql = typeof input === 'string' ? input : String((input as { sql: string }).sql);
+    if (sql.includes('GET_LOCK')) return [[{ acquired: 1 }], []];
+    if (sql.includes('RELEASE_LOCK')) return [[{ released: 1 }], []];
+    if (sql.includes('MAX(seq)')) return [[{ max_seq: seq }], []];
+    if (sql.includes('MIN(seq)')) return [[{ min_seq: changes.length ? changes[0].seq : null }], []];
+    if (sql.startsWith('SELECT seq, table_name')) {
+      return [changes.filter((c) => c.seq > Number(params[0])).map((c) => ({ ...c })), []];
+    }
+    const selectAll = sql.match(/^SELECT \* FROM (\w+) ORDER BY id ASC$/);
+    if (selectAll) return [[...table(selectAll[1]).values()].map((r) => ({ ...r })), []];
+    const selectOne = sql.match(/^SELECT \* FROM (\w+) WHERE id = \?$/);
+    if (selectOne) {
+      const row = table(selectOne[1]).get(String(params[0]));
+      return [row ? [{ ...row }] : [], []];
+    }
+    if (sql.startsWith('INSERT INTO store_changes')) {
+      seq += 1;
+      changes.push({ seq, table_name: String(params[0]), row_id: String(params[1]), action: String(params[2]), row_version: Number(params[3]) });
+      return [{ insertId: seq, affectedRows: 1 }, []];
+    }
+    const insert = sql.match(/^INSERT INTO (\w+) \(([^)]+)\) VALUES/);
+    if (insert) {
+      const cols = insert[2].split(',').map((c) => c.trim());
+      const row: FakeRow = {};
+      cols.forEach((col, i) => { row[col] = params[i]; });
+      if (table(insert[1]).has(String(row.id))) throw Object.assign(new Error('dup'), { code: 'ER_DUP_ENTRY', sqlState: '23000' });
+      table(insert[1]).set(String(row.id), row);
+      return [{ affectedRows: 1 }, []];
+    }
+    const update = sql.match(/^UPDATE (\w+) SET (.+) WHERE id = \? AND user_id = \? AND row_version = \?$/);
+    if (update) {
+      const assignments = update[2].split(',').map((a) => a.trim());
+      const id = String(params[params.length - 3]);
+      const userId = String(params[params.length - 2]);
+      const expected = Number(params[params.length - 1]);
+      const row = table(update[1]).get(id);
+      if (!row || String(row.user_id) !== userId || Number(row.row_version || 1) !== expected) {
+        return [{ affectedRows: 0 }, []];
+      }
+      let paramIdx = 0;
+      for (const assignment of assignments) {
+        if (assignment.startsWith('row_version = row_version + 1')) {
+          row.row_version = expected + 1;
+        } else {
+          const col = assignment.split('=')[0].trim();
+          row[col] = params[paramIdx];
+          paramIdx += 1;
+        }
+      }
+      return [{ affectedRows: 1 }, []];
+    }
+    const del = sql.match(/^DELETE FROM (\w+) WHERE id = \? AND user_id = \? AND row_version = \?$/);
+    if (del) {
+      const row = table(del[1]).get(String(params[0]));
+      if (!row || String(row.user_id) !== String(params[1]) || Number(row.row_version || 1) !== Number(params[2])) {
+        return [{ affectedRows: 0 }, []];
+      }
+      table(del[1]).delete(String(params[0]));
+      return [{ affectedRows: 1 }, []];
+    }
+    throw new Error(`fake pool: unhandled SQL ${sql}`);
+  };
+  const conn = {
+    query, beginTransaction: async () => {}, commit: async () => {},
+    rollback: async () => {}, release: () => {}, destroy: () => {},
+  };
+  const pool = { query, getConnection: async () => conn, end: async () => {} };
+
+  const now = '2026-12-12 10:00:00';
+  table('users').set('u1', {
+    id: 'u1', user_id: 'SBROWTEST1', name: 'Row Test', email: 'row@example.com', phone: null,
+    email_verified: 1, pending_email: null, password_hash: 'hash-v1', profile_photo: null,
+    token_version: 1, auth_state_json: '{}', row_version: 1, created_at: now,
+  });
+  table('expenses').set('e1', { id: 'e1', user_id: 'SBROWTEST1', amount: '100.00', category: 'food', description: 'lunch', row_version: 1, created_at: now });
+  table('expenses').set('e2', { id: 'e2', user_id: 'SBROWTEST1', amount: '50.00', category: 'food', description: 'snack', row_version: 1, created_at: now });
+  for (let i = 0; i < 50; i += 1) {
+    table('expenses').set(`filler-${i}`, { id: `filler-${i}`, user_id: 'SBROWTEST1', amount: '1.00', category: 'other', description: 'filler', row_version: 1, created_at: now });
+  }
+
+  try {
+    await __storeTestHooks.loadFromMysql(pool as never);
+    assert.equal(store.expenses.length, 52);
+    const staleSnapshot = __storeTestHooks.snapshotSyncState();
+
+    // Instance A: update + delete + insert + password/token change in one
+    // mutation. Delta must touch exactly those 4 rows, not all 53.
+    const a = await commitMutation(() => {
+      store.expenses.find((e) => e.id === 'e1')!.amount = 200;
+      store.expenses = store.expenses.filter((e) => e.id !== 'e2');
+      store.incomes.push({ id: 'i1', user_id: 'SBROWTEST1', amount: 1000, source: 'Salary', note: null, created_at: new Date().toISOString() });
+      const user = store.users[0];
+      user.password_hash = 'hash-v2';
+      user.token_version = 2;
+    });
+    assert.equal(a.ok, true);
+    assert.equal(__storeTestHooks.lastDelta()?.touchedRows, 4);
+    assert.equal(table('expenses').get('e1')?.amount, 200);
+    assert.equal(table('expenses').get('e1')?.row_version, 2);
+    assert.equal(table('expenses').has('e2'), false);
+    assert.equal(table('incomes').has('i1'), true);
+    assert.equal(table('users').get('u1')?.password_hash, 'hash-v2');
+
+    // Instance B starts stale: normal commit refreshes from the change log
+    // first, so it decides on A's state and cannot resurrect e2.
+    __storeTestHooks.restoreSyncState(staleSnapshot);
+    assert.equal(store.expenses.find((e) => e.id === 'e1')?.amount, 100);
+    let seenByB = 0;
+    const b = await commitMutation(() => {
+      seenByB = store.expenses.find((e) => e.id === 'e1')!.amount;
+      store.expenses.find((e) => e.id === 'e1')!.amount = 300;
+    });
+    assert.equal(b.ok, true);
+    assert.equal(seenByB, 200);
+    assert.equal(store.expenses.some((e) => e.id === 'e2'), false);
+    assert.equal(store.incomes.some((i) => i.id === 'i1'), true);
+    assert.equal(table('expenses').get('e1')?.row_version, 3);
+
+    // Stale B with refresh bypassed: version check rejects the overwrite,
+    // local journal rolls back, then authoritative state is replayed.
+    __storeTestHooks.restoreSyncState(staleSnapshot);
+    __storeTestHooks.skipNextRefresh();
+    const conflict = await commitMutation(() => {
+      store.expenses.find((e) => e.id === 'e1')!.amount = 999;
+    });
+    assert.equal(conflict.ok, false);
+    assert.equal(table('expenses').get('e1')?.amount, 300);
+    assert.equal(store.expenses.find((e) => e.id === 'e1')?.amount, 300);
+    assert.equal(store.expenses.some((e) => e.id === 'e2'), false);
+
+    // Stale B modifying a row A deleted: no resurrection in DB or memory.
+    __storeTestHooks.restoreSyncState(staleSnapshot);
+    __storeTestHooks.skipNextRefresh();
+    const resurrect = await commitMutation(() => {
+      store.expenses.find((e) => e.id === 'e2')!.amount = 777;
+    });
+    assert.equal(resurrect.ok, false);
+    assert.equal(table('expenses').has('e2'), false);
+    assert.equal(store.expenses.some((e) => e.id === 'e2'), false);
+  } finally {
+    resetStorePersistenceForTests();
+    store.reset();
+    process.env.KUBERIX_PERSIST = '0';
+  }
 });

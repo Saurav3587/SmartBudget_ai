@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import { Router } from 'express';
 import type { NextFunction, Request, Response } from 'express';
 import {
+  clonePlain,
   commitMutation,
   deleteUserRecords,
   isInDateRange,
@@ -312,7 +313,7 @@ async function handleIdempotency(
         return true;
       }
       res.setHeader('X-Idempotent-Replay', 'true');
-      res.status(existing.status).json(structuredClone(existing.body));
+      res.status(existing.status).json(clonePlain(existing.body));
       return true;
     }
     if (existing && existing.status === null) {
@@ -343,7 +344,7 @@ async function handleIdempotency(
       finalized = true;
       if (res.statusCode >= 200 && res.statusCode < 300) {
         entry.status = res.statusCode;
-        entry.body = structuredClone(body);
+        entry.body = clonePlain(body);
         entry.expiresAt = Date.now() + IDEMPOTENCY_TTL_MS;
       } else if (idempotencyCache.get(scope) === entry) {
         idempotencyCache.delete(scope);
