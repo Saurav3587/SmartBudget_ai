@@ -76,7 +76,6 @@ import {
 } from './utils/format';
 
 // Lazy-loaded feature bundles to keep initial JS light (#25, #35)
-const PortfolioSection = lazy(() => import('./components/PortfolioSection'));
 const AnalyticsView = lazy(() => import('./components/AnalyticsView'));
 const ProfileView = lazy(() => import('./components/ProfileView'));
 const AutoTrackModal = lazy(() => import('./components/AutoTrackModal'));
@@ -84,7 +83,7 @@ const AdvisorModal = lazy(() => import('./components/AdvisorModal'));
 const VoiceModal = lazy(() => import('./components/VoiceModal'));
 const ImportModals = lazy(() => import('./components/ImportModals'));
 
-type AppTab = 'home' | 'activity' | 'analytics' | 'portfolio' | 'profile';
+type AppTab = 'home' | 'activity' | 'analytics' | 'invest' | 'profile';
 
 interface DashboardSummary {
   total_income: number;
@@ -1389,7 +1388,7 @@ export function App() {
                 ['home', 'Home'],
                 ['activity', 'Activity'],
                 ['analytics', 'Analytics'],
-                ['portfolio', 'Portfolio'],
+                ['invest', 'Invest'],
                 ['profile', 'Profile'],
               ] as Array<[AppTab, string]>
             ).map(([tab, label]) => (
@@ -1894,19 +1893,23 @@ export function App() {
           </Suspense>
         )}
 
-        {activeTab === 'portfolio' && (
-          <Suspense fallback={<div className="lazy-loading-card">Loading portfolio…</div>}>
-            <PortfolioSection
-              monthlyExpenses={
-                summary.current_month_expenses ??
-                (selectedMonth === 'all' ? 0 : summary.total_expenses)
-              }
-              totalSavings={summary.all_time_savings ?? summary.savings}
-              isBalanceHidden={isBalanceHidden}
-              onShowToast={(m) => showToast(m)}
-              onBackHome={() => setActiveTab('home')}
-            />
-          </Suspense>
+        {activeTab === 'invest' && (
+          <div className="app-page invest-page">
+            <section className="section-card invest-coming-soon-card" aria-labelledby="invest-heading">
+              <span className="coming-soon-badge">Coming Soon</span>
+              <div className="invest-hero-icon" aria-hidden="true">
+                <TrendingUp size={24} strokeWidth={1.75} />
+              </div>
+              <h1 id="invest-heading" className="invest-title">Investments</h1>
+              <p className="invest-subtitle">
+                Investment tracking is coming soon to Kuberix.
+              </p>
+            </section>
+
+            <button type="button" className="back-dashboard-btn" onClick={() => setActiveTab('home')}>
+              Back to Home
+            </button>
+          </div>
         )}
 
         {activeTab === 'profile' && (
@@ -1976,11 +1979,11 @@ export function App() {
         </button>
         <button
           type="button"
-          className={`bottom-nav-tab${activeTab === 'portfolio' ? ' active' : ''}`}
-          onClick={() => setActiveTab('portfolio')}
+          className={`bottom-nav-tab${activeTab === 'invest' ? ' active' : ''}`}
+          onClick={() => setActiveTab('invest')}
         >
           <TrendingUp size={19} />
-          <span>Portfolio</span>
+          <span>Invest</span>
         </button>
         <button
           type="button"
