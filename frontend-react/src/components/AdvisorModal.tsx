@@ -106,6 +106,13 @@ export const AdvisorModal: React.FC<AdvisorModalProps> = ({
       setMessages((prev) => [...prev, { id: `a_${Date.now()}`, role: 'assistant', text: reply }]);
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') return;
+      if (err instanceof DOMException && err.name === 'TimeoutError') {
+        setMessages((prev) => [
+          ...prev,
+          { id: `e_${Date.now()}`, role: 'assistant', text: 'The Advisor took too long to respond. Please try again.' },
+        ]);
+        return;
+      }
       setMessages((prev) => [
         ...prev,
         {
@@ -150,12 +157,17 @@ export const AdvisorModal: React.FC<AdvisorModalProps> = ({
       <div className="advisor-messages-box" aria-live="polite">
         {messages.map((msg) => (
           <div key={msg.id} className={`advisor-bubble ${msg.role}`}>
-            {msg.role === 'assistant' ? renderAdvisorText(msg.text) : msg.text}
+            {msg.role === 'assistant' ? renderAdvisorText(msg.text, isBalanceHidden) : msg.text}
           </div>
         ))}
         {loading && <div className="advisor-bubble assistant">Analyzing your ledger...</div>}
         <div ref={endRef} />
       </div>
+
+      <p className="advisor-disclaimer" role="note">
+        AI-generated guidance for information only — not licensed financial, tax, or investment
+        advice. Verify important decisions independently.
+      </p>
 
       <form
         className="advisor-input-row"

@@ -12,12 +12,9 @@
     <link rel="icon" type="image/svg+xml" href="/logo.svg" />
     <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png" />
     <link rel="apple-touch-icon" sizes="192x192" href="/icon-192.png" />
-    <link rel="preconnect" href="https://fonts.googleapis.com" />
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link
-      href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500&display=swap"
-      rel="stylesheet"
-    />
+    <!-- System font stack only: no external font request to block first
+         paint, break offline PWA use, or leak to a third party. -->
+    <meta name="color-scheme" content="light" />
     <link rel="canonical" href="https://smartbudget-ai-c8sf.onrender.com/" />
     <title>Kuberix — SmartBudget AI</title>
     <meta

@@ -37,7 +37,7 @@ export function generateFallbackFinancialAdvice(query: string, metrics: AdvisorM
   const topCatAmount = Number(metrics.top_category_amount || 0);
   const topCatPct = totalExpenses > 0 ? Math.round((topCatAmount / totalExpenses) * 1000) / 10 : 0;
 
-  const overallLimit = Number(metrics.overall_budget_limit || 35000);
+  const overallLimit = Number(metrics.overall_budget_limit || 0);
   const remainingBudget = Math.max(0, overallLimit - totalExpenses);
   const utilizationPct = overallLimit > 0 ? Math.round((totalExpenses / overallLimit) * 1000) / 10 : 0;
 
@@ -63,6 +63,14 @@ export function generateFallbackFinancialAdvice(query: string, metrics: AdvisorM
   }
 
   if (['budget', 'pace', 'limit', 'threshold', 'runway'].some((k) => q.includes(k))) {
+    if (overallLimit <= 0) {
+      return (
+        `**Budget Pacing:** No monthly budget limit is set yet, so I cannot measure pacing against a cap.\n\n` +
+        `• Total Outflows Recorded: **${formatInr(totalExpenses)}**\n` +
+        `• Set an overall limit in Budgets and I will track your runway against it.` +
+        ADVISOR_DISCLAIMER
+      );
+    }
     const status =
       utilizationPct <= 70
         ? 'Pacing safely'
@@ -153,6 +161,23 @@ export async function queryGeminiAdvisor(
   metrics_summary: { income: number; expenses: number; savings_rate: number };
 }> {
   const apiKey = (process.env.GEMINI_API_KEY || '').trim();
+  const saneMoney = (v: unknown): number => {
+    const n = Number(v || 0);
+    return Number.isFinite(n) && n > 0 ? Math.min(n, 1_000_000_000_000) : 0;
+  };
+  metrics = {
+    total_income: saneMoney(metrics.total_income),
+    total_expenses: saneMoney(metrics.total_expenses),
+    top_category: String(metrics.top_category || 'discretionary').slice(0, 60),
+    top_category_amount: saneMoney(metrics.top_category_amount),
+    overall_budget_limit: saneMoney(metrics.overall_budget_limit),
+    categories_breakdown: Object.fromEntries(
+      Object.entries(metrics.categories_breakdown || {})
+        .slice(0, 20)
+        .map(([k, v]) => [String(k).slice(0, 40), saneMoney(v)]),
+    ),
+  };
+  userMessage = String(userMessage || '').slice(0, 2000);
   const totalIncome = Number(metrics.total_income || 0);
   const totalExpenses = Number(metrics.total_expenses || 0);
   const netSavings = Math.max(0, totalIncome - totalExpenses);
@@ -186,16 +211,16 @@ export async function queryGeminiAdvisor(
     `• Monthly Expenses: ${formatInr(totalExpenses)}\n` +
     `• Net Liquid Savings: ${formatInr(netSavings)} (Savings Rate: ${savingsRate}%)\n` +
     `• Highest Expense Category: ${titleCase(metrics.top_category || 'None')} (${formatInr(metrics.top_category_amount || 0)})\n` +
-    `• Overall Monthly Budget Threshold: ${formatInr(metrics.overall_budget_limit || 35000)}\n` +
+    `• Overall Monthly Budget Threshold: ${metrics.overall_budget_limit > 0 ? formatInr(metrics.overall_budget_limit) : 'not set'}\n` +
     `• Category Breakdown: ${JSON.stringify(metrics.categories_breakdown || {})}\n` +
     '------------------------------------';
 
-  const contents = conversationHistory
+  const contents = (Array.isArray(conversationHistory) ? conversationHistory : [])
     .slice(-6)
     .filter((m) => (m.content || '').trim())
     .map((m) => ({
       role: m.role === 'user' ? 'user' : 'model',
-      parts: [{ text: m.content.trim() }],
+      parts: [{ text: m.content.trim().slice(0, 1000) }],
     }));
 
   contents.push({
@@ -239,8 +264,11 @@ export async function queryGeminiAdvisor(
         };
         const text = json.candidates?.[0]?.content?.parts?.[0]?.text;
         if (text) {
+          const reply = /educational|not (registered |licensed )?financial advice/i.test(text)
+            ? text
+            : text + ADVISOR_DISCLAIMER;
           return {
-            reply: text,
+            reply,
             source: `gemini (${modelName})`,
             metrics_summary: summary,
           };

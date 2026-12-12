@@ -33,14 +33,32 @@ export function splitDataUrl(dataUrl: string): { mimeType: string; b64Data: stri
   if (!match) {
     throw new Error('Invalid base64 data URL format');
   }
+  const b64Data = match[2].replace(/\s+/g, '');
+  if (b64Data.length % 4 === 1 || !/^[A-Za-z0-9+/]+={0,2}$/.test(b64Data)) {
+    throw new Error('Invalid base64 data URL format');
+  }
   return {
     mimeType: match[1].trim().toLowerCase(),
-    b64Data: match[2].replace(/\s+/g, ''),
+    b64Data,
   };
 }
 
 export function categorizeNarration(text: string, txType: 'income' | 'expense'): string {
   const lower = (text || '').toLowerCase();
+  // Devanagari (Hindi) narration keywords
+  if (txType === 'income') {
+    if (['वेतन', 'तनख्वाह', 'सैलरी'].some((k) => lower.includes(k))) return 'Salary';
+    if (['ब्याज', 'लाभांश'].some((k) => lower.includes(k))) return 'Investment';
+    if (['किराया'].some((k) => lower.includes(k))) return 'Rental';
+  } else {
+    if (['खाना', 'भोजन', 'किराना', 'रेस्टोरेंट', 'ढाबा'].some((k) => lower.includes(k))) return 'food';
+    if (['बिजली', 'पानी का बिल', 'रिचार्ज', 'किराया', 'बिल'].some((k) => lower.includes(k))) return 'bills';
+    if (['यात्रा', 'पेट्रोल', 'डीजल', 'टैक्सी', 'बस', 'ट्रेन'].some((k) => lower.includes(k))) return 'travel';
+    if (['खरीदारी', 'शॉपिंग'].some((k) => lower.includes(k))) return 'shopping';
+    if (['दवाई', 'अस्पताल', 'डॉक्टर', 'इलाज'].some((k) => lower.includes(k))) return 'health';
+    if (['पढ़ाई', 'फीस', 'किताब', 'स्कूल', 'कॉलेज'].some((k) => lower.includes(k))) return 'education';
+    if (['मनोरंजन', 'फिल्म'].some((k) => lower.includes(k))) return 'entertainment';
+  }
   if (txType === 'income') {
     if (['salary', 'payroll', 'wages', 'stipend'].some((k) => lower.includes(k))) return 'Salary';
     if (['dividend', 'interest', 'int.pd', 'mf ', 'mutual fund', 'zerodha', 'groww'].some((k) => lower.includes(k))) {
@@ -115,16 +133,25 @@ export function categorizeNarration(text: string, txType: 'income' | 'expense'):
 }
 
 export function normalizeCategory(raw: string | null | undefined, txType: 'income' | 'expense'): string {
-  const val = (raw || '').trim();
+  const val = (raw || '').trim().replace(/\s+/g, ' ');
   if (txType === 'income') {
     const match = VALID_INCOME_SOURCES.find((src) => src.toLowerCase() === val.toLowerCase());
-    return match || categorizeNarration(val, 'income');
+    if (match) return match;
+    const categorized = categorizeNarration(val, 'income');
+    if (categorized !== 'Other') return categorized;
+    // Preserve short custom sources (incl. Hindi/Unicode) instead of mangling to Other.
+    if (val && val.length <= 40 && val.split(' ').length <= 4 && /\p{L}/u.test(val)) return val;
+    return 'Other';
   }
   const lower = val.toLowerCase();
   if ((VALID_EXPENSE_CATEGORIES as readonly string[]).includes(lower)) {
     return lower;
   }
-  return categorizeNarration(val, 'expense');
+  const categorized = categorizeNarration(val, 'expense');
+  if (categorized !== 'other') return categorized;
+  // Preserve short custom categories (incl. Hindi/Unicode) instead of mangling to other.
+  if (val && val.length <= 40 && val.split(' ').length <= 4 && /\p{L}/u.test(val)) return val;
+  return 'other';
 }
 
 export const MAX_MONEY_AMOUNT = 1_000_000_000;
@@ -164,8 +191,11 @@ function validateCalendarYmd(year: number, month: number, day: number): string |
   ) {
     return null;
   }
-  const maxAllowedMs = Date.now() + 2 * 24 * 60 * 60 * 1000;
-  if (dt.getTime() > maxAllowedMs) return null;
+  // Future-date policy: allow at most one day ahead of the IST calendar date
+  // (covers timezone/clock skew without letting ledger entries sit in the future).
+  const istNow = new Date(Date.now() + 5.5 * 60 * 60 * 1000);
+  const maxIst = new Date(Date.UTC(istNow.getUTCFullYear(), istNow.getUTCMonth(), istNow.getUTCDate() + 1));
+  if (dt.getTime() > maxIst.getTime()) return null;
   return `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
 }
 
@@ -307,7 +337,7 @@ export function parseCsvStatementText(text: string): ParsedStatementTx[] {
   if (headerIdx < 0) return [];
 
   const parsed: ParsedStatementTx[] = [];
-  for (const row of rows.slice(headerIdx + 1)) {
+  for (const row of rows.slice(headerIdx + 1, headerIdx + 1 + 5000)) {
     if (row.length < 2) continue;
     const descRaw = colMap.description !== undefined && colMap.description < row.length ? row[colMap.description].trim() : '';
     const catRaw = colMap.category !== undefined && colMap.category < row.length ? row[colMap.category].trim() : '';
@@ -477,8 +507,8 @@ function normalizeAiStatementItems(raw: unknown): ParsedStatementTx[] {
 
 export async function extractUpiOrReceipt(imageData: string, signal?: AbortSignal) {
   const { mimeType, b64Data } = splitDataUrl(imageData);
-  if (!mimeType.startsWith('image/')) {
-    throw new Error('Uploaded file must be an image');
+  if (!['image/png', 'image/jpeg', 'image/webp', 'image/heic', 'image/heif'].includes(mimeType)) {
+    throw new Error('Uploaded file must be an image (PNG, JPEG, WebP or HEIC)');
   }
 
   const prompt =
@@ -515,6 +545,9 @@ export async function extractUpiOrReceipt(imageData: string, signal?: AbortSigna
     merchant: merchant || 'Unknown',
     category,
     description,
+    // Income saves use `note`; expense saves use `description`. Provide both so
+    // a scanned income receipt does not lose its narration.
+    note: description,
     payment_app: String(rec.payment_app || '').trim().slice(0, 40),
     transaction_date: normalizeDateStr(typeof rec.transaction_date === 'string' ? rec.transaction_date : null),
     confidence,
@@ -531,7 +564,13 @@ export async function parseBankStatement(fileName: string, fileData: string, sig
   let source = 'csv_parser';
 
   if (ext === '.csv' || ext === '.txt' || ['text/csv', 'text/plain', 'application/vnd.ms-excel'].includes(mimeType)) {
+    if (!['text/csv', 'text/plain', 'application/vnd.ms-excel', 'application/octet-stream'].includes(mimeType)) {
+      throw new Error('Unsupported file type. Please upload a .csv, .txt, or .pdf bank statement.');
+    }
     const rawBuffer = Buffer.from(b64Data, 'base64');
+    if (rawBuffer.length > 10 * 1024 * 1024) {
+      throw new Error('Statement file is too large (max 10 MB of text)');
+    }
     const text = rawBuffer.toString('utf8').replace(/^\uFEFF/, '');
     items = parseCsvStatementText(text);
     if (items.length === 0 && (process.env.GEMINI_API_KEY || '').trim()) {
@@ -558,9 +597,11 @@ export async function parseBankStatement(fileName: string, fileData: string, sig
   const totalExpenses = Math.round(items.filter((t) => t.type === 'expense').reduce((s, t) => s + t.amount, 0) * 100) / 100;
 
   return {
-    file_name: fileName,
+    file_name: String(fileName || '').slice(0, 150),
     parser_source: source,
     total_found: items.length,
+    // Parser caps at 150 transactions; say so instead of implying completeness.
+    truncated: items.length >= 150,
     total_income: totalIncome,
     total_expenses: totalExpenses,
     transactions: items,

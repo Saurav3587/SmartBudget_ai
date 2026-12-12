@@ -6,8 +6,13 @@ import express from 'express';
 import type { NextFunction, Request, Response, RequestHandler } from 'express';
 import { ipKeyGenerator, rateLimit } from 'express-rate-limit';
 import { createApiRouter } from './server/routes.ts';
-import { hashIdentifierForRateLimit, requireAuth } from './server/security.ts';
-import { closeStore, getStoreStatus, initStorePersistence } from './server/store.ts';
+import {
+  assertJwtSecretConfigured,
+  hashIdentifierForRateLimit,
+  requireAuth,
+  type UserSecurityFields,
+} from './server/security.ts';
+import { closeStore, commitMutation, getStoreStatus, initStorePersistence, store } from './server/store.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -35,17 +40,23 @@ export function isAllowedOriginBySuffix(origin: string, suffixes: string[]): boo
 
 export async function createConfiguredApp(options: { skipFrontend?: boolean } = {}): Promise<express.Express> {
   const isProd = process.env.NODE_ENV === 'production';
-  if (isProd && !(process.env.SECRET_KEY || '').trim()) {
-    throw new Error(
-      'SECRET_KEY is not set. Set SECRET_KEY in production (Render generates one via render.yaml). Refusing to start without a JWT secret.',
-    );
-  }
+  // No silent dev fallback secret: refuse to boot without SECRET_KEY in every
+  // environment except an explicit NODE_ENV=test.
+  assertJwtSecretConfigured();
 
   await initStorePersistence();
 
   const app = express();
   app.disable('x-powered-by');
-  app.set('trust proxy', 1);
+  // Render terminates TLS at a single proxy hop that appends to
+  // X-Forwarded-For, so trusting exactly 1 hop makes req.ip the real client
+  // without letting clients spoof extra hops. TRUST_PROXY may override with a
+  // hop count (0-3) for other deployments; anything else is ignored.
+  const trustProxyRaw = (process.env.TRUST_PROXY || '').trim();
+  const trustProxyHops = /^\d+$/.test(trustProxyRaw)
+    ? Math.min(3, Number(trustProxyRaw))
+    : 1;
+  app.set('trust proxy', trustProxyHops);
 
   // Legacy API version path compatibility (/api/v1/* -> /api/*)
   app.use((req: Request, _res: Response, next: NextFunction) => {
@@ -61,7 +72,9 @@ export async function createConfiguredApp(options: { skipFrontend?: boolean } = 
     "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
     "font-src 'self' https://fonts.gstatic.com data:",
     "img-src 'self' data: blob:",
-    isProd ? "connect-src 'self' https://*.onrender.com" : "connect-src 'self' https://*.onrender.com ws: wss:",
+    isProd
+      ? "connect-src 'self' https://fonts.googleapis.com https://fonts.gstatic.com"
+      : "connect-src 'self' https://fonts.googleapis.com https://fonts.gstatic.com ws://localhost:* wss://localhost:* ws://127.0.0.1:* wss://127.0.0.1:*",
     "object-src 'none'",
     "base-uri 'self'",
     "form-action 'self'",
@@ -82,11 +95,46 @@ export async function createConfiguredApp(options: { skipFrontend?: boolean } = 
   const envAllowedOrigins = (process.env.ALLOWED_ORIGINS || '')
     .split(',')
     .map((s) => s.trim())
-    .filter(Boolean);
+    .filter((origin) => {
+      if (!origin || origin === '*') return false;
+      try {
+        const parsed = new URL(origin);
+        const ok =
+          (parsed.protocol === 'https:' || (!isProd && parsed.protocol === 'http:')) &&
+          parsed.origin === origin;
+        if (!ok) console.warn(`[cors] Ignoring invalid ALLOWED_ORIGINS entry: ${origin}`);
+        return ok;
+      } catch {
+        console.warn(`[cors] Ignoring invalid ALLOWED_ORIGINS entry: ${origin}`);
+        return false;
+      }
+    });
+  // Suffix allowlisting is dangerous with shared/public suffixes (any tenant
+  // would be trusted with credentials), so validate and drop those.
+  const PUBLIC_SUFFIX_DENYLIST = new Set([
+    'com', 'net', 'org', 'io', 'co', 'app', 'dev', 'in', 'co.in', 'com.in',
+    'onrender.com', 'vercel.app', 'netlify.app', 'github.io', 'herokuapp.com',
+    'firebaseapp.com', 'web.app', 'pages.dev', 'workers.dev', 'ngrok.io',
+    'ngrok-free.app', 'trycloudflare.com', 'loca.lt', 'amazonaws.com',
+    'azurewebsites.net', 'cloudfront.net', 'googleapis.com',
+  ]);
   const envAllowedSuffixes = (process.env.ALLOWED_ORIGIN_SUFFIXES || '')
     .split(',')
-    .map((s) => s.trim())
-    .filter(Boolean);
+    .map((s) => s.trim().toLowerCase().replace(/^https?:\/\//, '').replace(/^\./, ''))
+    .filter(Boolean)
+    .filter((suffix) => {
+      const labels = suffix.split('.');
+      const validShape =
+        labels.length >= 2 &&
+        labels.every((l) => /^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/.test(l)) &&
+        !PUBLIC_SUFFIX_DENYLIST.has(suffix) &&
+        !PUBLIC_SUFFIX_DENYLIST.has(labels.slice(-2).join('.'));
+      if (!validShape) {
+        console.warn(`[cors] Ignoring unsafe ALLOWED_ORIGIN_SUFFIXES entry: ${suffix}`);
+      }
+      return validShape;
+    })
+    .map((suffix) => `.${suffix}`);
 
   const devOrigins = isProd
     ? []
@@ -138,7 +186,7 @@ export async function createConfiguredApp(options: { skipFrontend?: boolean } = 
     res.header('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS, HEAD');
     res.header(
       'Access-Control-Allow-Headers',
-      'Content-Type, Authorization, X-Requested-With, Idempotency-Key, x-kuberix-client-id',
+      'Content-Type, Authorization, X-Requested-With, Idempotency-Key, x-kuberix-client-id, X-Kuberix-Hide-Balances',
     );
     res.header('Access-Control-Expose-Headers', 'X-Total-Count, X-Limit, X-Offset, X-Has-More, X-Idempotent-Replay');
     if (req.method === 'OPTIONS') {
@@ -220,6 +268,7 @@ export async function createConfiguredApp(options: { skipFrontend?: boolean } = 
   const resetPasswordLimiter = rateLimit({
     windowMs: 15 * 60 * 1000,
     limit: 10,
+    skipSuccessfulRequests: true,
     standardHeaders: 'draft-7',
     legacyHeaders: false,
     message: { detail: 'Too many reset attempts. Please try again in 15 minutes.' },
@@ -227,6 +276,7 @@ export async function createConfiguredApp(options: { skipFrontend?: boolean } = 
   const resetIdentLimiter = rateLimit({
     windowMs: 60 * 60 * 1000,
     limit: 10,
+    skipSuccessfulRequests: true,
     keyGenerator: (req) => ipAndIdentKey(req, 'identifier'),
     standardHeaders: 'draft-7',
     legacyHeaders: false,
@@ -256,6 +306,31 @@ export async function createConfiguredApp(options: { skipFrontend?: boolean } = 
     legacyHeaders: false,
     message: { detail: 'Market lookup rate limit reached. Please wait a moment.' },
   });
+  const verifyRequestLimiter = rateLimit({
+    windowMs: 60 * 60 * 1000,
+    limit: 10,
+    keyGenerator: userOrIpKey,
+    standardHeaders: 'draft-7',
+    legacyHeaders: false,
+    message: { detail: 'Too many verification-code requests. Please try again later.' },
+  });
+  const verifyConfirmLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000,
+    limit: 10,
+    skipSuccessfulRequests: true,
+    keyGenerator: userOrIpKey,
+    standardHeaders: 'draft-7',
+    legacyHeaders: false,
+    message: { detail: 'Too many failed verification attempts. Please try again in 15 minutes.' },
+  });
+  const refreshLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000,
+    limit: 60,
+    skipSuccessfulRequests: true,
+    standardHeaders: 'draft-7',
+    legacyHeaders: false,
+    message: { detail: 'Too many failed session refresh attempts. Please sign in again.' },
+  });
   const writeLimiter = rateLimit({
     windowMs: 5 * 60 * 1000,
     limit: 120,
@@ -266,27 +341,21 @@ export async function createConfiguredApp(options: { skipFrontend?: boolean } = 
     message: { detail: 'Too many write requests. Please slow down and try again shortly.' },
   });
 
-  // Daily AI budget cap (per-user + global daily ceiling)
+  // Daily AI budget cap: per-user counter persisted on the user record
+  // (survives restarts via the store snapshot; IST calendar day), plus a
+  // global in-memory ceiling as a cost backstop.
   const dailyUserCap = Math.max(5, Number(process.env.AI_DAILY_USER_LIMIT || '40') || 40);
   const dailyGlobalCap = Math.max(20, Number(process.env.AI_DAILY_GLOBAL_LIMIT || '500') || 500);
-  let aiBudgetDay = new Date().toISOString().slice(0, 10);
+  const istDay = (): string =>
+    new Date(Date.now() + 5.5 * 60 * 60 * 1000).toISOString().slice(0, 10);
+  let aiBudgetDay = istDay();
   let aiGlobalCount = 0;
-  const aiUserCounts = new Map<string, number>();
 
   const dailyAiBudget: RequestHandler = (req, res, next) => {
-    const today = new Date().toISOString().slice(0, 10);
+    const today = istDay();
     if (today !== aiBudgetDay) {
       aiBudgetDay = today;
       aiGlobalCount = 0;
-      aiUserCounts.clear();
-    }
-    const key = userOrIpKey(req);
-    const userCount = aiUserCounts.get(key) || 0;
-    if (userCount >= dailyUserCap) {
-      res.status(429).json({
-        detail: 'Daily AI assistant & scanning limit reached for your account. Resets at midnight UTC.',
-      });
-      return;
     }
     if (aiGlobalCount >= dailyGlobalCap) {
       res.status(429).json({
@@ -294,12 +363,34 @@ export async function createConfiguredApp(options: { skipFrontend?: boolean } = 
       });
       return;
     }
-    aiUserCounts.set(key, userCount + 1);
+    const uid = (req as { currentUser?: { user_id?: string } }).currentUser?.user_id;
+    const user = uid ? store.users.find((u) => u.user_id === uid) : undefined;
+    if (user) {
+      const fields = user as UserSecurityFields;
+      const usage = fields.ai_usage && fields.ai_usage.day === today ? fields.ai_usage : { day: today, count: 0 };
+      if (usage.count >= dailyUserCap) {
+        res.status(429).json({
+          detail: 'Daily AI assistant & scanning limit reached for your account. Resets at midnight IST.',
+        });
+        return;
+      }
+      aiGlobalCount += 1;
+      // Increment synchronously so concurrent requests cannot all slip past
+      // the cap, then persist through the serialized mutation path without
+      // blocking the request on disk/DB latency.
+      fields.ai_usage = { day: today, count: usage.count + 1 };
+      void commitMutation(() => {}).catch(() => {});
+      next();
+      return;
+    }
     aiGlobalCount += 1;
     next();
   };
 
   app.use('/api/auth/login', loginLimiter);
+  app.use('/api/auth/refresh', refreshLimiter);
+  app.use('/api/auth/verify-contact/request', requireAuth, verifyRequestLimiter);
+  app.use('/api/auth/verify-contact/confirm', requireAuth, verifyConfirmLimiter);
   app.use('/api/auth/register', registerLimiter, registerIdentLimiter);
   app.use('/api/auth/forgot-password', forgotPasswordLimiter, forgotIdentLimiter);
   app.use('/api/auth/reset-password', resetPasswordLimiter, resetIdentLimiter);
@@ -316,6 +407,11 @@ export async function createConfiguredApp(options: { skipFrontend?: boolean } = 
   app.use('/api/budgets', requireAuth, writeLimiter);
   app.use('/api/imports/commit', requireAuth, writeLimiter);
   app.use('/api/notifications/ingest', requireAuth, writeLimiter);
+  app.use('/api/notifications/logs', requireAuth, writeLimiter);
+  app.use('/api/auth/profile', requireAuth, writeLimiter);
+  app.use('/api/auth/password', requireAuth, writeLimiter);
+  app.use('/api/auth/profile-photo', requireAuth, writeLimiter);
+  app.use('/api/auth/export', requireAuth, writeLimiter);
 
   app.use('/api', createApiRouter());
   app.use('/api', (_req: Request, res: Response) => {

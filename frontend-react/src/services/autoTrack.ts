@@ -1,4 +1,5 @@
 import { Capacitor, registerPlugin } from '@capacitor/core';
+import { combineWithTimeout, timeoutForUrl } from './authSession';
 
 export interface NativeAutoTrackStatus {
   isAndroid: boolean;
@@ -49,7 +50,7 @@ export function isAndroidNative(): boolean {
 }
 
 export function hasEnvApiBaseUrl(): boolean {
-  return Boolean(ENV_API_BASE_URL);
+  return Boolean(ENV_API_BASE_URL) && isAllowedCustomServerUrl(ENV_API_BASE_URL);
 }
 
 export function isAllowedCustomServerUrl(raw: string): boolean {
@@ -58,9 +59,13 @@ export function isAllowedCustomServerUrl(raw: string): boolean {
   try {
     const parsed = new URL(trimmed);
     const host = parsed.hostname.toLowerCase();
+    if (!host || host.endsWith('.')) return false;
     if (parsed.username || parsed.password) return false;
     if (parsed.pathname && parsed.pathname !== '/') return false;
     if (parsed.search || parsed.hash) return false;
+    // Origin only: an explicit non-default port is a different origin.
+    // (Local http dev hosts may use a dev port; Java enforces the same rule.)
+    if (parsed.protocol === 'https:' && parsed.port && parsed.port !== '443') return false;
 
     if (parsed.protocol === 'https:') {
       if (TRUSTED_HTTPS_EXACT_HOSTS.has(host)) return true;
@@ -70,8 +75,10 @@ export function isAllowedCustomServerUrl(raw: string): boolean {
       // Allow explicit build-time trusted host if configured via VITE_API_BASE_URL
       if (ENV_API_BASE_URL) {
         try {
-          const envHost = new URL(ENV_API_BASE_URL).hostname.toLowerCase();
-          if (host === envHost) return true;
+          const env = new URL(ENV_API_BASE_URL);
+          if (env.protocol === 'https:' && host === env.hostname.toLowerCase() && parsed.port === env.port) {
+            return true;
+          }
         } catch {
           // ignore malformed env URL
         }
@@ -89,7 +96,7 @@ export function isAllowedCustomServerUrl(raw: string): boolean {
 }
 
 export function getSavedServerUrl(): string {
-  if (typeof window === 'undefined') return ENV_API_BASE_URL;
+  if (typeof window === 'undefined') return hasEnvApiBaseUrl() ? ENV_API_BASE_URL : '';
   if (!isAndroidNative()) {
     try {
       localStorage.removeItem(STORAGE_SERVER_URL);
@@ -98,7 +105,7 @@ export function getSavedServerUrl(): string {
     }
     return '';
   }
-  if (ENV_API_BASE_URL) return ENV_API_BASE_URL;
+  if (hasEnvApiBaseUrl()) return ENV_API_BASE_URL;
   try {
     const saved = (localStorage.getItem(STORAGE_SERVER_URL) || '').trim().replace(/\/+$/, '');
     if (isAllowedCustomServerUrl(saved)) return saved;
@@ -110,7 +117,7 @@ export function getSavedServerUrl(): string {
 }
 
 export function setSavedServerUrl(url: string): string {
-  if (!isAndroidNative() || ENV_API_BASE_URL) {
+  if (!isAndroidNative() || hasEnvApiBaseUrl()) {
     return getEffectiveApiOrigin();
   }
   const normalized = url.trim().replace(/\/+$/, '');
@@ -140,7 +147,7 @@ export function getEffectiveApiOrigin(override?: string): string {
     }
     return '';
   }
-  if (ENV_API_BASE_URL) return ENV_API_BASE_URL;
+  if (hasEnvApiBaseUrl()) return ENV_API_BASE_URL;
   const candidate = (override ?? getSavedServerUrl()).trim().replace(/\/+$/, '');
   return isAllowedCustomServerUrl(candidate) ? candidate : '';
 }
@@ -149,6 +156,11 @@ export function getAutoTrackEnabledPref(): boolean {
   if (typeof window === 'undefined') return true;
   const raw = localStorage.getItem(STORAGE_AUTOTRACK_ENABLED);
   return raw === null ? true : raw === 'true';
+}
+
+export function clearAutoTrackPrefs(): void {
+  if (typeof window === 'undefined') return;
+  try { localStorage.removeItem(STORAGE_AUTOTRACK_ENABLED); } catch { /* ignore */ }
 }
 
 export function setAutoTrackEnabledPref(enabled: boolean): void {
@@ -166,22 +178,16 @@ export function installApiBaseInterceptor(): void {
 
   const wrappedFetch: typeof window.fetch = (input: RequestInfo | URL, init?: RequestInit) => {
     const base = isAndroidNative() ? getSavedServerUrl() : '';
-    const isApiCall = typeof input === 'string' && input.startsWith('/api/');
-    const targetInput = base && isApiCall ? `${base}${input}` : input;
-
-    if (!isApiCall || init?.signal) {
-      return originalFetch(targetInput, init);
-    }
-
-    const isHeavyUpload =
-      typeof input === 'string' &&
-      (input.startsWith('/api/imports/scan-receipt') || input.startsWith('/api/imports/parse-statement'));
-    const timeoutMs = isHeavyUpload ? 32_000 : 20_000;
-    const controller = new AbortController();
-    const timer = window.setTimeout(() => controller.abort(), timeoutMs);
-    return originalFetch(targetInput, { ...init, signal: controller.signal }).finally(() => {
-      window.clearTimeout(timer);
-    });
+    const urlString =
+      typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    const isApiCall = urlString.startsWith('/api/');
+    const targetInput = base && isApiCall ? `${base}${urlString}` : input;
+    if (!isApiCall) return originalFetch(targetInput, init);
+    // ALWAYS combine caller signal with a timeout — previously any caller
+    // signal disabled the timeout entirely and the request could hang.
+    const callerSignal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
+    const { signal, cleanup } = combineWithTimeout(callerSignal, timeoutForUrl(urlString));
+    return originalFetch(targetInput, { ...init, signal }).finally(cleanup);
   };
 
   try {
@@ -206,8 +212,16 @@ export async function syncNativeAutoTrack(
   serverUrlOverride?: string
 ): Promise<NativeAutoTrackStatus | null> {
   if (!isAndroidNative()) return null;
+  if (!token) {
+    await clearNativeAutoTrack();
+    return null;
+  }
   const apiBaseUrl = getEffectiveApiOrigin(serverUrlOverride);
-  if (!apiBaseUrl || !isAllowedCustomServerUrl(apiBaseUrl)) return null;
+  if (!apiBaseUrl || !isAllowedCustomServerUrl(apiBaseUrl)) {
+    // Never leave a token bound to an origin we no longer trust.
+    await clearNativeAutoTrack();
+    return null;
+  }
   try {
     return await KuberixAutoTrack.syncConfig({
       enabled,

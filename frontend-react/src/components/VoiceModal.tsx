@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Mic, MicOff, Sparkles } from 'lucide-react';
 import { ModalDialog } from './ModalDialog';
-import { authFetch } from '../services/authSession';
+import { authFetch, createIdempotencyKey } from '../services/authSession';
 import {
   formatApiError,
   maskCurrency,
@@ -51,6 +51,7 @@ export const VoiceModal: React.FC<VoiceModalProps> = ({
   const [saving, setSaving] = useState(false);
   const [micNote, setMicNote] = useState<string | null>(null);
   const recognitionRef = useRef<BrowserSpeechRecognition | null>(null);
+  const idemKeyRef = useRef<string | null>(null);
 
   const speechCtor = useMemo<SpeechCtor | null>(() => {
     if (typeof window === 'undefined') return null;
@@ -135,11 +136,13 @@ export const VoiceModal: React.FC<VoiceModalProps> = ({
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (saving) return;
     if (!parsed) {
       onShowToast('Include a valid amount (e.g. "Spent 250 on coffee")');
       return;
     }
     setSaving(true);
+    if (!idemKeyRef.current) idemKeyRef.current = createIdempotencyKey();
     try {
       const isIncome = parsed.type === 'income';
       const url = isIncome ? '/api/income/' : '/api/expenses/';
@@ -158,6 +161,7 @@ export const VoiceModal: React.FC<VoiceModalProps> = ({
           };
       const res = await authFetch(url, {
         method: 'POST',
+        idempotencyKey: idemKeyRef.current,
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
       });
@@ -167,6 +171,7 @@ export const VoiceModal: React.FC<VoiceModalProps> = ({
         onShowToast(formatApiError(err, 'Could not record quick entry'));
         return;
       }
+      idemKeyRef.current = null;
       setCommandText('');
       onSaved();
       onShowToast(
@@ -217,7 +222,7 @@ export const VoiceModal: React.FC<VoiceModalProps> = ({
               type="text"
               className="ledger-input"
               value={commandText}
-              onChange={(e) => setCommandText(e.target.value)}
+              onChange={(e) => { setCommandText(e.target.value); idemKeyRef.current = null; }}
               placeholder="e.g. Spent 350 on lunch or Received 5000 freelance"
             />
           </label>

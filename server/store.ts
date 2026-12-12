@@ -1,10 +1,14 @@
 import fs from 'node:fs';
+import crypto from 'node:crypto';
 import path from 'node:path';
 import mysql from 'mysql2/promise';
 import type { Pool, RowDataPacket } from 'mysql2/promise';
 
+export type RecordId = number | string;
+export const sameId = (a: unknown, b: unknown) => String(a) === String(b);
+
 export interface UserRecord {
-  id: number;
+  id: RecordId;
   user_id: string;
   name: string;
   email: string | null;
@@ -14,11 +18,16 @@ export interface UserRecord {
   password_hash: string;
   profile_photo: string | null;
   token_version?: number;
+  refresh_sessions?: unknown[];
+  refresh_used_jtis?: unknown[];
+  revoked_access_jtis?: unknown[];
+  otp_budget?: unknown;
+  ai_usage?: unknown;
   created_at: string;
 }
 
 export interface IncomeRecord {
-  id: number;
+  id: RecordId;
   user_id: string;
   amount: number;
   source: string;
@@ -27,7 +36,7 @@ export interface IncomeRecord {
 }
 
 export interface ExpenseRecord {
-  id: number;
+  id: RecordId;
   user_id: string;
   amount: number;
   category: string;
@@ -36,7 +45,7 @@ export interface ExpenseRecord {
 }
 
 export interface WatchlistRecord {
-  id: number;
+  id: RecordId;
   user_id: string;
   asset_name: string;
   asset_type: string;
@@ -45,7 +54,7 @@ export interface WatchlistRecord {
 }
 
 export interface HoldingRecord {
-  id: number;
+  id: RecordId;
   user_id: string;
   asset_name: string;
   asset_symbol: string;
@@ -57,7 +66,7 @@ export interface HoldingRecord {
 }
 
 export interface CapturedNotificationRecord {
-  id: number;
+  id: RecordId;
   user_id: string;
   package_name: string;
   app_name: string;
@@ -72,13 +81,13 @@ export interface CapturedNotificationRecord {
   counterparty: string | null;
   status: string;
   dedup_reason: string | null;
-  linked_tx_id: number | null;
-  linked_capture_id: number | null;
+  linked_tx_id: RecordId | null;
+  linked_capture_id: RecordId | null;
   received_at: string;
 }
 
 export interface PasswordResetOtpRecord {
-  id: number;
+  id: RecordId;
   user_id: string;
   email: string;
   otp_hash: string;
@@ -89,7 +98,7 @@ export interface PasswordResetOtpRecord {
 }
 
 export interface EmailVerificationOtpRecord {
-  id: number;
+  id: RecordId;
   user_id: string;
   email: string;
   otp_hash: string;
@@ -100,7 +109,7 @@ export interface EmailVerificationOtpRecord {
 }
 
 export interface UserBudgetRecord {
-  id: number;
+  id: RecordId;
   user_id: string;
   overall_limit: number | null;
   category_limits: Record<string, number | null>;
@@ -187,10 +196,9 @@ export class InMemoryStore {
     budget: 1,
   };
 
-  nextId(kind: keyof InMemoryStore['nextIds']): number {
-    const id = this.nextIds[kind];
-    this.nextIds[kind] = id + 1;
-    return id;
+  nextId(_kind: keyof InMemoryStore['nextIds']): string {
+    // UUIDs: collision-free across instances/restarts; legacy numeric IDs stay valid.
+    return crypto.randomUUID();
   }
 
   snapshot(): StoreSnapshot {
@@ -209,8 +217,8 @@ export class InMemoryStore {
   }
 
   recomputeNextIds(): void {
-    const maxOf = (rows: Array<{ id: number }>) =>
-      rows.reduce((max, r) => (r.id > max ? r.id : max), 0) + 1;
+    const maxOf = (rows: Array<{ id: RecordId }>) =>
+      rows.reduce((max, r) => (typeof r.id === 'number' && r.id > max ? r.id : max), 0) + 1;
     this.nextIds = {
       user: Math.max(this.nextIds.user, maxOf(this.users)),
       income: Math.max(this.nextIds.income, maxOf(this.incomes)),
@@ -242,7 +250,38 @@ export class InMemoryStore {
         }
       });
     }
+    this.sanitize();
     this.recomputeNextIds();
+  }
+
+  /** Dedupe IDs (reassign UUID on collision) and drop orphan rows referencing missing users. */
+  sanitize(): void {
+    const dedupe = <T extends { id: RecordId }>(rows: T[]): T[] => {
+      const seen = new Set<string>();
+      return rows.filter((r) => r && typeof r === 'object').map((r) => {
+        if (r.id === undefined || r.id === null || seen.has(String(r.id))) r.id = crypto.randomUUID();
+        seen.add(String(r.id));
+        return r;
+      });
+    };
+    this.users = dedupe(this.users);
+    const userIds = new Set(this.users.map((u) => u.user_id));
+    const owned = <T extends { id: RecordId; user_id: string }>(rows: T[]) =>
+      dedupe(rows.filter((r) => userIds.has(r.user_id)));
+    this.incomes = owned(this.incomes);
+    this.expenses = owned(this.expenses);
+    this.watchlist = owned(this.watchlist);
+    this.holdings = owned(this.holdings);
+    this.notifications = owned(this.notifications);
+    this.passwordResetOtps = owned(this.passwordResetOtps);
+    this.emailVerificationOtps = owned(this.emailVerificationOtps);
+    this.budgets = owned(this.budgets);
+    const txIds = new Set([...this.incomes, ...this.expenses].map((r) => String(r.id)));
+    const capIds = new Set(this.notifications.map((r) => String(r.id)));
+    for (const n of this.notifications) {
+      if (n.linked_tx_id !== null && n.linked_tx_id !== undefined && !txIds.has(String(n.linked_tx_id))) n.linked_tx_id = null;
+      if (n.linked_capture_id !== null && n.linked_capture_id !== undefined && !capIds.has(String(n.linked_capture_id))) n.linked_capture_id = null;
+    }
   }
 
   reset(): void {
@@ -317,11 +356,16 @@ export interface StoreStatus {
   reason: string;
   users: number;
   transactions: number;
+  ready: boolean;
+  degraded: boolean;
+  lastSyncAt: string | null;
+  lastError: string | null;
 }
 
 interface RowSyncMeta {
   digest: string;
   photoRef?: string | null;
+  userId?: string;
 }
 
 let dbPool: Pool | null = null;
@@ -334,11 +378,14 @@ let initialized = false;
 let initPromise: Promise<void> | null = null;
 let flushMutex: Promise<void> = Promise.resolve();
 let mutationMutex: Promise<void> = Promise.resolve();
-let lastSyncedRows = new Map<string, Map<number, RowSyncMeta>>();
+let lastSyncedRows = new Map<string, Map<string, RowSyncMeta>>();
+let lastSyncAt: string | null = null;
+let lastSyncError: string | null = null;
+let lastSyncReconciled = false;
 
 function cloneStoreSnapshot(snap: StoreSnapshot = store.snapshot()): StoreSnapshot {
   return {
-    users: snap.users.map((u) => ({ ...u })),
+    users: snap.users.map((u) => structuredClone(u)),
     incomes: snap.incomes.map((i) => ({ ...i })),
     expenses: snap.expenses.map((e) => ({ ...e })),
     watchlist: snap.watchlist.map((w) => ({ ...w })),
@@ -370,7 +417,7 @@ function pruneStaleStoreRecords(): void {
   const cutoffNotifMs = Date.now() - 90 * 24 * 60 * 60 * 1000;
   const perUserCounts = new Map<string, number>();
   const kept: CapturedNotificationRecord[] = [];
-  const desc = [...store.notifications].sort((a, b) => b.id - a.id);
+  const desc = [...store.notifications].sort((a, b) => String(b.received_at).localeCompare(String(a.received_at)));
   for (const row of desc) {
     const recMs = new Date(row.received_at).getTime();
     if (!Number.isNaN(recMs)) {
@@ -466,7 +513,7 @@ export function parseMysqlUrl(rawUrl: string): {
 
 const CREATE_TABLE_STATEMENTS = [
   `CREATE TABLE IF NOT EXISTS users (
-    id INT AUTO_INCREMENT PRIMARY KEY,
+    id VARCHAR(64) PRIMARY KEY,
     user_id VARCHAR(20) NOT NULL UNIQUE,
     name VARCHAR(100) NOT NULL,
     email VARCHAR(150) UNIQUE NULL,
@@ -476,28 +523,29 @@ const CREATE_TABLE_STATEMENTS = [
     password_hash VARCHAR(255) NOT NULL,
     profile_photo MEDIUMTEXT NULL,
     token_version INT NOT NULL DEFAULT 1,
+    auth_state_json MEDIUMTEXT NULL,
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP
   )`,
   `CREATE TABLE IF NOT EXISTS incomes (
-    id INT AUTO_INCREMENT PRIMARY KEY,
+    id VARCHAR(64) PRIMARY KEY,
     user_id VARCHAR(20) NOT NULL,
-    amount DOUBLE NOT NULL,
+    amount DECIMAL(19,2) NOT NULL,
     source VARCHAR(100) NOT NULL DEFAULT 'Salary',
     note VARCHAR(255) NULL,
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
     INDEX idx_incomes_user (user_id)
   )`,
   `CREATE TABLE IF NOT EXISTS expenses (
-    id INT AUTO_INCREMENT PRIMARY KEY,
+    id VARCHAR(64) PRIMARY KEY,
     user_id VARCHAR(20) NOT NULL,
-    amount DOUBLE NOT NULL,
+    amount DECIMAL(19,2) NOT NULL,
     category VARCHAR(100) NOT NULL,
     description VARCHAR(255) NULL,
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
     INDEX idx_expenses_user (user_id)
   )`,
   `CREATE TABLE IF NOT EXISTS watchlist_items (
-    id INT AUTO_INCREMENT PRIMARY KEY,
+    id VARCHAR(64) PRIMARY KEY,
     user_id VARCHAR(20) NOT NULL,
     asset_name VARCHAR(100) NOT NULL,
     asset_type VARCHAR(50) NOT NULL,
@@ -506,19 +554,19 @@ const CREATE_TABLE_STATEMENTS = [
     INDEX idx_watchlist_user (user_id)
   )`,
   `CREATE TABLE IF NOT EXISTS holdings (
-    id INT AUTO_INCREMENT PRIMARY KEY,
+    id VARCHAR(64) PRIMARY KEY,
     user_id VARCHAR(20) NOT NULL,
     asset_name VARCHAR(150) NOT NULL,
     asset_symbol VARCHAR(50) NOT NULL,
     asset_type VARCHAR(50) NOT NULL DEFAULT 'Stock',
     asset_currency VARCHAR(10) NOT NULL DEFAULT 'INR',
-    quantity DOUBLE NOT NULL,
-    average_buy_price DOUBLE NOT NULL,
+    quantity DECIMAL(19,8) NOT NULL,
+    average_buy_price DECIMAL(19,2) NOT NULL,
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
     INDEX idx_holdings_user (user_id)
   )`,
   `CREATE TABLE IF NOT EXISTS captured_notifications (
-    id INT AUTO_INCREMENT PRIMARY KEY,
+    id VARCHAR(64) PRIMARY KEY,
     user_id VARCHAR(20) NOT NULL,
     package_name VARCHAR(150) NOT NULL DEFAULT 'unknown',
     app_name VARCHAR(100) NOT NULL DEFAULT 'Notification',
@@ -528,18 +576,18 @@ const CREATE_TABLE_STATEMENTS = [
     fingerprint VARCHAR(64) NOT NULL,
     utr_ref VARCHAR(64) NULL,
     tx_type VARCHAR(20) NOT NULL DEFAULT 'ignored',
-    amount DOUBLE NULL,
+    amount DECIMAL(19,2) NULL,
     category VARCHAR(100) NULL,
     counterparty VARCHAR(150) NULL,
     status VARCHAR(30) NOT NULL DEFAULT 'ignored',
     dedup_reason VARCHAR(255) NULL,
-    linked_tx_id INT NULL,
-    linked_capture_id INT NULL,
+    linked_tx_id VARCHAR(64) NULL,
+    linked_capture_id VARCHAR(64) NULL,
     received_at DATETIME DEFAULT CURRENT_TIMESTAMP,
     INDEX idx_notif_user (user_id)
   )`,
   `CREATE TABLE IF NOT EXISTS password_reset_otps (
-    id INT AUTO_INCREMENT PRIMARY KEY,
+    id VARCHAR(64) PRIMARY KEY,
     user_id VARCHAR(20) NOT NULL,
     email VARCHAR(150) NOT NULL,
     otp_hash VARCHAR(64) NOT NULL,
@@ -550,7 +598,7 @@ const CREATE_TABLE_STATEMENTS = [
     INDEX idx_otp_user (user_id)
   )`,
   `CREATE TABLE IF NOT EXISTS email_verification_otps (
-    id INT AUTO_INCREMENT PRIMARY KEY,
+    id VARCHAR(64) PRIMARY KEY,
     user_id VARCHAR(20) NOT NULL,
     email VARCHAR(150) NOT NULL,
     otp_hash VARCHAR(64) NOT NULL,
@@ -561,14 +609,181 @@ const CREATE_TABLE_STATEMENTS = [
     INDEX idx_email_otp_user (user_id)
   )`,
   `CREATE TABLE IF NOT EXISTS user_budgets (
-    id INT AUTO_INCREMENT PRIMARY KEY,
+    id VARCHAR(64) PRIMARY KEY,
     user_id VARCHAR(20) NOT NULL UNIQUE,
-    overall_limit DOUBLE NULL,
+    overall_limit DECIMAL(19,2) NULL,
     category_limits_json TEXT NOT NULL,
     custom_categories_json TEXT NOT NULL,
     updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
   )`,
 ];
+
+const TABLE_V2_SPECS: ReadonlyArray<{
+  table: string;
+  ddl: string;
+  columns: string[];
+}> = [
+  {
+    table: 'users',
+    ddl: CREATE_TABLE_STATEMENTS[0],
+    columns: [
+      'id',
+      'user_id',
+      'name',
+      'email',
+      'phone',
+      'email_verified',
+      'pending_email',
+      'password_hash',
+      'profile_photo',
+      'token_version',
+      'auth_state_json',
+      'created_at',
+    ],
+  },
+  {
+    table: 'incomes',
+    ddl: CREATE_TABLE_STATEMENTS[1],
+    columns: ['id', 'user_id', 'amount', 'source', 'note', 'created_at'],
+  },
+  {
+    table: 'expenses',
+    ddl: CREATE_TABLE_STATEMENTS[2],
+    columns: ['id', 'user_id', 'amount', 'category', 'description', 'created_at'],
+  },
+  {
+    table: 'watchlist_items',
+    ddl: CREATE_TABLE_STATEMENTS[3],
+    columns: ['id', 'user_id', 'asset_name', 'asset_type', 'asset_symbol', 'created_at'],
+  },
+  {
+    table: 'holdings',
+    ddl: CREATE_TABLE_STATEMENTS[4],
+    columns: [
+      'id',
+      'user_id',
+      'asset_name',
+      'asset_symbol',
+      'asset_type',
+      'asset_currency',
+      'quantity',
+      'average_buy_price',
+      'created_at',
+    ],
+  },
+  {
+    table: 'captured_notifications',
+    ddl: CREATE_TABLE_STATEMENTS[5],
+    columns: [
+      'id',
+      'user_id',
+      'package_name',
+      'app_name',
+      'source_kind',
+      'title',
+      'raw_text',
+      'fingerprint',
+      'utr_ref',
+      'tx_type',
+      'amount',
+      'category',
+      'counterparty',
+      'status',
+      'dedup_reason',
+      'linked_tx_id',
+      'linked_capture_id',
+      'received_at',
+    ],
+  },
+  {
+    table: 'password_reset_otps',
+    ddl: CREATE_TABLE_STATEMENTS[6],
+    columns: ['id', 'user_id', 'email', 'otp_hash', 'attempts', 'used', 'expires_at', 'created_at'],
+  },
+  {
+    table: 'email_verification_otps',
+    ddl: CREATE_TABLE_STATEMENTS[7],
+    columns: ['id', 'user_id', 'email', 'otp_hash', 'attempts', 'used', 'expires_at', 'created_at'],
+  },
+  {
+    table: 'user_budgets',
+    ddl: CREATE_TABLE_STATEMENTS[8],
+    columns: ['id', 'user_id', 'overall_limit', 'category_limits_json', 'custom_categories_json', 'updated_at'],
+  },
+];
+
+async function migrateTablesToV2(pool: Pool): Promise<void> {
+  await pool.query(
+    `CREATE TABLE IF NOT EXISTS schema_migrations (version INT PRIMARY KEY, applied_at DATETIME DEFAULT CURRENT_TIMESTAMP)`,
+  );
+  const [mig] = await pool.query<RowDataPacket[]>('SELECT version FROM schema_migrations WHERE version = 2');
+  if (Array.isArray(mig) && mig.length > 0) return;
+
+  const migConn = await pool.getConnection();
+  try {
+    await migConn.query('SET FOREIGN_KEY_CHECKS = 0');
+    for (const spec of TABLE_V2_SPECS) {
+      const [idCols] = await migConn.query<RowDataPacket[]>(`SHOW COLUMNS FROM \`${spec.table}\` LIKE 'id'`);
+      const idType = String(idCols[0]?.Type || '').toLowerCase();
+      if (idType.startsWith('varchar(64)')) {
+        continue;
+      }
+
+      const shadowTable = `${spec.table}_v2_mig`;
+      const backupTable = `${spec.table}_v2_old`;
+      await migConn.query(`DROP TABLE IF EXISTS \`${shadowTable}\`, \`${backupTable}\``);
+      const shadowDdl = spec.ddl.replace(
+        new RegExp(`CREATE TABLE IF NOT EXISTS ${spec.table}\\b`),
+        `CREATE TABLE \`${shadowTable}\``,
+      );
+      await migConn.query(shadowDdl);
+
+      const colList = spec.columns.map((c) => `\`${c}\``).join(', ');
+      const selectExprs = spec.columns
+        .map((c) => {
+          if (c === 'id') return 'CAST(`id` AS CHAR(64))';
+          if (c === 'linked_tx_id' || c === 'linked_capture_id') {
+            return `CASE WHEN \`${c}\` IS NULL THEN NULL ELSE CAST(\`${c}\` AS CHAR(64)) END`;
+          }
+          return `\`${c}\``;
+        })
+        .join(', ');
+
+      await migConn.query(`INSERT INTO \`${shadowTable}\` (${colList}) SELECT ${selectExprs} FROM \`${spec.table}\``);
+      await migConn.query(`RENAME TABLE \`${spec.table}\` TO \`${backupTable}\`, \`${shadowTable}\` TO \`${spec.table}\``);
+      await migConn.query(`DROP TABLE \`${backupTable}\``);
+    }
+
+    await migConn.query('ALTER TABLE captured_notifications MODIFY linked_tx_id VARCHAR(64) NULL, MODIFY linked_capture_id VARCHAR(64) NULL');
+    await migConn.query('ALTER TABLE incomes MODIFY amount DECIMAL(19,2) NOT NULL');
+    await migConn.query('ALTER TABLE expenses MODIFY amount DECIMAL(19,2) NOT NULL');
+    await migConn.query('ALTER TABLE holdings MODIFY quantity DECIMAL(19,8) NOT NULL, MODIFY average_buy_price DECIMAL(19,2) NOT NULL');
+    await migConn.query('ALTER TABLE captured_notifications MODIFY amount DECIMAL(19,2) NULL');
+    await migConn.query('ALTER TABLE user_budgets MODIFY overall_limit DECIMAL(19,2) NULL');
+    await migConn.query('INSERT INTO schema_migrations (version) VALUES (2)');
+  } finally {
+    await migConn.query('SET FOREIGN_KEY_CHECKS = 1').catch(() => {});
+    migConn.release();
+  }
+}
+
+function authStateOf(u: UserRecord): Record<string, unknown> {
+  return {
+    refresh_sessions: u.refresh_sessions ?? [],
+    refresh_used_jtis: u.refresh_used_jtis ?? [],
+    revoked_access_jtis: u.revoked_access_jtis ?? [],
+    otp_budget: u.otp_budget ?? {},
+    ai_usage: u.ai_usage ?? {},
+  };
+}
+function parseId(v: unknown): RecordId {
+  const str = String(v);
+  return /^\d+$/.test(str) && Number.isSafeInteger(Number(str)) ? Number(str) : str;
+}
+async function q<T = unknown>(executor: { query: (...a: never[]) => Promise<T> }, sql: string, params?: unknown[]): Promise<T> {
+  // mysql2 query timeout: a hung TiDB query must not hang the request forever.
+  return (executor.query as (o: unknown, p?: unknown[]) => Promise<T>)({ sql, timeout: 10_000 }, params);
+}
 
 function computeRowSyncMeta(tableName: string, row: Record<string, unknown>): RowSyncMeta {
   if (tableName === 'users') {
@@ -583,11 +798,15 @@ function computeRowSyncMeta(tableName: string, row: Record<string, unknown>): Ro
       pending_email: u.pending_email ?? null,
       password_hash: u.password_hash,
       token_version: u.token_version ?? 1,
+      auth_state: authStateOf(u),
       created_at: u.created_at,
     });
-    return { digest: metaDigest, photoRef: u.profile_photo };
+    return { digest: crypto.createHash('sha256').update(metaDigest).digest('hex'), photoRef: u.profile_photo, userId: u.user_id };
   }
-  return { digest: JSON.stringify(row) };
+  return {
+    digest: crypto.createHash('sha256').update(JSON.stringify(row)).digest('hex'),
+    userId: typeof row.user_id === 'string' ? row.user_id : undefined,
+  };
 }
 
 function buildSnapshotHashes(
@@ -603,8 +822,8 @@ function buildSnapshotHashes(
     | 'emailVerificationOtps'
     | 'budgets'
   >,
-): Map<string, Map<number, RowSyncMeta>> {
-  const tables: Array<[string, Array<{ id: number }>]> = [
+): Map<string, Map<string, RowSyncMeta>> {
+  const tables: Array<[string, Array<{ id: RecordId }>]> = [
     ['users', snap.users],
     ['incomes', snap.incomes],
     ['expenses', snap.expenses],
@@ -615,11 +834,11 @@ function buildSnapshotHashes(
     ['email_verification_otps', snap.emailVerificationOtps],
     ['user_budgets', snap.budgets],
   ];
-  const next = new Map<string, Map<number, RowSyncMeta>>();
+  const next = new Map<string, Map<string, RowSyncMeta>>();
   for (const [name, rows] of tables) {
-    const map = new Map<number, RowSyncMeta>();
+    const map = new Map<string, RowSyncMeta>();
     for (const r of rows) {
-      map.set(r.id, computeRowSyncMeta(name, r as unknown as Record<string, unknown>));
+      map.set(String(r.id), computeRowSyncMeta(name, r as unknown as Record<string, unknown>));
     }
     next.set(name, map);
   }
@@ -643,20 +862,33 @@ function recordSnapshotHashes(
   lastSyncedRows = buildSnapshotHashes(snap);
 }
 
+function parseAuthState(raw: unknown): Partial<UserRecord> {
+  try {
+    const o = typeof raw === 'string' && raw ? JSON.parse(raw) : {};
+    return {
+      refresh_sessions: Array.isArray(o.refresh_sessions) ? o.refresh_sessions : [],
+      refresh_used_jtis: Array.isArray(o.refresh_used_jtis) ? o.refresh_used_jtis : [],
+      revoked_access_jtis: Array.isArray(o.revoked_access_jtis) ? o.revoked_access_jtis : [],
+      otp_budget: o.otp_budget && typeof o.otp_budget === 'object' ? o.otp_budget : {},
+      ai_usage: o.ai_usage && typeof o.ai_usage === 'object' ? o.ai_usage : {},
+    };
+  } catch { return {}; }
+}
+
 async function loadFromMysql(pool: Pool): Promise<void> {
-  const [userRows] = await pool.query<RowDataPacket[]>('SELECT * FROM users ORDER BY id ASC');
-  const [incRows] = await pool.query<RowDataPacket[]>('SELECT * FROM incomes ORDER BY id ASC');
-  const [expRows] = await pool.query<RowDataPacket[]>('SELECT * FROM expenses ORDER BY id ASC');
-  const [wlRows] = await pool.query<RowDataPacket[]>('SELECT * FROM watchlist_items ORDER BY id ASC');
-  const [holdRows] = await pool.query<RowDataPacket[]>('SELECT * FROM holdings ORDER BY id ASC');
-  const [notifRows] = await pool.query<RowDataPacket[]>('SELECT * FROM captured_notifications ORDER BY id ASC');
-  const [otpRows] = await pool.query<RowDataPacket[]>('SELECT * FROM password_reset_otps ORDER BY id ASC');
-  const [emailOtpRows] = await pool.query<RowDataPacket[]>('SELECT * FROM email_verification_otps ORDER BY id ASC');
-  const [budgetRows] = await pool.query<RowDataPacket[]>('SELECT * FROM user_budgets ORDER BY id ASC');
+  const [userRows] = await q<RowDataPacket[]>(pool as never, 'SELECT * FROM users ORDER BY id ASC');
+  const [incRows] = await q<RowDataPacket[]>(pool as never, 'SELECT * FROM incomes ORDER BY id ASC');
+  const [expRows] = await q<RowDataPacket[]>(pool as never, 'SELECT * FROM expenses ORDER BY id ASC');
+  const [wlRows] = await q<RowDataPacket[]>(pool as never, 'SELECT * FROM watchlist_items ORDER BY id ASC');
+  const [holdRows] = await q<RowDataPacket[]>(pool as never, 'SELECT * FROM holdings ORDER BY id ASC');
+  const [notifRows] = await q<RowDataPacket[]>(pool as never, 'SELECT * FROM captured_notifications ORDER BY id ASC');
+  const [otpRows] = await q<RowDataPacket[]>(pool as never, 'SELECT * FROM password_reset_otps ORDER BY id ASC');
+  const [emailOtpRows] = await q<RowDataPacket[]>(pool as never, 'SELECT * FROM email_verification_otps ORDER BY id ASC');
+  const [budgetRows] = await q<RowDataPacket[]>(pool as never, 'SELECT * FROM user_budgets ORDER BY id ASC');
 
   store.restore({
-    users: userRows.map((r) => ({
-      id: Number(r.id),
+    users: userRows.map((r: RowDataPacket) => ({
+      id: parseId(r.id),
       user_id: String(r.user_id),
       name: String(r.name),
       email: r.email ? String(r.email) : null,
@@ -666,34 +898,35 @@ async function loadFromMysql(pool: Pool): Promise<void> {
       password_hash: String(r.password_hash),
       profile_photo: r.profile_photo ? String(r.profile_photo) : null,
       token_version: r.token_version !== undefined && r.token_version !== null ? Number(r.token_version) : 1,
+      ...parseAuthState(r.auth_state_json),
       created_at: fromMysqlDatetime(r.created_at),
     })),
-    incomes: incRows.map((r) => ({
-      id: Number(r.id),
+    incomes: incRows.map((r: RowDataPacket) => ({
+      id: parseId(r.id),
       user_id: String(r.user_id),
       amount: Number(r.amount),
       source: String(r.source || 'Salary'),
       note: r.note ? String(r.note) : null,
       created_at: fromMysqlDatetime(r.created_at),
     })),
-    expenses: expRows.map((r) => ({
-      id: Number(r.id),
+    expenses: expRows.map((r: RowDataPacket) => ({
+      id: parseId(r.id),
       user_id: String(r.user_id),
       amount: Number(r.amount),
       category: String(r.category),
       description: r.description ? String(r.description) : null,
       created_at: fromMysqlDatetime(r.created_at),
     })),
-    watchlist: wlRows.map((r) => ({
-      id: Number(r.id),
+    watchlist: wlRows.map((r: RowDataPacket) => ({
+      id: parseId(r.id),
       user_id: String(r.user_id),
       asset_name: String(r.asset_name),
       asset_type: String(r.asset_type),
       asset_symbol: r.asset_symbol ? String(r.asset_symbol) : null,
       created_at: fromMysqlDatetime(r.created_at),
     })),
-    holdings: holdRows.map((r) => ({
-      id: Number(r.id),
+    holdings: holdRows.map((r: RowDataPacket) => ({
+      id: parseId(r.id),
       user_id: String(r.user_id),
       asset_name: String(r.asset_name),
       asset_symbol: String(r.asset_symbol),
@@ -703,8 +936,8 @@ async function loadFromMysql(pool: Pool): Promise<void> {
       average_buy_price: Number(r.average_buy_price),
       created_at: fromMysqlDatetime(r.created_at),
     })),
-    notifications: notifRows.map((r) => ({
-      id: Number(r.id),
+    notifications: notifRows.map((r: RowDataPacket) => ({
+      id: parseId(r.id),
       user_id: String(r.user_id),
       package_name: String(r.package_name || 'unknown'),
       app_name: String(r.app_name || 'Notification'),
@@ -719,13 +952,13 @@ async function loadFromMysql(pool: Pool): Promise<void> {
       counterparty: r.counterparty ? String(r.counterparty) : null,
       status: String(r.status || 'ignored'),
       dedup_reason: r.dedup_reason ? String(r.dedup_reason) : null,
-      linked_tx_id: r.linked_tx_id === null || r.linked_tx_id === undefined ? null : Number(r.linked_tx_id),
+      linked_tx_id: r.linked_tx_id === null || r.linked_tx_id === undefined ? null : parseId(r.linked_tx_id),
       linked_capture_id:
-        r.linked_capture_id === null || r.linked_capture_id === undefined ? null : Number(r.linked_capture_id),
+        r.linked_capture_id === null || r.linked_capture_id === undefined ? null : parseId(r.linked_capture_id),
       received_at: fromMysqlDatetime(r.received_at),
     })),
-    passwordResetOtps: otpRows.map((r) => ({
-      id: Number(r.id),
+    passwordResetOtps: otpRows.map((r: RowDataPacket) => ({
+      id: parseId(r.id),
       user_id: String(r.user_id),
       email: String(r.email),
       otp_hash: String(r.otp_hash),
@@ -734,8 +967,8 @@ async function loadFromMysql(pool: Pool): Promise<void> {
       expires_at: fromMysqlDatetime(r.expires_at),
       created_at: fromMysqlDatetime(r.created_at),
     })),
-    emailVerificationOtps: emailOtpRows.map((r) => ({
-      id: Number(r.id),
+    emailVerificationOtps: emailOtpRows.map((r: RowDataPacket) => ({
+      id: parseId(r.id),
       user_id: String(r.user_id),
       email: String(r.email),
       otp_hash: String(r.otp_hash),
@@ -744,7 +977,7 @@ async function loadFromMysql(pool: Pool): Promise<void> {
       expires_at: fromMysqlDatetime(r.expires_at),
       created_at: fromMysqlDatetime(r.created_at),
     })),
-    budgets: budgetRows.map((r) => {
+    budgets: budgetRows.map((r: RowDataPacket) => {
       let categoryLimits: Record<string, number | null> = {};
       let customCategories: string[] = [];
       try {
@@ -759,7 +992,7 @@ async function loadFromMysql(pool: Pool): Promise<void> {
         customCategories = [];
       }
       return {
-        id: Number(r.id),
+        id: parseId(r.id),
         user_id: String(r.user_id),
         overall_limit: r.overall_limit === null || r.overall_limit === undefined ? null : Number(r.overall_limit),
         category_limits: categoryLimits,
@@ -771,7 +1004,7 @@ async function loadFromMysql(pool: Pool): Promise<void> {
   recordSnapshotHashes();
 }
 
-async function syncTableDiff<T extends { id: number }>(
+async function syncTableDiff<T extends { id: RecordId; user_id?: string }>(
   conn: mysql.PoolConnection,
   tableName: string,
   rows: T[],
@@ -784,40 +1017,49 @@ async function syncTableDiff<T extends { id: number }>(
     updateWithPhotoParams?: (row: T) => unknown[];
   },
 ): Promise<boolean> {
-  const prev = lastSyncedRows.get(tableName) || new Map<number, RowSyncMeta>();
-  const currentIds = new Set(rows.map((r) => r.id));
-  const deletedIds: number[] = [];
+  const prev = lastSyncedRows.get(tableName) || new Map<string, RowSyncMeta>();
+  const currentIds = new Set(rows.map((r) => String(r.id)));
+  const deletedIds: string[] = [];
   for (const prevId of prev.keys()) {
     if (!currentIds.has(prevId)) deletedIds.push(prevId);
   }
 
   let changed = false;
-  if (deletedIds.length > 0) {
-    const placeholders = deletedIds.map(() => '?').join(',');
-    await conn.query(`DELETE FROM ${tableName} WHERE id IN (${placeholders})`, deletedIds);
+  for (const deletedId of deletedIds) {
+    const owner = prev.get(deletedId)?.userId;
+    // User-checked delete: a stale instance must not delete another user's row.
+    if (owner) await q(conn as never, `DELETE FROM ${tableName} WHERE id = ? AND user_id = ?`, [deletedId, owner]);
+    else await q(conn as never, `DELETE FROM ${tableName} WHERE id = ?`, [deletedId]);
     changed = true;
   }
 
   for (const row of rows) {
     const nextMeta = computeRowSyncMeta(tableName, row as unknown as Record<string, unknown>);
-    const prevMeta = prev.get(row.id);
+    const prevMeta = prev.get(String(row.id));
     if (!prevMeta) {
       // Explicit INSERT (never ON DUPLICATE KEY UPDATE) prevents silently overwriting another instance's row on ID collision
-      await conn.query(ops.insertSql, ops.insertParams(row));
+      await q(conn as never, ops.insertSql, ops.insertParams(row));
       changed = true;
     } else {
       const metaChanged = prevMeta.digest !== nextMeta.digest;
       const photoChanged = tableName === 'users' && prevMeta.photoRef !== nextMeta.photoRef;
       if (photoChanged && ops.updateWithPhotoSql && ops.updateWithPhotoParams) {
-        await conn.query(ops.updateWithPhotoSql, ops.updateWithPhotoParams(row));
+        await checkedUpdate(conn, ops.updateWithPhotoSql, ops.updateWithPhotoParams(row));
         changed = true;
       } else if (metaChanged) {
-        await conn.query(ops.updateSql, ops.updateParams(row));
+        await checkedUpdate(conn, ops.updateSql, ops.updateParams(row));
         changed = true;
       }
     }
   }
   return changed;
+}
+
+async function checkedUpdate(conn: mysql.PoolConnection, sql: string, params: unknown[]): Promise<void> {
+  const [res] = await q<[{ affectedRows?: number }]>(conn as never, sql, params);
+  if (res && typeof res.affectedRows === 'number' && res.affectedRows === 0) {
+    throw new Error('Concurrent modification conflict: row changed or deleted by another instance.');
+  }
 }
 
 async function syncStoreToMysql(frozen: StoreSnapshot): Promise<boolean> {
@@ -827,8 +1069,8 @@ async function syncStoreToMysql(frozen: StoreSnapshot): Promise<boolean> {
   try {
     await conn.beginTransaction();
     await syncTableDiff(conn, 'users', frozen.users, {
-      insertSql: `INSERT INTO users (id, user_id, name, email, phone, email_verified, pending_email, password_hash, profile_photo, token_version, created_at)
-                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      insertSql: `INSERT INTO users (id, user_id, name, email, phone, email_verified, pending_email, password_hash, profile_photo, token_version, auth_state_json, created_at)
+                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       insertParams: (u) => [
         u.id,
         u.user_id,
@@ -840,10 +1082,11 @@ async function syncStoreToMysql(frozen: StoreSnapshot): Promise<boolean> {
         u.password_hash,
         u.profile_photo,
         u.token_version ?? 1,
+        JSON.stringify(authStateOf(u)),
         toMysqlDatetime(u.created_at),
       ],
       updateSql: `UPDATE users
-                  SET name = ?, email = ?, phone = ?, email_verified = ?, pending_email = ?, password_hash = ?, token_version = ?
+                  SET name = ?, email = ?, phone = ?, email_verified = ?, pending_email = ?, password_hash = ?, token_version = ?, auth_state_json = ?
                   WHERE id = ? AND user_id = ?`,
       updateParams: (u) => [
         u.name,
@@ -853,11 +1096,12 @@ async function syncStoreToMysql(frozen: StoreSnapshot): Promise<boolean> {
         u.pending_email ?? null,
         u.password_hash,
         u.token_version ?? 1,
+        JSON.stringify(authStateOf(u)),
         u.id,
         u.user_id,
       ],
       updateWithPhotoSql: `UPDATE users
-                           SET name = ?, email = ?, phone = ?, email_verified = ?, pending_email = ?, password_hash = ?, profile_photo = ?, token_version = ?
+                           SET name = ?, email = ?, phone = ?, email_verified = ?, pending_email = ?, password_hash = ?, profile_photo = ?, token_version = ?, auth_state_json = ?
                            WHERE id = ? AND user_id = ?`,
       updateWithPhotoParams: (u) => [
         u.name,
@@ -868,6 +1112,7 @@ async function syncStoreToMysql(frozen: StoreSnapshot): Promise<boolean> {
         u.password_hash,
         u.profile_photo,
         u.token_version ?? 1,
+        JSON.stringify(authStateOf(u)),
         u.id,
         u.user_id,
       ],
@@ -977,15 +1222,23 @@ async function syncStoreToMysql(frozen: StoreSnapshot): Promise<boolean> {
     commitStarted = true;
     await conn.commit();
     recordSnapshotHashes(frozen);
+    lastSyncAt = new Date().toISOString(); lastSyncError = null; lastSyncReconciled = false;
     return true;
   } catch (err) {
     if (!commitStarted) {
       await conn.rollback().catch(() => {});
     } else if (dbPool) {
-      // Reconcile state from TiDB if commit acknowledgement was ambiguous
-      await loadFromMysql(dbPool).catch(() => {});
+      // Ambiguous commit: DB is authoritative. Adopt it and report success so
+      // commitMutation does not roll back over reconciled state (which would
+      // delete a committed row on next sync).
+      try {
+        await loadFromMysql(dbPool);
+        lastSyncAt = new Date().toISOString(); lastSyncError = null; lastSyncReconciled = true;
+        return true;
+      } catch { /* fall through to failure */ }
     }
-    console.error('[store] TiDB/MySQL sync error:', err instanceof Error ? err.message : err);
+    lastSyncError = err instanceof Error ? err.message : String(err);
+    console.error('[store] TiDB/MySQL sync error:', lastSyncError);
     return false;
   } finally {
     conn.release();
@@ -1027,14 +1280,48 @@ function loadFromDataFile(file: string): void {
   }
 }
 
+function mergeSnapshots(disk: Partial<StoreSnapshot>, mine: StoreSnapshot): StoreSnapshot {
+  const union = <T extends { id: RecordId }>(a: T[] = [], b: T[] = []): T[] => {
+    const map = new Map<string, T>();
+    for (const r of a) map.set(String(r.id), r);
+    for (const r of b) map.set(String(r.id), r); // my newer version wins per-row
+    return [...map.values()];
+  };
+  const usersById = new Map<string, UserRecord>();
+  for (const u of disk.users ?? []) usersById.set(u.user_id, u);
+  for (const u of mine.users) usersById.set(u.user_id, u);
+  return {
+    users: [...usersById.values()],
+    incomes: union(disk.incomes, mine.incomes),
+    expenses: union(disk.expenses, mine.expenses),
+    watchlist: union(disk.watchlist, mine.watchlist),
+    holdings: union(disk.holdings, mine.holdings),
+    notifications: union(disk.notifications, mine.notifications),
+    passwordResetOtps: union(disk.passwordResetOtps, mine.passwordResetOtps),
+    emailVerificationOtps: union(disk.emailVerificationOtps, mine.emailVerificationOtps),
+    budgets: union(disk.budgets, mine.budgets),
+    nextIds: mine.nextIds,
+  };
+}
+
 function saveToDataFileNow(frozen: StoreSnapshot = store.snapshot()): boolean {
   if (!dataFilePath) return false;
   try {
     if (lastKnownFileMtimeMs !== null && fs.existsSync(dataFilePath)) {
       const currentMtime = fs.statSync(dataFilePath).mtimeMs;
       if (Math.abs(currentMtime - lastKnownFileMtimeMs) > 5) {
-        console.error('[store] Detected concurrent external modification of data file; refusing silent overwrite.');
-        return false;
+        // Another instance wrote: merge union by id/user_id instead of last-writer-wins user loss.
+        try {
+          const disk = JSON.parse(fs.readFileSync(dataFilePath, 'utf8')) as Partial<StoreSnapshot>;
+          const merged = mergeSnapshots(disk, frozen);
+          store.restore(merged);
+          frozen = cloneStoreSnapshot(store.snapshot());
+          console.warn('[store] Concurrent external modification merged (union) instead of overwriting.');
+        } catch (e) {
+          lastSyncError = e instanceof Error ? e.message : String(e);
+          console.error('[store] Concurrent modification merge failed; refusing overwrite.', lastSyncError);
+          return false;
+        }
       }
     }
     const json = JSON.stringify({ version: 1, ...frozen });
@@ -1051,6 +1338,7 @@ function saveToDataFileNow(frozen: StoreSnapshot = store.snapshot()): boolean {
     fs.renameSync(tmpFile, dataFilePath);
     lastKnownFileMtimeMs = fs.statSync(dataFilePath).mtimeMs;
     lastSavedFileJson = json;
+    lastSyncAt = new Date().toISOString(); lastSyncError = null;
     return true;
   } catch (err) {
     console.error('[store] Failed to persist data file:', err instanceof Error ? err.message : err);
@@ -1141,6 +1429,9 @@ export async function initStorePersistence(): Promise<void> {
           await ensureColumn('users', 'pending_email', 'pending_email VARCHAR(150) NULL');
           await ensureColumn('incomes', 'note', 'note VARCHAR(255) NULL');
           await ensureColumn('holdings', 'asset_currency', "asset_currency VARCHAR(10) NOT NULL DEFAULT 'INR'");
+          await ensureColumn('users', 'auth_state_json', 'auth_state_json MEDIUMTEXT NULL');
+          // Versioned migration: UUID-capable IDs + DECIMAL money (uses shadow-table swap on legacy INT clustered PKs in TiDB).
+          await migrateTablesToV2(dbPool);
 
           await loadFromMysql(dbPool);
           persistenceMode = 'tidb';
@@ -1241,7 +1532,7 @@ export async function commitMutation<T>(
       const syncPoint = cloneStoreSnapshot(store.snapshot());
       const persisted = await flushFrozenSnapshot(syncPoint);
       if (!persisted) {
-        // Only rollback if MySQL reconciliation did not already refresh the store
+        if (lastSyncReconciled) { outcome = { ok: true, value }; return; }
         store.restore(rollbackPoint);
         outcome = { ok: false };
         return;
@@ -1273,5 +1564,9 @@ export function getStoreStatus(): StoreStatus {
     reason: persistenceReason,
     users: store.users.length,
     transactions: store.incomes.length + store.expenses.length,
+    ready: initialized && !lastSyncError,
+    degraded: Boolean(lastSyncError) || (process.env.NODE_ENV === 'production' && persistenceMode !== 'tidb'),
+    lastSyncAt,
+    lastError: lastSyncError,
   };
 }

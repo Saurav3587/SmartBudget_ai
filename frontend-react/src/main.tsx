@@ -13,11 +13,18 @@ clearLegacyAuthStorage();
 if (typeof window !== 'undefined' && 'serviceWorker' in navigator && window.location.protocol.startsWith('http')) {
   window.addEventListener('load', () => {
     navigator.serviceWorker
-      .register('/sw.js')
+      .register('/sw.js', { updateViaCache: 'none' })
       .then((reg) => {
         if (reg.waiting) {
           window.dispatchEvent(new CustomEvent('kuberix:sw-update', { detail: { registration: reg } }));
         }
+        // Periodic + on-resume update checks; the update prompt itself is
+        // shown by App and only reloads after controllerchange.
+        const checkForUpdate = () => void reg.update().catch(() => {});
+        window.setInterval(checkForUpdate, 60 * 60 * 1000);
+        document.addEventListener('visibilitychange', () => {
+          if (document.visibilityState === 'visible') checkForUpdate();
+        });
         reg.addEventListener('updatefound', () => {
           const installing = reg.installing;
           if (!installing) return;

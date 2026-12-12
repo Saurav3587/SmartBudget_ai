@@ -3,6 +3,7 @@ import { Bell, Eye, EyeOff, RefreshCw, Shield, Smartphone, Trash2 } from 'lucide
 import { ModalDialog } from './ModalDialog';
 import { authFetch, getAccessToken } from '../services/authSession';
 import {
+  clearNativeAutoTrack,
   clearSavedServerUrl,
   fetchNativeAutoTrackStatus,
   getAutoTrackEnabledPref,
@@ -19,7 +20,13 @@ import {
   syncNativeAutoTrack,
   type NativeAutoTrackStatus,
 } from '../services/autoTrack';
-import { formatApiError, formatDate, maskCurrency, type AutoTrackLogItem } from '../utils/format';
+import {
+  formatApiError,
+  formatDate,
+  maskCurrency,
+  redactSensitiveText,
+  type AutoTrackLogItem,
+} from '../utils/format';
 
 interface AutoTrackModalProps {
   open: boolean;
@@ -36,7 +43,7 @@ interface SimulatorPreview {
   notification_body?: string;
   dedup_reason?: string | null;
   transaction?: {
-    id?: number | null;
+    id?: number | string | null;
     type?: string | null;
     amount?: number | null;
     category?: string | null;
@@ -79,9 +86,13 @@ export const AutoTrackModal: React.FC<AutoTrackModalProps> = ({
   const [createdCount, setCreatedCount] = useState(0);
   const [dedupCount, setDedupCount] = useState(0);
   const [loadingLogs, setLoadingLogs] = useState(false);
+  const [logsTotal, setLogsTotal] = useState<number | null>(null);
+  const [logsHasMore, setLogsHasMore] = useState(false);
+  const [deletingLogId, setDeletingLogId] = useState<number | string | null>(null);
+  const [toggling, setToggling] = useState(false);
 
   // Per-row opt-in raw snippet reveal (never shown when balance is hidden)
-  const [revealedLogIds, setRevealedLogIds] = useState<Record<number, boolean>>({});
+  const [revealedLogIds, setRevealedLogIds] = useState<Record<string, boolean>>({});
 
   // Simulator (dry-run by default so users don't accidentally pollute real ledger)
   const [showSimulator, setShowSimulator] = useState(false);
@@ -97,25 +108,47 @@ export const AutoTrackModal: React.FC<AutoTrackModalProps> = ({
   const androidNative = isAndroidNative();
   const envUrlLocked = hasEnvApiBaseUrl();
 
-  const loadLogs = useCallback(async () => {
-    setLoadingLogs(true);
-    try {
-      const res = await authFetch('/api/notifications/logs?limit=25');
-      if (!res || !res.ok) return;
-      const data = (await res.json()) as {
-        created_count?: number;
-        deduplicated_count?: number;
-        logs?: AutoTrackLogItem[];
-      };
-      setCreatedCount(Number(data.created_count || 0));
-      setDedupCount(Number(data.deduplicated_count || 0));
-      setLogs(Array.isArray(data.logs) ? data.logs : []);
-    } catch {
-      onShowToast('Unable to load Auto-Track history');
-    } finally {
-      setLoadingLogs(false);
-    }
-  }, [onShowToast]);
+  const loadLogs = useCallback(
+    async (append = false) => {
+      setLoadingLogs(true);
+      try {
+        const offset = append ? logs.length : 0;
+        const res = await authFetch(`/api/notifications/logs?limit=25&offset=${offset}`);
+        if (!res || !res.ok) {
+          onShowToast('Could not load Auto-Track history');
+          return;
+        }
+        const data = (await res.json()) as {
+          created_count?: number;
+          deduplicated_count?: number;
+          total?: number;
+          has_more?: boolean;
+          logs?: AutoTrackLogItem[];
+        };
+        const chunk = Array.isArray(data.logs) ? data.logs : [];
+        setCreatedCount(Number(data.created_count || 0));
+        setDedupCount(Number(data.deduplicated_count || 0));
+        setLogs((prev) => {
+          if (!append) return chunk;
+          const seen = new Set(prev.map((l) => l.id));
+          return [...prev, ...chunk.filter((l) => !seen.has(l.id))];
+        });
+        const knownTotal =
+          typeof data.total === 'number' ? data.total : append ? null : chunk.length;
+        if (knownTotal !== null) setLogsTotal(knownTotal);
+        setLogsHasMore(
+          typeof data.has_more === 'boolean' ? data.has_more : chunk.length === 25,
+        );
+      } catch {
+        onShowToast('Unable to load Auto-Track history');
+      } finally {
+        setLoadingLogs(false);
+      }
+    },
+    // logs.length is the pagination cursor for append mode.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [onShowToast, logs.length],
+  );
 
   useEffect(() => {
     if (!open) return;
@@ -123,15 +156,18 @@ export const AutoTrackModal: React.FC<AutoTrackModalProps> = ({
     setSimResult(null);
     setWebPerm(getWebNotificationPermission());
     setServerUrlInput(getSavedServerUrl());
-    void loadLogs();
+    void loadLogs(false);
     if (androidNative) {
       void fetchNativeAutoTrackStatus().then((st) => {
         if (st) setNativeStatus(st);
       });
     }
-  }, [open, androidNative, loadLogs]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, androidNative]);
 
   const handleToggleEnabled = async () => {
+    if (toggling) return;
+    setToggling(true);
     const next = !enabled;
     setEnabled(next);
     setAutoTrackEnabledPref(next);
@@ -141,6 +177,7 @@ export const AutoTrackModal: React.FC<AutoTrackModalProps> = ({
       if (updated) setNativeStatus(updated);
     }
     onShowToast(next ? 'Auto-Track enabled' : 'Auto-Track paused');
+    setToggling(false);
   };
 
   const handleRequestWebPerm = async () => {
@@ -156,6 +193,8 @@ export const AutoTrackModal: React.FC<AutoTrackModalProps> = ({
   };
 
   const handleDeleteLog = async (log: AutoTrackLogItem) => {
+    if (deletingLogId !== null) return;
+    setDeletingLogId(log.id);
     try {
       const res = await authFetch(`/api/notifications/logs/${log.id}`, { method: 'DELETE' });
       if (!res || !res.ok) {
@@ -163,6 +202,7 @@ export const AutoTrackModal: React.FC<AutoTrackModalProps> = ({
         return;
       }
       setLogs((prev) => prev.filter((item) => item.id !== log.id));
+      setLogsTotal((t) => (t === null ? t : Math.max(0, t - 1)));
       if (log.status === 'created') {
         setCreatedCount((c) => Math.max(0, c - 1));
         onLedgerChanged();
@@ -172,11 +212,14 @@ export const AutoTrackModal: React.FC<AutoTrackModalProps> = ({
       }
     } catch {
       onShowToast('Unable to remove alert log right now');
+    } finally {
+      setDeletingLogId(null);
     }
   };
 
   const handleSimulate = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (simLoading) return;
     if (!simText.trim()) {
       onShowToast('Enter a sample payment alert message first');
       return;
@@ -205,7 +248,7 @@ export const AutoTrackModal: React.FC<AutoTrackModalProps> = ({
       setSimResult(payload);
       if (recordToLedger && payload.status === 'created') {
         onLedgerChanged();
-        void loadLogs();
+        void loadLogs(false);
         onShowToast(
           isBalanceHidden
             ? 'Sample transaction added to ledger'
@@ -226,6 +269,7 @@ export const AutoTrackModal: React.FC<AutoTrackModalProps> = ({
     const cleaned = serverUrlInput.trim().replace(/\/+$/, '');
     if (!cleaned) {
       clearSavedServerUrl();
+      await clearNativeAutoTrack();
       setServerUrlInput('');
       onShowToast('Custom server URL cleared');
       return;
@@ -275,6 +319,7 @@ export const AutoTrackModal: React.FC<AutoTrackModalProps> = ({
               role="switch"
               aria-checked={enabled}
               className={`autotrack-switch${enabled ? ' on' : ''}`}
+              disabled={toggling}
               onClick={() => void handleToggleEnabled()}
             >
               <span className="autotrack-switch-knob" />
@@ -330,13 +375,13 @@ export const AutoTrackModal: React.FC<AutoTrackModalProps> = ({
               <strong>Captured History</strong>
               <span className="autotrack-sub">
                 {' '}
-                · {createdCount} recorded · {dedupCount} deduped
+                · {createdCount} recorded · {dedupCount} deduped (all time)
               </span>
             </div>
             <button
               type="button"
               className="ghost-pill-btn"
-              onClick={() => void loadLogs()}
+              onClick={() => void loadLogs(false)}
               disabled={loadingLogs}
             >
               <RefreshCw size={13} className={loadingLogs ? 'portfolio-spin' : ''} />
@@ -371,7 +416,7 @@ export const AutoTrackModal: React.FC<AutoTrackModalProps> = ({
 
                     <div className="autotrack-log-meta">
                       <span>{log.category || 'Uncategorized'}</span>
-                      {log.counterparty && <span>· {log.counterparty}</span>}
+                      {log.counterparty && <span>· {redactSensitiveText(log.counterparty, isBalanceHidden)}</span>}
                       {log.utr_ref && <span>· Ref {log.utr_ref}</span>}
                       <span>· {formatDate(log.received_at)}</span>
                     </div>
@@ -388,7 +433,11 @@ export const AutoTrackModal: React.FC<AutoTrackModalProps> = ({
                           {showRaw ? <EyeOff size={13} /> : <Eye size={13} />}
                           <span>{showRaw ? 'Hide redacted snippet' : 'View redacted snippet'}</span>
                         </button>
-                        {showRaw && <div className="autotrack-log-text">{log.raw_text}</div>}
+                        {showRaw && (
+                          <div className="autotrack-log-text">
+                            {redactSensitiveText(log.raw_text, isBalanceHidden)}
+                          </div>
+                        )}
                       </div>
                     )}
 
@@ -401,6 +450,7 @@ export const AutoTrackModal: React.FC<AutoTrackModalProps> = ({
                       <button
                         type="button"
                         className="autotrack-del-btn"
+                        disabled={deletingLogId !== null}
                         onClick={() => void handleDeleteLog(log)}
                         aria-label={`Remove ${log.app_name || 'notification'} log`}
                       >
@@ -412,6 +462,18 @@ export const AutoTrackModal: React.FC<AutoTrackModalProps> = ({
                 );
               })}
             </div>
+          )}
+          {logsHasMore && (
+            <button
+              type="button"
+              className="secondary-action-btn"
+              disabled={loadingLogs}
+              onClick={() => void loadLogs(true)}
+            >
+              {loadingLogs
+                ? 'Loading older captures...'
+                : `Load older captures${logsTotal !== null ? ` (${logs.length} of ${logsTotal} shown)` : ''}`}
+            </button>
           )}
         </div>
 
@@ -514,7 +576,9 @@ export const AutoTrackModal: React.FC<AutoTrackModalProps> = ({
                   · Category: {simResult.transaction?.category || '—'}
                 </p>
                 {simResult.notification_body && (
-                  <p className="autotrack-sub">{simResult.notification_body}</p>
+                  <p className="autotrack-sub">
+                    {redactSensitiveText(simResult.notification_body, isBalanceHidden)}
+                  </p>
                 )}
               </div>
             )}
@@ -540,6 +604,7 @@ export const AutoTrackModal: React.FC<AutoTrackModalProps> = ({
                     className="secondary-action-btn"
                     onClick={() => {
                       clearSavedServerUrl();
+                      void clearNativeAutoTrack();
                       setServerUrlInput('');
                       onShowToast('Saved server URL cleared');
                     }}

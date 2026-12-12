@@ -13,7 +13,7 @@ import {
 } from 'chart.js';
 import { RefreshCw } from 'lucide-react';
 import { authFetch } from '../services/authSession';
-import { formatMonthLabel, maskCurrency } from '../utils/format';
+import { formatMonthLabel, isValidMonthKey, maskCurrency } from '../utils/format';
 
 Chart.register(
   ArcElement,
@@ -84,7 +84,15 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
   const donutChartRef = useRef<Chart | null>(null);
   const barChartRef = useRef<Chart | null>(null);
 
+  const loadSeqRef = useRef(0);
   const loadAnalytics = useCallback(async () => {
+    const seq = ++loadSeqRef.current;
+    if (selectedMonth !== 'all' && !isValidMonthKey(selectedMonth)) {
+      setData(null);
+      setError('Invalid month selected. Pick a valid month to view analytics.');
+      setLoading(false);
+      return;
+    }
     setLoading(true);
     setError(null);
     try {
@@ -93,18 +101,21 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
           ? `?month=${encodeURIComponent(selectedMonth)}`
           : '';
       const res = await authFetch(`/api/analytics/${qs}`);
+      if (seq !== loadSeqRef.current) return; // stale response for an old month
       if (!res) return;
       if (!res.ok) {
         setError('Could not load analytics from the server right now.');
         return;
       }
       const payload = (await res.json()) as AnalyticsPayload;
+      if (seq !== loadSeqRef.current) return;
       setData(payload);
     } catch {
+      if (seq !== loadSeqRef.current) return;
       setError('Unable to reach server for analytics.');
       onShowToast('Unable to refresh analytics');
     } finally {
-      setLoading(false);
+      if (seq === loadSeqRef.current) setLoading(false);
     }
   }, [selectedMonth, onShowToast]);
 
@@ -264,9 +275,12 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
       {data && (
         <div className="analytics-scope-banner">
           <span>
-            Computed across full server history: <strong>{data.total_transactions}</strong>{' '}
-            transaction{data.total_transactions === 1 ? '' : 's'} ({data.income_transactions} income,{' '}
-            {data.expense_transactions} expense)
+            {selectedMonth === 'all'
+              ? 'Computed across your full server history: '
+              : `Computed for ${formatMonthLabel(selectedMonth)} only: `}
+            <strong>{data.total_transactions}</strong> transaction
+            {data.total_transactions === 1 ? '' : 's'} ({data.income_transactions} income,{' '}
+            {data.expense_transactions} expense). The 6-month trend below uses all-time history.
           </span>
         </div>
       )}
@@ -299,7 +313,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
         <div className="analytics-stat-tile">
           <span className="stat-tile-label">Savings Rate</span>
           <strong className="stat-tile-val">
-            {savingsRate !== null ? `${savingsRate}%` : '—'}
+            {isBalanceHidden ? '••••' : savingsRate !== null ? `${savingsRate}%` : '—'}
           </strong>
         </div>
       </div>

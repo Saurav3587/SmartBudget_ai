@@ -1,9 +1,9 @@
 # SmartBudget AI — Kuberix 🪙
 
-**SmartBudget AI (Kuberix)** is a full-stack personal finance, automated UPI ledger, receipt scanner, and wealth management platform built with **React 19 + TypeScript + Chart.js**, a **Node.js + Express (TypeScript)** server, **TiDB Cloud Serverless (MySQL)** persistence, **Google Gemini** AI integration, **Brevo** transactional OTP email delivery, and a native **Capacitor 8 Android APK** (`Kuberix.apk`).
+**SmartBudget AI (Kuberix)** is a full-stack personal finance, automated UPI ledger, receipt scanner, and wealth management platform built with **React 19 + TypeScript + Chart.js**, a **Node.js + Express (TypeScript)** server, **TiDB Cloud Serverless (MySQL)** persistence, **Google Gemini** AI integration, **Brevo** transactional OTP email delivery, and a native **Capacitor 8 Android app** (APK built locally / via Releases, not committed).
 
 - **Live Web App:** https://smartbudget-ai-c8sf.onrender.com/
-- **Android Build:** [`Kuberix.apk`](./Kuberix.apk)
+- **Android Build:** build locally (below) or download from GitHub Releases when published — APKs are gitignored, not committed.
 
 ---
 
@@ -14,7 +14,7 @@
 | Frontend / PWA | React 19 + TypeScript + Vite 8 (`frontend-react/`), Chart.js, PWA Service Worker (`public/sw.js`) |
 | Mobile (Android) | Capacitor 8 + `KuberixNotificationListenerService` (real-time UPI & bank SMS capture + 5-min dedup) |
 | Backend | Node.js 22 + Express 5 + TypeScript (`tsx`), entry point `server.ts`, API in `server/` |
-| Auth & Security | Email/phone + password (`bcryptjs`), JWT (`HS256`, 30-day `remember_me` support), Brevo 6-digit OTP reset, per-IP + per-account rate limiting |
+| Auth & Security | Email/phone + password (`bcryptjs`), JWT (`HS256`, 60-min access + rotating HttpOnly refresh cookie, 30-day remember-me cap), Brevo 6-digit OTP reset, per-IP + per-account rate limiting |
 | Database | TiDB Cloud Serverless MySQL (`mysql2` over TLS `port 4000`), with JSON file (`data/kuberix-data.json`) and in-memory fallback |
 | AI & Imports | Google Gemini (`x-goog-api-key`) for financial chat, UPI/receipt OCR, and PDF/CSV/TXT statement parsing + deterministic fallback engine |
 | Market Data | Yahoo Finance quotes & symbol search |
@@ -42,7 +42,6 @@
 │   │   ├── components/AuthScreen.tsx # Sunset Peach authentication & OTP UI
 │   │   └── services/autoTrack.ts     # Native Android bridge & API origin resolver
 │   └── android/                      # Capacitor 8 native Android project
-├── Kuberix.apk                       # Built Android APK targeting https://smartbudget-ai-c8sf.onrender.com
 ├── render.yaml                       # Render deployment blueprint
 └── .env.example                      # Environment variable template
 ```
@@ -74,12 +73,12 @@ npm test               # Runs server/logic.test.ts (unit + Express HTTP E2E test
 npm run lint           # Runs oxlint across frontend-react/src
 ```
 
-### Rebuild Android APK (`Kuberix.apk`)
+### Build Android APK (not committed)
 ```bash
 cd frontend-react
 VITE_API_BASE_URL=https://smartbudget-ai-c8sf.onrender.com npm run build
 npx cap sync android
-cd android && ./gradlew assembleDebug
+cd android && ./gradlew assembleRelease  # sign with your release keystore; never commit it
 ```
 
 ---
@@ -92,7 +91,7 @@ Create `.env` in the repository root (see [`.env.example`](./.env.example)):
 |---|---|---|
 | `DATABASE_URL` | Recommended | TiDB Cloud / MySQL URL (`mysql://...`). Loads and persists all 7 tables over TLS. Falls back to `KUBERIX_DATA_FILE` (`data/kuberix-data.json`) or RAM if unset. |
 | `SECRET_KEY` | Yes (production) | Long random string for JWT signing. Server refuses to start in production without it. |
-| `ACCESS_TOKEN_EXPIRE_MINUTES` | No | Default JWT lifetime (`60`). Logins with `remember_me: true` (including native Android) receive 30-day tokens. |
+| `ACCESS_TOKEN_EXPIRE_MINUTES` | No | Default JWT lifetime (`60`). Access tokens last 60 minutes; `remember_me: true` extends the refresh-session cap to 30 days. |
 | `GEMINI_API_KEY` | No | Enables Gemini financial advisor, UPI/receipt image OCR, and PDF bank statement parsing. |
 | `BREVO_API_KEY`, `BREVO_SENDER_EMAIL`, `BREVO_SENDER_NAME` | No | Enables 6-digit password-reset OTP emails via Brevo. |
 | `ALLOWED_ORIGINS` | No | Extra comma-separated CORS origins alongside localhost, Capacitor WebView, and `.onrender.com`. |
@@ -105,9 +104,9 @@ Base URL: `/api`
 
 | Endpoint | Method | Auth | Description |
 |---|---|---|---|
-| `/api/health` | GET / HEAD | — | Health check (`{"status":"healthy","application":"Kuberix","version":"1.0.0"}`) |
+| `/api/health` | GET / HEAD | — | Health check (`{"status":"healthy"}`; 503 degraded when persistence is not TiDB in production) |
 | `/api/auth/register` | POST | — | Create account (`201`, returns JWT) |
-| `/api/auth/login` | POST | — | Sign in with email or phone (`remember_me` issues 30-day JWT) |
+| `/api/auth/login` | POST | — | Sign in with email or phone (`remember_me` extends refresh cap to 30 days) |
 | `/api/auth/me` | GET | JWT | Current user profile |
 | `/api/auth/profile` | PUT | JWT | Update name, email, and phone |
 | `/api/auth/password` | PUT | JWT | Change password |

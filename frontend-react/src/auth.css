@@ -398,3 +398,15 @@
   .kb-success .kb-badge { animation: none !important; opacity: 1 !important; transform: none !important; }
   .kb-success .kb-circle-ring, .kb-success .kb-check-path { animation: none !important; stroke-dashoffset: 0 !important; }
 }
+
+/* Touch targets >=44px, system fonts, tablet width */
+.kb-auth { font-family: system-ui, -apple-system, 'Segoe UI', Roboto, 'Noto Sans', sans-serif; }
+.kb-display, .kb-brand, .kb-splash-mark span, .kb-txn .kb-amt { font-family: inherit; }
+.kb-auth button, .kb-auth [role="button"] { min-height: 44px; min-width: 44px; }
+.kb-goal, .kb-eye-btn, .kb-mini-save, .kb-mini-clear { min-height: 44px; }
+.kb-eye-btn { min-width: 44px; }
+.kb-control { min-height: 48px; }
+.kb-control input { min-height: 44px; }
+@media (min-width: 561px) and (max-width: 899px) {
+  .kb-phone { max-width: 640px; }
+}

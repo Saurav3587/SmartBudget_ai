@@ -20,7 +20,12 @@ async function sendBrevoEmail(
   recipientName: string,
   subject: string,
   htmlBody: string,
+  textBody?: string,
 ): Promise<void> {
+  const recipient = (recipientEmail || '').trim().toLowerCase();
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(recipient) || recipient.length > 254) {
+    throw new Error('Email delivery failed');
+  }
   const apiKey = (process.env.BREVO_API_KEY || '').trim();
   const senderEmail = (process.env.BREVO_SENDER_EMAIL || '').trim();
   const senderName = (process.env.BREVO_SENDER_NAME || 'Kuberix').trim() || 'Kuberix';
@@ -41,9 +46,10 @@ async function sendBrevoEmail(
       },
       body: JSON.stringify({
         sender: { name: senderName, email: senderEmail },
-        to: [{ email: recipientEmail, name: recipientName || recipientEmail }],
+        to: [{ email: recipient, name: (recipientName || recipient).slice(0, 100) }],
         subject,
         htmlContent: htmlBody,
+        ...(textBody ? { textContent: textBody } : {}),
       }),
       signal: controller.signal,
     });
@@ -84,7 +90,13 @@ export async function sendPasswordResetEmail(
       </p>
     </div>
   `;
-  await sendBrevoEmail(recipientEmail, recipientName, 'Your Kuberix password reset code', htmlBody);
+  await sendBrevoEmail(
+    recipientEmail,
+    recipientName,
+    'Your Kuberix password reset code',
+    htmlBody,
+    `Hi ${recipientName || 'there'}, your Kuberix password reset code is ${otpCode}. It expires in 10 minutes. If you did not request this, ignore this email.`,
+  );
 }
 
 export async function sendContactVerificationEmail(
@@ -111,5 +123,11 @@ export async function sendContactVerificationEmail(
       </p>
     </div>
   `;
-  await sendBrevoEmail(recipientEmail, recipientName, 'Verify your Kuberix email address', htmlBody);
+  await sendBrevoEmail(
+    recipientEmail,
+    recipientName,
+    'Verify your Kuberix email address',
+    htmlBody,
+    `Hi ${recipientName || 'there'}, your Kuberix email verification code is ${otpCode}. It expires in 15 minutes. If you did not request this, ignore this email.`,
+  );
 }

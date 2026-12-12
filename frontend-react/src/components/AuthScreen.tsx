@@ -110,7 +110,15 @@ export function AuthScreen(props: AuthScreenProps) {
   const [reducedMotion] = useState(
     () => typeof window !== 'undefined' && window.matchMedia('(prefers-reduced-motion: reduce)').matches,
   );
-  const [splashDone, setSplashDone] = useState(false);
+  // Splash plays once per browser session — never replay on logout/account
+  // switch/remount in production.
+  const [splashDone, setSplashDone] = useState<boolean>(() => {
+    try {
+      return window.sessionStorage.getItem('kuberix_splash_seen') === '1';
+    } catch {
+      return false;
+    }
+  });
   const [balance, setBalance] = useState(48250);
   // Keep onboarding goal strictly in component memory (never shared via global localStorage across accounts)
   const [goal, setGoal] = useState(GOALS[0]);
@@ -125,12 +133,20 @@ export function AuthScreen(props: AuthScreenProps) {
   }, [onEnter]);
 
   useEffect(() => {
-    const dismiss = () => setSplashDone(true);
+    if (splashDone) return;
+    const dismiss = () => {
+      try {
+        window.sessionStorage.setItem('kuberix_splash_seen', '1');
+      } catch {
+        // ignore
+      }
+      setSplashDone(true);
+    };
     splashTimerRef.current = window.setTimeout(dismiss, reducedMotion ? 160 : 420);
     return () => {
       if (splashTimerRef.current !== null) window.clearTimeout(splashTimerRef.current);
     };
-  }, [reducedMotion]);
+  }, [reducedMotion, splashDone]);
 
   useEffect(() => {
     const nextVal = authView === 'forgot' && forgotStep === 'verify' ? 45 : 0;
@@ -239,10 +255,18 @@ export function AuthScreen(props: AuthScreenProps) {
   return (
     <div className="kb-auth">
       <div className="kb-phone">
+        {!splashDone && (
         <div
-          className={`kb-splash${splashDone ? ' done' : ''}`}
+          className="kb-splash"
           aria-hidden="true"
-          onClick={() => setSplashDone(true)}
+          onClick={() => {
+            try {
+              window.sessionStorage.setItem('kuberix_splash_seen', '1');
+            } catch {
+              // ignore
+            }
+            setSplashDone(true);
+          }}
         >
           <div className="kb-rings">
             <span className="kb-ring" />
@@ -265,6 +289,7 @@ export function AuthScreen(props: AuthScreenProps) {
           </div>
           <p className="kb-ver">KUBERIX&nbsp;&nbsp;•&nbsp;&nbsp;SECURE LOGIN</p>
         </div>
+        )}
 
         <div className={`kb-success${authSuccess ? ' show' : ''}`} aria-hidden={!authSuccess}>
           <div className="kb-badge-wrap" aria-hidden="true">
@@ -303,10 +328,12 @@ export function AuthScreen(props: AuthScreenProps) {
               <span>Smart Budgets</span>
               <b>Ready</b>
             </div>
-            <div>
-              <span>First goal</span>
-              <b>{goal}</b>
-            </div>
+            {authSuccess?.isNew && (
+              <div>
+                <span>First goal</span>
+                <b>{goal}</b>
+              </div>
+            )}
           </div>
           <button
             className="kb-cta"
@@ -757,6 +784,8 @@ export function AuthScreen(props: AuthScreenProps) {
                             }}
                             placeholder="Enter 6-digit code"
                             maxLength={6}
+                            pattern="[0-9]{6}"
+                            name="otp"
                             autoComplete="one-time-code"
                             required
                           />

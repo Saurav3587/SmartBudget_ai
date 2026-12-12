@@ -583,3 +583,20 @@ test('production boot fails closed without DATABASE_URL and never poisons initia
   });
   assert.match(out, /NO_POISON_OK/);
 });
+
+test('UUID ids, duplicate-id reassignment, and orphan cleanup on restore', () => {
+  const s = new InMemoryStore();
+  const a = s.nextId('expense'); const b = s.nextId('expense');
+  assert.notEqual(a, b);
+  assert.match(String(a), /^[0-9a-f-]{36}$/);
+  s.restore({
+    users: [{ id: 1, user_id: 'u1', name: 'A', email: 'a@x.in', phone: null, password_hash: 'h', profile_photo: null, created_at: new Date().toISOString() }],
+    expenses: [
+      { id: 5, user_id: 'u1', amount: 1, category: 'Food', description: null, created_at: new Date().toISOString() },
+      { id: 5, user_id: 'u1', amount: 2, category: 'Food', description: null, created_at: new Date().toISOString() },
+      { id: 6, user_id: 'ghost', amount: 3, category: 'Food', description: null, created_at: new Date().toISOString() },
+    ],
+  });
+  assert.equal(s.expenses.length, 2);
+  assert.notEqual(String(s.expenses[0].id), String(s.expenses[1].id));
+});

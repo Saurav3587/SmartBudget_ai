@@ -4,19 +4,32 @@ import jwt from 'jsonwebtoken';
 import type { Request, Response, NextFunction } from 'express';
 import { store } from './store.ts';
 
-const FALLBACK_SECRET = crypto.randomBytes(32).toString('hex');
+// Ephemeral secret is ONLY for the explicit test environment. There is no
+// silent dev fallback: a missing SECRET_KEY must fail loudly everywhere else,
+// otherwise tokens/OTP hashes silently change across restarts and a forgotten
+// production secret would go unnoticed.
+let testEphemeralSecret: string | null = null;
 
 export function getJwtSecret(): string {
   const configured = (process.env.SECRET_KEY || '').trim();
   if (configured) {
+    if (configured.length < 16) {
+      throw new Error('SECRET_KEY is too short. Use at least 16 characters (32+ recommended).');
+    }
     return configured;
   }
-  if (process.env.NODE_ENV === 'production') {
-    throw new Error(
-      'SECRET_KEY is not set. Set SECRET_KEY in production (Render generates one via render.yaml).',
-    );
+  if (process.env.NODE_ENV === 'test') {
+    if (!testEphemeralSecret) testEphemeralSecret = crypto.randomBytes(32).toString('hex');
+    return testEphemeralSecret;
   }
-  return FALLBACK_SECRET;
+  throw new Error(
+    'SECRET_KEY is not set. Set SECRET_KEY in the environment (Render generates one via render.yaml); ' +
+      'for local dev put SECRET_KEY=<random 32+ chars> in .env. Only NODE_ENV=test may use an ephemeral secret.',
+  );
+}
+
+export function assertJwtSecretConfigured(): void {
+  getJwtSecret();
 }
 
 export const ACCESS_TOKEN_EXPIRE_MINUTES = (() => {
@@ -37,6 +50,86 @@ export interface AuthUser {
   is_demo: boolean;
   token_version?: number;
   rm?: boolean;
+  /** Access-token id (jti claim), used for per-device logout denylisting. */
+  jti?: string | null;
+}
+
+/**
+ * Extra per-user security fields persisted on the user record via the store
+ * snapshot. They are optional so pre-existing user rows (created before these
+ * fields existed) keep working; always read them through the getters below
+ * and always assign fresh arrays/objects inside mutations (never mutate in
+ * place) so store rollback snapshots stay valid.
+ */
+export interface RefreshSessionRecord {
+  /** SHA-256 hash of the refresh-token jti (raw jti is never stored). */
+  jti_hash: string;
+  /** Token family: one login chain on one device. Reuse revokes the family. */
+  family: string;
+  rm: boolean;
+  created_at: string;
+  /** Absolute session cap; rotation never extends past this instant. */
+  absolute_expires_at: string;
+}
+
+export interface UsedRefreshRecord {
+  jti_hash: string;
+  family: string;
+  /** When the rotated-out token would have expired; tombstone kept until then. */
+  expires_at: string;
+}
+
+export interface RevokedAccessRecord {
+  jti_hash: string;
+  expires_at: string;
+}
+
+export interface OtpBudgetRecord {
+  /** IST calendar day the counters belong to (YYYY-MM-DD). */
+  day: string;
+  reset_sent: number;
+  verify_sent: number;
+  last_reset_sent_at?: string | null;
+  last_verify_sent_at?: string | null;
+}
+
+export interface AiUsageRecord {
+  /** IST calendar day the counter belongs to (YYYY-MM-DD). */
+  day: string;
+  count: number;
+}
+
+export interface UserSecurityFields {
+  refresh_sessions?: RefreshSessionRecord[];
+  refresh_used_jtis?: UsedRefreshRecord[];
+  revoked_access_jtis?: RevokedAccessRecord[];
+  otp_budget?: OtpBudgetRecord | null;
+  ai_usage?: AiUsageRecord | null;
+}
+
+export function getRefreshSessions(user: UserSecurityFields): RefreshSessionRecord[] {
+  return Array.isArray(user.refresh_sessions) ? user.refresh_sessions : [];
+}
+
+export function getUsedRefreshJtis(user: UserSecurityFields): UsedRefreshRecord[] {
+  return Array.isArray(user.refresh_used_jtis) ? user.refresh_used_jtis : [];
+}
+
+export function getRevokedAccessJtis(user: UserSecurityFields): RevokedAccessRecord[] {
+  return Array.isArray(user.revoked_access_jtis) ? user.revoked_access_jtis : [];
+}
+
+/** Fill defaults for legacy user rows. Call inside a store mutation only. */
+export function ensureUserSecurityDefaults(user: UserSecurityFields): void {
+  if (!Array.isArray(user.refresh_sessions)) user.refresh_sessions = [];
+  if (!Array.isArray(user.refresh_used_jtis)) user.refresh_used_jtis = [];
+  if (!Array.isArray(user.revoked_access_jtis)) user.revoked_access_jtis = [];
+  if (!user.otp_budget || typeof user.otp_budget !== 'object') user.otp_budget = null;
+  if (!user.ai_usage || typeof user.ai_usage !== 'object') user.ai_usage = null;
+}
+
+export function hashTokenId(jti: string): string {
+  return crypto.createHash('sha256').update(`jti:${jti}`).digest('hex');
 }
 
 declare global {
@@ -131,6 +224,26 @@ export function hashResetOtp(userId: string, otp: string): string {
     .digest('hex');
 }
 
+/**
+ * OTP hash bound to the exact destination address, so a code issued for one
+ * email can never verify a different (e.g. newly pending) address.
+ */
+export function hashOtpForTarget(userId: string, targetEmail: string, otp: string): string {
+  return crypto
+    .createHmac('sha256', getJwtSecret())
+    .update(`${userId}:${targetEmail.trim().toLowerCase()}:${otp.trim()}`)
+    .digest('hex');
+}
+
+export function timingSafeEqualHex(a: string, b: string): boolean {
+  if (!a || !b || a.length !== b.length) return false;
+  try {
+    return crypto.timingSafeEqual(Buffer.from(a), Buffer.from(b));
+  } catch {
+    return false;
+  }
+}
+
 export function hashIdentifierForRateLimit(identifier: string): string {
   return crypto
     .createHmac('sha256', getJwtSecret())
@@ -161,6 +274,7 @@ export function createAccessToken(
       tv,
       rm: payload.rm === true,
       purpose: 'access',
+      jti: crypto.randomBytes(12).toString('hex'),
     },
     getJwtSecret(),
     {
@@ -170,26 +284,68 @@ export function createAccessToken(
   );
 }
 
-export function createRefreshToken(
-  payload: { sub: string; tv?: number; rm?: boolean },
-  expiresMinutes?: number,
-): string {
+export const REFRESH_ABSOLUTE_MS = {
+  remember: 60 * 24 * 30 * 60 * 1000, // 30 days absolute cap for remember-me
+  session: 12 * 60 * 60 * 1000, // 12 hours absolute cap otherwise
+} as const;
+
+export interface IssuedRefreshToken {
+  token: string;
+  jti: string;
+  family: string;
+  rm: boolean;
+  created_at: string;
+  absolute_expires_at: string;
+  expires_at: string;
+}
+
+/**
+ * Issue a refresh token. Rotation keeps the same family and the family's
+ * absolute expiry: the new token expires at min(now + window, absolute cap),
+ * so refreshing can never slide a session past its absolute cap.
+ */
+export function createRefreshToken(payload: {
+  sub: string;
+  tv?: number;
+  rm?: boolean;
+  family?: string;
+  absoluteExpiresAtMs?: number;
+}): IssuedRefreshToken {
   const remember = payload.rm === true;
-  const mins = expiresMinutes && expiresMinutes > 0 ? expiresMinutes : remember ? 60 * 24 * 30 : 60 * 12;
-  return jwt.sign(
+  const nowMs = Date.now();
+  const windowMs = remember ? REFRESH_ABSOLUTE_MS.remember : REFRESH_ABSOLUTE_MS.session;
+  const absoluteMs =
+    typeof payload.absoluteExpiresAtMs === 'number' && Number.isFinite(payload.absoluteExpiresAtMs)
+      ? payload.absoluteExpiresAtMs
+      : nowMs + windowMs;
+  const expiresMs = Math.min(nowMs + windowMs, absoluteMs);
+  const jti = crypto.randomBytes(16).toString('hex');
+  const family = payload.family && payload.family.trim() ? payload.family : crypto.randomBytes(12).toString('hex');
+  const token = jwt.sign(
     {
       sub: payload.sub,
       tv: typeof payload.tv === 'number' ? payload.tv : 1,
       rm: remember,
       purpose: 'refresh',
-      jti: crypto.randomBytes(12).toString('hex'),
+      jti,
+      fam: family,
+      abs: Math.floor(absoluteMs / 1000),
     },
     getJwtSecret(),
     {
       algorithm: 'HS256',
-      expiresIn: mins * 60,
+      expiresIn: Math.max(1, Math.floor((expiresMs - nowMs) / 1000)),
     },
   );
+  return {
+    token,
+    jti,
+    family,
+    rm: remember,
+    created_at: new Date(nowMs).toISOString(),
+    absolute_expires_at: new Date(absoluteMs).toISOString(),
+    expires_at: new Date(expiresMs).toISOString(),
+  };
 }
 
 export function verifyBearerToken(token: string): AuthUser | null {
@@ -210,13 +366,25 @@ export function verifyBearerToken(token: string): AuthUser | null {
       is_demo: false,
       token_version: tv,
       rm: decoded.rm === true,
+      jti: typeof decoded.jti === 'string' ? decoded.jti : null,
     };
   } catch {
     return null;
   }
 }
 
-export function verifyRefreshToken(token: string): { user_id: string; token_version: number; rm: boolean } | null {
+export interface VerifiedRefreshToken {
+  user_id: string;
+  token_version: number;
+  rm: boolean;
+  jti: string | null;
+  /** Null for legacy tokens issued before families existed. */
+  family: string | null;
+  absolute_expires_at: string | null;
+  expires_at: string | null;
+}
+
+export function verifyRefreshToken(token: string): VerifiedRefreshToken | null {
   try {
     const decoded = jwt.verify(token, getJwtSecret(), { algorithms: ['HS256'] }) as jwt.JwtPayload;
     if (decoded.purpose !== 'refresh') return null;
@@ -227,6 +395,16 @@ export function verifyRefreshToken(token: string): { user_id: string; token_vers
       user_id: sub,
       token_version: tv,
       rm: decoded.rm === true,
+      jti: typeof decoded.jti === 'string' ? decoded.jti : null,
+      family: typeof decoded.fam === 'string' && decoded.fam ? decoded.fam : null,
+      absolute_expires_at:
+        typeof decoded.abs === 'number' && Number.isFinite(decoded.abs)
+          ? new Date(decoded.abs * 1000).toISOString()
+          : null,
+      expires_at:
+        typeof decoded.exp === 'number' && Number.isFinite(decoded.exp)
+          ? new Date(decoded.exp * 1000).toISOString()
+          : null,
     };
   } catch {
     return null;
@@ -254,11 +432,18 @@ export function parseCookies(req: Request): Record<string, string> {
 }
 
 function isSecureRequest(req: Request): boolean {
-  const proto = String(req.headers['x-forwarded-proto'] || '').toLowerCase();
-  return req.secure || proto.includes('https') || process.env.NODE_ENV === 'production';
+  // req.secure honours X-Forwarded-Proto only when trust proxy is configured,
+  // so a directly-connecting client cannot spoof it via a raw header.
+  return req.secure || process.env.NODE_ENV === 'production';
 }
 
-export function setRefreshCookie(req: Request, res: Response, token: string, rememberMe: boolean): void {
+export function setRefreshCookie(
+  req: Request,
+  res: Response,
+  token: string,
+  rememberMe: boolean,
+  maxAgeSeconds?: number,
+): void {
   const secure = isSecureRequest(req);
   const parts = [
     `${REFRESH_COOKIE_NAME}=${encodeURIComponent(token)}`,
@@ -266,7 +451,11 @@ export function setRefreshCookie(req: Request, res: Response, token: string, rem
     'Path=/api/auth',
   ];
   if (rememberMe) {
-    parts.push(`Max-Age=${60 * 60 * 24 * 30}`);
+    const capped =
+      typeof maxAgeSeconds === 'number' && Number.isFinite(maxAgeSeconds) && maxAgeSeconds > 0
+        ? Math.min(Math.floor(maxAgeSeconds), 60 * 60 * 24 * 30)
+        : 60 * 60 * 24 * 30;
+    parts.push(`Max-Age=${capped}`);
   }
   if (secure) {
     parts.push('SameSite=None', 'Secure', 'Partitioned');
@@ -318,6 +507,17 @@ export function requireAuth(req: Request, res: Response, next: NextFunction): vo
   if ((storedUser.token_version ?? 1) !== (user.token_version ?? 1)) {
     res.status(401).json({ detail: 'Session expired after security update. Please sign in again.' });
     return;
+  }
+  if (user.jti) {
+    const jtiHash = hashTokenId(user.jti);
+    const nowMs = Date.now();
+    const revoked = getRevokedAccessJtis(storedUser as UserSecurityFields).some(
+      (r) => r.jti_hash === jtiHash && new Date(r.expires_at).getTime() > nowMs,
+    );
+    if (revoked) {
+      res.status(401).json({ detail: 'Session signed out. Please sign in again.' });
+      return;
+    }
   }
   req.authUser = user;
   req.currentUser = user;

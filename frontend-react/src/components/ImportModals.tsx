@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Camera, Check, FileSpreadsheet, Upload } from 'lucide-react';
 import { ModalDialog } from './ModalDialog';
-import { authFetch } from '../services/authSession';
+import { authFetch, createIdempotencyKey } from '../services/authSession';
 import {
   DEFAULT_EXPENSE_CATEGORIES,
   INCOME_SOURCES,
@@ -39,6 +39,8 @@ export const ImportModals: React.FC<ImportModalsProps> = ({
   onShowToast,
 }) => {
   const abortRef = useRef<AbortController | null>(null);
+  const receiptIdemKeyRef = useRef<string | null>(null);
+  const commitIdemKeyRef = useRef<string | null>(null);
 
   // Receipt state
   const [scanning, setScanning] = useState(false);
@@ -78,12 +80,13 @@ export const ImportModals: React.FC<ImportModalsProps> = ({
   }, [mode]);
 
   const expenseCategories = Array.from(
-    new Set([...DEFAULT_EXPENSE_CATEGORIES, ...customCategories.map((c) => c.charAt(0).toUpperCase() + c.slice(1))]),
+    new Set([...DEFAULT_EXPENSE_CATEGORIES, ...customCategories]),
   );
 
   const handleReceiptFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
-    if (!file) return;
+    e.target.value = '';
+    if (!file || scanning) return;
     if (file.size > 5 * 1024 * 1024) {
       onShowToast('Please choose a receipt image smaller than 5 MB');
       return;
@@ -125,12 +128,14 @@ export const ImportModals: React.FC<ImportModalsProps> = ({
 
   const handleSaveReceipt = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (savingReceipt) return;
     const amount = Number(rAmount);
     if (!Number.isFinite(amount) || amount <= 0) {
       onShowToast('Enter a valid amount greater than 0');
       return;
     }
     setSavingReceipt(true);
+    if (!receiptIdemKeyRef.current) receiptIdemKeyRef.current = createIdempotencyKey();
     try {
       const url = rType === 'income' ? '/api/income/' : '/api/expenses/';
       const payload =
@@ -139,6 +144,7 @@ export const ImportModals: React.FC<ImportModalsProps> = ({
           : { amount, category: rCategory, description: rDesc.trim() || 'Scanned receipt', date: rDate };
       const res = await authFetch(url, {
         method: 'POST',
+        idempotencyKey: receiptIdemKeyRef.current,
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
@@ -148,6 +154,7 @@ export const ImportModals: React.FC<ImportModalsProps> = ({
         onShowToast(formatApiError(err, 'Could not save scanned transaction'));
         return;
       }
+      receiptIdemKeyRef.current = null;
       onImported();
       onShowToast(
         isBalanceHidden
@@ -164,7 +171,8 @@ export const ImportModals: React.FC<ImportModalsProps> = ({
 
   const handleStatementFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
-    if (!file) return;
+    e.target.value = '';
+    if (!file || parsingStmt) return;
     if (file.size > 10 * 1024 * 1024) {
       onShowToast('Please select a statement file under 10 MB');
       return;
@@ -218,15 +226,18 @@ export const ImportModals: React.FC<ImportModalsProps> = ({
   };
 
   const handleCommitStatement = async () => {
+    if (committingStmt) return;
     const selected = stmtRows.filter((r) => r.selected && r.amount > 0);
     if (selected.length === 0) {
       onShowToast('Select at least one transaction to import');
       return;
     }
     setCommittingStmt(true);
+    if (!commitIdemKeyRef.current) commitIdemKeyRef.current = createIdempotencyKey();
     try {
       const res = await authFetch('/api/imports/commit', {
         method: 'POST',
+        idempotencyKey: commitIdemKeyRef.current,
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           transactions: selected.map((r) => ({
@@ -244,6 +255,7 @@ export const ImportModals: React.FC<ImportModalsProps> = ({
         onShowToast(formatApiError(body, 'Could not import transactions'));
         return;
       }
+      commitIdemKeyRef.current = null;
       onImported();
       onShowToast(body.message || `Imported ${selected.length} transactions`);
       onClose();
@@ -391,11 +403,12 @@ export const ImportModals: React.FC<ImportModalsProps> = ({
                     <input
                       type="checkbox"
                       checked={row.selected}
-                      onChange={(e) =>
+                      onChange={(e) => {
+                        commitIdemKeyRef.current = null;
                         setStmtRows((prev) =>
                           prev.map((r) => (r.id === row.id ? { ...r, selected: e.target.checked } : r)),
-                        )
-                      }
+                        );
+                      }}
                     />
                     <div className="stmt-review-main">
                       <strong>

@@ -1,5 +1,5 @@
 // Kuberix Service Worker
-const CACHE_NAME = 'kuberix-cache-v5';
+const CACHE_NAME = 'kuberix-cache-v6';
 const ASSETS_TO_CACHE = [
   '/',
   '/manifest.json',
@@ -22,12 +22,16 @@ self.addEventListener('message', (event) => {
 });
 
 self.addEventListener('activate', (event) => {
+  // Claim clients only after old caches are gone, so a page never mixes
+  // shell assets from two builds (update race).
   event.waitUntil(
-    caches.keys().then((keys) =>
-      Promise.all(keys.map((key) => (key !== CACHE_NAME ? caches.delete(key) : Promise.resolve())))
-    )
+    caches
+      .keys()
+      .then((keys) =>
+        Promise.all(keys.map((key) => (key !== CACHE_NAME ? caches.delete(key) : Promise.resolve())))
+      )
+      .then(() => self.clients.claim())
   );
-  self.clients.claim();
 });
 
 self.addEventListener('fetch', (event) => {
@@ -63,12 +67,18 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Stale-while-revalidate for static shell assets
+  // Hashed build assets are immutable: cache-first. Other static files:
+  // stale-while-revalidate. Never cache error responses.
+  const isHashedAsset = url.pathname.startsWith('/assets/');
   event.respondWith(
     caches.match(event.request).then((cachedResponse) => {
+      if (isHashedAsset && cachedResponse) return cachedResponse;
       const fetchPromise = fetch(event.request)
         .then((networkResponse) => {
-          if (networkResponse.ok && (url.pathname.startsWith('/assets/') || url.pathname.endsWith('.png') || url.pathname.endsWith('.svg'))) {
+          if (
+            networkResponse.ok &&
+            (isHashedAsset || url.pathname.endsWith('.png') || url.pathname.endsWith('.svg'))
+          ) {
             const copy = networkResponse.clone();
             void caches.open(CACHE_NAME).then((cache) => cache.put(event.request, copy));
           }

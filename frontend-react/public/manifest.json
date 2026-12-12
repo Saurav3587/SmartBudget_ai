@@ -22,9 +22,13 @@
       "purpose": "any"
     }
   ],
+  "id": "/",
   "start_url": "/",
+  "lang": "en-IN",
+  "dir": "ltr",
+  "categories": ["finance", "productivity"],
   "background_color": "#FFF6EE",
-  "theme_color": "#D9481C",
+  "theme_color": "#FFF6EE",
   "display": "standalone",
   "orientation": "portrait",
   "scope": "/"

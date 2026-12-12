@@ -29,12 +29,16 @@ import {
   authFetch,
   clearAccessToken,
   clearLegacyAuthStorage,
+  combineWithTimeout,
+  createIdempotencyKey,
   getAccessToken,
+  onAccessTokenChange,
   refreshSession,
   setAccessToken,
   setUnauthorizedHandler,
 } from './services/authSession';
 import {
+  clearAutoTrackPrefs,
   clearNativeAutoTrack,
   clearSavedServerUrl,
   getAutoTrackEnabledPref,
@@ -49,12 +53,15 @@ import {
 import {
   DEFAULT_EXPENSE_CATEGORIES,
   INCOME_SOURCES,
+  buildMonthOptions,
+  cleanCategoryInput,
   currentMonthKey,
   downloadTransactionsCsv,
   firstNameOf,
   formatApiError,
   formatDate,
   formatMonthLabel,
+  isValidMonthKey,
   maskCurrency,
   titleCaseCategory,
   todayYmd,
@@ -86,6 +93,7 @@ interface DashboardSummary {
 interface ToastState {
   message: string;
   undoTx?: Transaction | null;
+  undoIdempotencyKey?: string;
 }
 
 const EMPTY_BUDGET: BudgetConfig = {
@@ -95,21 +103,15 @@ const EMPTY_BUDGET: BudgetConfig = {
   updated_at: null,
 };
 
-function buildMonthOptions(): string[] {
-  const options: string[] = [];
-  const now = new Date();
-  for (let i = 0; i < 12; i += 1) {
-    const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
-    options.push(`${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`);
-  }
-  return options;
-}
-
 export function App() {
   // Boot & auth state (in-memory JWT + HttpOnly refresh cookie — zero localStorage JWT!)
   const [booting, setBooting] = useState(true);
   const [user, setUser] = useState<User | null>(null);
-  const [profilePhoto, setProfilePhoto] = useState<string | null>(null);
+  const [profilePhotoState, setProfilePhotoState] = useState<{ userId: string; photo: string | null } | null>(null);
+  const profilePhoto =
+    profilePhotoState && user && profilePhotoState.userId === user.user_id
+      ? profilePhotoState.photo
+      : null;
 
   // Auth screen state
   const [authView, setAuthView] = useState<AuthView>('login');
@@ -177,6 +179,18 @@ export function App() {
   const [hasMoreTx, setHasMoreTx] = useState(false);
   const [loadingMoreTx, setLoadingMoreTx] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
+  const [ledgerStale, setLedgerStale] = useState(false);
+  const [exportingCsv, setExportingCsv] = useState(false);
+  const [deletingTxKey, setDeletingTxKey] = useState<string | null>(null);
+  const [undoing, setUndoing] = useState(false);
+  const [loggingOut, setLoggingOut] = useState(false);
+  const entryIdemKeyRef = useRef<string | null>(null);
+  // Activity server-side search/pagination (separate from Home ledger page)
+  const [activityTx, setActivityTx] = useState<Transaction[] | null>(null);
+  const [activityTotal, setActivityTotal] = useState(0);
+  const [activityHasMore, setActivityHasMore] = useState(false);
+  const [activityLoading, setActivityLoading] = useState(false);
+  const activitySeqRef = useRef(0);
   const [refreshNonce, setRefreshNonce] = useState(0);
 
   // Server-synced budgets & custom categories (#19, #20)
@@ -214,7 +228,11 @@ export function App() {
 
   const showToast = useCallback((message: string, undoTx?: Transaction | null) => {
     if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
-    setToast({ message, undoTx: undoTx ?? null });
+    setToast({
+      message,
+      undoTx: undoTx ?? null,
+      undoIdempotencyKey: undoTx ? createIdempotencyKey() : undefined,
+    });
     toastTimerRef.current = window.setTimeout(() => {
       setToast(null);
       toastTimerRef.current = null;
@@ -224,8 +242,37 @@ export function App() {
   const resetClientSession = useCallback(() => {
     clearAccessToken();
     clearLegacyAuthStorage();
+    clearAutoTrackPrefs();
+    try {
+      window.localStorage.removeItem('kuberix_hide_balance');
+    } catch {
+      // ignore
+    }
+    setIsBalanceHidden(false);
     setUser(null);
-    setProfilePhoto(null);
+    setProfilePhotoState(null);
+    setTxSearch('');
+    setTxFilter('all');
+    setActivityTx(null);
+    setConfirmDeleteTxId(null);
+    setToast(null);
+    setSelectedMonth(currentMonthKey());
+    setLoginPassword('');
+    setRegPassword('');
+    setRegConfirmPassword('');
+    setForgotOtp('');
+    setForgotNewPassword('');
+    setForgotConfirmPassword('');
+    setQuickChoiceOpen(false);
+    setEntryModalType(null);
+    setEditingTx(null);
+    setBudgetModalOpen(false);
+    setAutoTrackOpen(false);
+    setAdvisorOpen(false);
+    setVoiceOpen(false);
+    setImportMode(null);
+    setTermsOpen(false);
+    setLedgerStale(false);
     setAuthSuccess(null);
     pendingUserRef.current = null;
     setTransactions([]);
@@ -245,11 +292,39 @@ export function App() {
   // Wire global 401 handler
   useEffect(() => {
     setUnauthorizedHandler(() => {
+      void clearNativeAutoTrack();
       resetClientSession();
       showToast('Your session expired. Please sign in again.');
     });
     return () => setUnauthorizedHandler(null);
   }, [resetClientSession, showToast]);
+
+  // Keep Android Auto-Track token in sync with EVERY rotation (refresh,
+  // password/contact change), and clear it on logout/session loss. Without
+  // this the background listener kept using the expired 60-minute token.
+  useEffect(() => {
+    if (!androidNative) return;
+    return onAccessTokenChange((token) => {
+      if (token) void syncNativeAutoTrack(getAutoTrackEnabledPref(), token);
+      else void clearNativeAutoTrack();
+    });
+  }, [androidNative]);
+
+  // On returning to the foreground (remember-me background resume), refresh
+  // the short-lived token so Auto-Track and the ledger are current again.
+  useEffect(() => {
+    if (!user) return;
+    const onVisible = () => {
+      if (document.visibilityState !== 'visible') return;
+      void refreshSession().then((refreshed) => {
+        if (refreshed?.access_token && androidNative) {
+          void syncNativeAutoTrack(getAutoTrackEnabledPref(), refreshed.access_token);
+        }
+      });
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => document.removeEventListener('visibilitychange', onVisible);
+  }, [user?.user_id, androidNative]);
 
   // Online/offline + SW update listeners (#25)
   useEffect(() => {
@@ -292,21 +367,17 @@ export function App() {
     };
   }, []);
 
-  // Lazily fetch profile photo only if user has one (#4)
+  // Lazily fetch profile photo only if user has one. Keyed by user_id and
+  // cleared first, so a previous account's photo can never show (or stick
+  // after a failed fetch) on account switch.
   useEffect(() => {
-    if (!user) {
-      setProfilePhoto(null);
-      return;
-    }
-    if (!user.has_profile_photo) {
-      setProfilePhoto(null);
-      return;
-    }
+    if (!user || !user.has_profile_photo) return;
+    const userId = user.user_id;
     let cancelled = false;
     void authFetch('/api/auth/profile-photo').then(async (res) => {
       if (cancelled || !res || !res.ok) return;
       const body = (await res.json()) as { profile_photo?: string | null };
-      if (!cancelled) setProfilePhoto(body.profile_photo ?? null);
+      if (!cancelled) setProfilePhotoState({ userId, photo: body.profile_photo ?? null });
     });
     return () => {
       cancelled = true;
@@ -317,6 +388,10 @@ export function App() {
   const loadLedgerData = useCallback(
     async (monthOverride?: string, showFeedback = false): Promise<boolean> => {
       const month = monthOverride ?? selectedMonth;
+      if (month !== 'all' && !isValidMonthKey(month)) {
+        if (showFeedback) showToast('Invalid month selected');
+        return false;
+      }
       const monthQs = month && month !== 'all' ? `month=${encodeURIComponent(month)}` : '';
       const dashUrl = monthQs ? `/api/dashboard/?${monthQs}` : '/api/dashboard/';
       const txUrl = monthQs
@@ -330,9 +405,14 @@ export function App() {
           authFetch(txUrl),
           authFetch('/api/budgets'),
         ]);
-        if (!dashRes || !txRes || !budgetRes) return false;
+        if (!dashRes || !txRes || !budgetRes) {
+          setLedgerStale(true);
+          return false;
+        }
         if (!dashRes.ok || !txRes.ok || !budgetRes.ok) {
-          if (showFeedback) showToast('Could not refresh ledger right now');
+          // Never claim a refresh that did not fully succeed.
+          setLedgerStale(true);
+          if (showFeedback) showToast('Could not refresh ledger — showing last loaded data');
           return false;
         }
         const dashData = (await dashRes.json()) as DashboardSummary;
@@ -364,9 +444,11 @@ export function App() {
           updated_at: budgetData.updated_at ?? null,
         });
         setRefreshNonce((n) => n + 1);
+        setLedgerStale(false);
         if (showFeedback) showToast('Ledger refreshed');
         return true;
       } catch {
+        setLedgerStale(true);
         if (showFeedback) showToast('Unable to reach server — showing last loaded data');
         return false;
       } finally {
@@ -398,7 +480,69 @@ export function App() {
     return () => unsubscribe();
   }, [user?.user_id, androidNative, loadLedgerData, showToast]);
 
+  const activitySearchActive = txSearch.trim().length > 0 || txFilter !== 'all';
+
+  const loadActivityPage = useCallback(
+    async (append: boolean) => {
+      const seq = ++activitySeqRef.current;
+      setActivityLoading(true);
+      try {
+        const params = new URLSearchParams();
+        if (selectedMonth !== 'all') params.set('month', selectedMonth);
+        const q = txSearch.trim();
+        if (q) params.set('q', q);
+        if (txFilter !== 'all') params.set('type', txFilter);
+        params.set('limit', '250');
+        params.set('offset', String(append && activityTx ? activityTx.length : 0));
+        const res = await authFetch(`/api/transactions/?${params.toString()}`);
+        if (seq !== activitySeqRef.current) return;
+        if (!res || !res.ok) {
+          showToast('Could not search transactions right now');
+          return;
+        }
+        const data = (await res.json()) as {
+          total?: number;
+          has_more?: boolean;
+          transactions?: Transaction[];
+        };
+        const chunk = Array.isArray(data.transactions) ? data.transactions : [];
+        setActivityTx((prev) => {
+          if (!append || !prev) return chunk;
+          const seen = new Set(prev.map((t) => `${t.type}:${t.id}`));
+          return [...prev, ...chunk.filter((t) => !seen.has(`${t.type}:${t.id}`))];
+        });
+        setActivityTotal(Number(data.total ?? chunk.length));
+        setActivityHasMore(Boolean(data.has_more));
+      } catch {
+        if (seq === activitySeqRef.current) showToast('Unable to search transactions right now');
+      } finally {
+        if (seq === activitySeqRef.current) setActivityLoading(false);
+      }
+    },
+    // activityTx.length is the append cursor.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [selectedMonth, txSearch, txFilter, showToast, activityTx?.length],
+  );
+
+  // Debounced server-side Activity search (searches full history, not just
+  // the first loaded page).
+  useEffect(() => {
+    if (!user || activeTab !== 'activity') return;
+    if (!activitySearchActive) {
+      setActivityTx(null);
+      return;
+    }
+    const timer = window.setTimeout(() => void loadActivityPage(false), 350);
+    return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [user?.user_id, activeTab, activitySearchActive, selectedMonth, txSearch, txFilter]);
+
   const handleLoadMoreTransactions = async () => {
+    if (activitySearchActive) {
+      if (activityLoading || !activityHasMore) return;
+      await loadActivityPage(true);
+      return;
+    }
     if (loadingMoreTx || !hasMoreTx) return;
     setLoadingMoreTx(true);
     try {
@@ -436,6 +580,7 @@ export function App() {
   // Auth Handlers
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (authLoading) return;
     setAuthError('');
     if (!loginIdentifier.trim() || !loginPassword) {
       setAuthError('Enter your email or phone number and password.');
@@ -444,6 +589,7 @@ export function App() {
     setAuthLoading(true);
     try {
       const res = await fetch('/api/auth/login', {
+        signal: combineWithTimeout(null, 20_000).signal,
         method: 'POST',
         credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
@@ -475,6 +621,7 @@ export function App() {
 
   const handleRegister = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (authLoading) return;
     setAuthError('');
     if (!regName.trim() || !regEmail.trim() || !regPhone.trim()) {
       setAuthError('Please fill in your full name, phone number, and email.');
@@ -496,6 +643,7 @@ export function App() {
     setAuthLoading(true);
     try {
       const res = await fetch('/api/auth/register', {
+        signal: combineWithTimeout(null, 20_000).signal,
         method: 'POST',
         credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
@@ -530,6 +678,7 @@ export function App() {
 
   const handleForgotSendOtp = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
+    if (authLoading) return;
     setAuthError('');
     if (!forgotIdentifier.trim()) {
       setAuthError('Enter your registered email ID or phone number.');
@@ -538,6 +687,7 @@ export function App() {
     setAuthLoading(true);
     try {
       const res = await fetch('/api/auth/forgot-password', {
+        signal: combineWithTimeout(null, 20_000).signal,
         method: 'POST',
         credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
@@ -564,6 +714,7 @@ export function App() {
 
   const handleResetPassword = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (authLoading) return;
     setAuthError('');
     if (!/^\d{6}$/.test(forgotOtp.trim())) {
       setAuthError('Enter the 6-digit reset code.');
@@ -581,6 +732,7 @@ export function App() {
     setAuthLoading(true);
     try {
       const res = await fetch('/api/auth/reset-password', {
+        signal: combineWithTimeout(null, 20_000).signal,
         method: 'POST',
         credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
@@ -609,14 +761,17 @@ export function App() {
   };
 
   const handleLogout = async () => {
+    if (loggingOut) return;
+    setLoggingOut(true);
     try {
       await authFetch('/api/auth/logout', { method: 'POST' });
     } catch {
-      // Ignore network errors during logout
+      // Local cleanup below still runs; server session may need expiry.
     }
     await clearNativeAutoTrack();
     resetClientSession();
-    showToast('Signed out securely');
+    setLoggingOut(false);
+    showToast('Signed out');
   };
 
   // Entry Add / Edit / Delete + Undo
@@ -624,16 +779,17 @@ export function App() {
     const base = [...DEFAULT_EXPENSE_CATEGORIES];
     const seen = new Set(base.map((c) => c.toLowerCase()));
     for (const c of budgetConfig.custom_categories) {
-      const clean = titleCaseCategory(c);
+      const clean = cleanCategoryInput(c, 40);
       if (!seen.has(clean.toLowerCase())) {
         seen.add(clean.toLowerCase());
-        base.push(clean as (typeof DEFAULT_EXPENSE_CATEGORIES)[number]);
+        if (clean) base.push(clean as (typeof DEFAULT_EXPENSE_CATEGORIES)[number]);
       }
     }
     return base;
   }, [budgetConfig.custom_categories]);
 
   const openAddEntry = (type: 'income' | 'expense') => {
+    entryIdemKeyRef.current = createIdempotencyKey();
     setQuickChoiceOpen(false);
     setEditingTx(null);
     setEntryModalType(type);
@@ -644,17 +800,23 @@ export function App() {
   };
 
   const openEditEntry = (tx: Transaction) => {
+    entryIdemKeyRef.current = createIdempotencyKey();
     setEditingTx(tx);
     setEntryModalType(tx.type);
     setEntryAmount(String(tx.amount));
     setEntryCategory(tx.title || (tx.type === 'income' ? 'Other' : 'General'));
-    setEntryDesc(tx.description === 'No description' || tx.description === 'Income received' ? '' : tx.description);
-    setEntryDate((tx.created_at || todayYmd()).slice(0, 10));
+    setEntryDesc(
+      tx.note ??
+        (tx.description === 'No description' || tx.description === 'Income received'
+          ? ''
+          : tx.description),
+    );
+    setEntryDate((tx.date || tx.created_at || todayYmd()).slice(0, 10));
   };
 
   const handleSaveEntry = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!entryModalType) return;
+    if (!entryModalType || savingEntry) return;
     const amount = Number(entryAmount);
     if (!Number.isFinite(amount) || amount <= 0) {
       showToast('Enter a valid amount greater than 0');
@@ -686,8 +848,10 @@ export function App() {
           : '/api/expenses/';
       const method = editingTx ? 'PUT' : 'POST';
 
+      if (!entryIdemKeyRef.current) entryIdemKeyRef.current = createIdempotencyKey();
       const res = await authFetch(url, {
         method,
+        idempotencyKey: entryIdemKeyRef.current,
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
@@ -697,9 +861,11 @@ export function App() {
         showToast(formatApiError(err, 'Could not save transaction'));
         return;
       }
+      entryIdemKeyRef.current = null;
       setEntryModalType(null);
       setEditingTx(null);
       await loadLedgerData(undefined, false);
+      if (activitySearchActive) void loadActivityPage(false);
       showToast(
         isBalanceHidden
           ? `${editingTx ? 'Updated' : 'Recorded'} ${entryModalType} (${entryCategory})`
@@ -713,6 +879,9 @@ export function App() {
   };
 
   const handleDeleteTx = async (tx: Transaction) => {
+    const key = `${tx.type}:${tx.id}`;
+    if (deletingTxKey) return;
+    setDeletingTxKey(key);
     try {
       const url = tx.type === 'income' ? `/api/income/${tx.id}` : `/api/expenses/${tx.id}`;
       const res = await authFetch(url, { method: 'DELETE' });
@@ -722,6 +891,7 @@ export function App() {
       }
       setConfirmDeleteTxId(null);
       await loadLedgerData(undefined, false);
+      if (activitySearchActive) void loadActivityPage(false);
       // Respect balance-hide in delete/undo toast (#21, #23)
       showToast(
         isBalanceHidden
@@ -731,42 +901,59 @@ export function App() {
       );
     } catch {
       showToast('Unable to delete transaction right now');
+    } finally {
+      setDeletingTxKey(null);
     }
   };
 
   const handleUndoDelete = async () => {
     const tx = toast?.undoTx;
-    if (!tx) return;
+    if (!tx || undoing) return;
+    const undoKey = toast?.undoIdempotencyKey;
+    setUndoing(true);
     setToast(null);
     try {
       const isIncome = tx.type === 'income';
       const url = isIncome ? '/api/income/' : '/api/expenses/';
+      // Recreate with FULL original metadata (date, category/source,
+      // note/description, and linkage ids when the API provides them).
+      const date = (tx.date || tx.created_at || todayYmd()).slice(0, 10);
+      const note =
+        tx.note ??
+        (tx.description === 'Income received' || tx.description === 'No description'
+          ? null
+          : tx.description);
+      const linkage = {
+        ...(tx.linked_tx_id != null ? { linked_tx_id: tx.linked_tx_id } : {}),
+        ...(tx.linked_capture_id != null ? { linked_capture_id: tx.linked_capture_id } : {}),
+        ...(tx.notification_id != null ? { notification_id: tx.notification_id } : {}),
+      };
       const payload = isIncome
-        ? {
-            amount: tx.amount,
-            source: tx.title,
-            note: tx.description === 'Income received' ? null : tx.description,
-            date: tx.created_at.slice(0, 10),
-          }
+        ? { amount: tx.amount, source: tx.source || tx.title, note, date, ...linkage }
         : {
             amount: tx.amount,
-            category: tx.title,
-            description: tx.description === 'No description' ? null : tx.description,
-            date: tx.created_at.slice(0, 10),
+            category: tx.category || tx.title,
+            description: note,
+            date,
+            ...linkage,
           };
       const res = await authFetch(url, {
         method: 'POST',
+        idempotencyKey: undoKey,
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
       if (!res || !res.ok) {
-        showToast('Could not restore deleted transaction');
+        showToast('Could not restore deleted transaction', tx);
         return;
       }
       await loadLedgerData(undefined, false);
+      if (activitySearchActive) void loadActivityPage(false);
       showToast('Transaction restored');
     } catch {
-      showToast('Unable to restore transaction right now');
+      showToast('Unable to restore transaction right now', tx);
+    } finally {
+      setUndoing(false);
     }
   };
 
@@ -784,7 +971,7 @@ export function App() {
         'bills',
         'travel',
         'shopping',
-        ...budgetConfig.custom_categories.map((c) => c.toLowerCase()),
+        ...budgetConfig.custom_categories.map((c) => cleanCategoryInput(c, 40)),
         ...Object.keys(budgetConfig.category_limits),
       ]),
     );
@@ -799,13 +986,10 @@ export function App() {
   };
 
   const handleAddCustomCategory = () => {
-    const cleaned = newCustomCatInput
-      .trim()
-      .toLowerCase()
-      .replace(/[^a-z0-9 &_-]/g, '')
-      .slice(0, 32);
+    // Preserve Hindi/Unicode category names exactly as typed.
+    const cleaned = cleanCategoryInput(newCustomCatInput, 32);
     if (!cleaned) return;
-    if (!customCatsDraft.includes(cleaned)) {
+    if (!customCatsDraft.some((c) => c.toLowerCase() === cleaned.toLowerCase())) {
       setCustomCatsDraft((prev) => [...prev, cleaned]);
       setBudgetCatInputs((prev) => ({ ...prev, [cleaned]: prev[cleaned] ?? '' }));
     }
@@ -814,6 +998,7 @@ export function App() {
 
   const handleSaveBudgets = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (savingBudget) return;
     const parseOptBudget = (raw: string): number | null | 'invalid' => {
       const t = raw.trim();
       if (!t) return null;
@@ -864,7 +1049,15 @@ export function App() {
         updated_at: body.updated_at ?? null,
       });
       setBudgetModalOpen(false);
-      showToast('Budgets & categories synced to your account');
+      const returnedCats = Array.isArray(body.custom_categories) ? body.custom_categories : [];
+      const dropped = customCatsDraft.filter(
+        (c) => !returnedCats.some((r) => r.toLowerCase() === c.toLowerCase()),
+      );
+      showToast(
+        dropped.length > 0
+          ? `Budgets saved, but the server did not keep: ${dropped.join(', ')}`
+          : 'Budgets & categories synced to your account',
+      );
     } catch {
       showToast('Unable to save budgets right now');
     } finally {
@@ -885,15 +1078,26 @@ export function App() {
   };
 
   const applySwUpdate = () => {
-    if (swWaitingReg?.waiting) {
-      swWaitingReg.waiting.postMessage({ type: 'SKIP_WAITING' });
+    const waiting = swWaitingReg?.waiting;
+    if (!waiting) {
+      window.location.reload();
+      return;
     }
-    window.location.reload();
+    let reloaded = false;
+    const reloadOnce = () => {
+      if (reloaded) return;
+      reloaded = true;
+      window.location.reload();
+    };
+    navigator.serviceWorker?.addEventListener('controllerchange', reloadOnce, { once: true });
+    waiting.postMessage({ type: 'SKIP_WAITING' });
+    window.setTimeout(reloadOnce, 3000); // fallback if controllerchange never fires
   };
 
   const filteredTransactions = useMemo(() => {
     const q = txSearch.trim().toLowerCase();
-    return transactions.filter((tx) => {
+    const source = activitySearchActive && activityTx ? activityTx : transactions;
+    return source.filter((tx) => {
       if (txFilter !== 'all' && tx.type !== txFilter) return false;
       if (!q) return true;
       return (
@@ -902,7 +1106,7 @@ export function App() {
         tx.created_at.slice(0, 10).includes(q)
       );
     });
-  }, [transactions, txSearch, txFilter]);
+  }, [transactions, activityTx, activitySearchActive, txSearch, txFilter]);
 
   const budgetUsagePct = useMemo(() => {
     if (budgetConfig.overall_limit === null || budgetConfig.overall_limit === undefined) return null;
@@ -1054,6 +1258,25 @@ export function App() {
           <button type="button" className="banner-action-btn" onClick={applySwUpdate}>
             Reload Now
           </button>
+          <button
+            type="button"
+            className="banner-action-btn"
+            onClick={() => setSwWaitingReg(null)}
+          >
+            Later
+          </button>
+        </div>
+      )}
+      {ledgerStale && !isOffline && (
+        <div className="system-banner offline" role="status">
+          <span>Showing last loaded data — the latest refresh did not complete.</span>
+          <button
+            type="button"
+            className="banner-action-btn"
+            onClick={() => void loadLedgerData(selectedMonth, true)}
+          >
+            Retry
+          </button>
         </div>
       )}
 
@@ -1101,7 +1324,10 @@ export function App() {
             className="month-select"
             aria-label="Filter ledger month"
             value={selectedMonth}
-            onChange={(e) => setSelectedMonth(e.target.value)}
+            onChange={(e) => {
+              const next = e.target.value;
+              if (next === 'all' || isValidMonthKey(next)) setSelectedMonth(next);
+            }}
           >
             <option value="all">All Time</option>
             {monthOptions.map((m) => (
@@ -1353,22 +1579,46 @@ export function App() {
                               {maskCurrency(tx.amount, isBalanceHidden)}
                             </strong>
                             <div className="tx-row-actions">
-                              <button
-                                type="button"
-                                className="tx-icon-btn"
-                                onClick={() => openEditEntry(tx)}
-                                aria-label={`Edit ${tx.title}`}
-                              >
-                                <Pencil size={14} />
-                              </button>
-                              <button
-                                type="button"
-                                className="tx-icon-btn danger"
-                                onClick={() => void handleDeleteTx(tx)}
-                                aria-label={`Delete ${tx.title}`}
-                              >
-                                <Trash2 size={14} />
-                              </button>
+                              {confirmDeleteTxId === `${tx.type}:${tx.id}` ? (
+                                <>
+                                  <button
+                                    type="button"
+                                    className="tx-confirm-del"
+                                    disabled={deletingTxKey !== null}
+                                    onClick={() => void handleDeleteTx(tx)}
+                                    aria-label={`Confirm delete ${tx.title}`}
+                                  >
+                                    {deletingTxKey === `${tx.type}:${tx.id}` ? 'Deleting…' : 'Delete'}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="tx-cancel-del"
+                                    disabled={deletingTxKey !== null}
+                                    onClick={() => setConfirmDeleteTxId(null)}
+                                  >
+                                    Cancel
+                                  </button>
+                                </>
+                              ) : (
+                                <>
+                                  <button
+                                    type="button"
+                                    className="tx-icon-btn"
+                                    onClick={() => openEditEntry(tx)}
+                                    aria-label={`Edit ${tx.title}`}
+                                  >
+                                    <Pencil size={14} />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="tx-icon-btn danger"
+                                    onClick={() => setConfirmDeleteTxId(`${tx.type}:${tx.id}`)}
+                                    aria-label={`Delete ${tx.title}`}
+                                  >
+                                    <Trash2 size={14} />
+                                  </button>
+                                </>
+                              )}
                             </div>
                           </div>
                         </div>
@@ -1387,23 +1637,41 @@ export function App() {
               <div>
                 <span className="page-kicker">Unified Ledger</span>
                 <h1 className="page-title">
-                  Activity ({transactions.length} of {totalTxCount})
+                  Activity (
+                  {activitySearchActive
+                    ? `${filteredTransactions.length} of ${activityTotal} matching`
+                    : `${transactions.length} of ${totalTxCount}`}
+                  )
                 </h1>
               </div>
               <button
                 type="button"
                 className="ghost-pill-btn"
+                disabled={exportingCsv}
                 onClick={async () => {
+                  if (exportingCsv) return;
+                  setExportingCsv(true);
                   const res = await downloadTransactionsCsv(
                     selectedMonth === 'all' ? null : selectedMonth,
                   );
+                  setExportingCsv(false);
                   showToast(
-                    res.ok ? 'Full-history CSV downloaded' : res.error || 'CSV export failed',
+                    res.ok
+                      ? selectedMonth === 'all'
+                        ? 'Full-history CSV downloaded'
+                        : `${formatMonthLabel(selectedMonth)} CSV downloaded`
+                      : res.error || 'CSV export failed',
                   );
                 }}
               >
                 <Download size={14} />
-                <span>Export Full CSV</span>
+                <span>
+                  {exportingCsv
+                    ? 'Exporting…'
+                    : selectedMonth === 'all'
+                      ? 'Export Full CSV'
+                      : `Export ${formatMonthLabel(selectedMonth)} CSV`}
+                </span>
               </button>
             </div>
 
@@ -1433,7 +1701,9 @@ export function App() {
             </div>
 
             <section className="section-card">
-              {filteredTransactions.length === 0 ? (
+              {activityLoading && filteredTransactions.length === 0 ? (
+                <p className="empty-state-note">Searching your full history…</p>
+              ) : filteredTransactions.length === 0 ? (
                 <p className="empty-state-note">No matching transactions found.</p>
               ) : (
                 <div className="tx-list">
@@ -1459,14 +1729,16 @@ export function App() {
                                 <button
                                   type="button"
                                   className="tx-confirm-del"
+                                  disabled={deletingTxKey !== null}
                                   onClick={() => void handleDeleteTx(tx)}
                                   aria-label={`Confirm delete ${tx.title}`}
                                 >
-                                  Delete
+                                  {deletingTxKey === key ? 'Deleting…' : 'Delete'}
                                 </button>
                                 <button
                                   type="button"
                                   className="tx-cancel-del"
+                                  disabled={deletingTxKey !== null}
                                   onClick={() => setConfirmDeleteTxId(null)}
                                 >
                                   Cancel
@@ -1500,17 +1772,19 @@ export function App() {
                 </div>
               )}
 
-              {hasMoreTx && (
+              {(activitySearchActive ? activityHasMore : hasMoreTx) && (
                 <div className="load-more-wrap">
                   <button
                     type="button"
                     className="secondary-action-btn"
-                    disabled={loadingMoreTx}
+                    disabled={loadingMoreTx || activityLoading}
                     onClick={() => void handleLoadMoreTransactions()}
                   >
-                    {loadingMoreTx
+                    {loadingMoreTx || activityLoading
                       ? 'Loading older transactions...'
-                      : `Load Older Transactions (${totalTxCount - transactions.length} remaining)`}
+                      : activitySearchActive
+                        ? `Load More Matches (${Math.max(0, activityTotal - filteredTransactions.length)} remaining)`
+                        : `Load Older Transactions (${totalTxCount - transactions.length} remaining)`}
                   </button>
                 </div>
               )}
@@ -1559,7 +1833,7 @@ export function App() {
                 if (androidNative) void syncNativeAutoTrack(getAutoTrackEnabledPref(), rotatedToken);
               }}
               onPhotoUpdated={(photo) => {
-                setProfilePhoto(photo);
+                setProfilePhotoState({ userId: user.user_id, photo });
                 setUser((prev) => (prev ? { ...prev, has_profile_photo: Boolean(photo) } : prev));
               }}
               onLogout={() => void handleLogout()}
@@ -1719,7 +1993,12 @@ export function App() {
               value={entryCategory}
               onChange={(e) => setEntryCategory(e.target.value)}
             >
-              {(entryModalType === 'income' ? INCOME_SOURCES : allExpenseCategories).map((opt) => (
+              {Array.from(
+                new Set([
+                  ...(entryModalType === 'income' ? INCOME_SOURCES : allExpenseCategories),
+                  entryCategory,
+                ]),
+              ).map((opt) => (
                 <option key={opt} value={opt}>
                   {opt}
                 </option>
@@ -1759,7 +2038,7 @@ export function App() {
             <span>Overall Monthly Limit (INR — leave blank to unset, 0 is preserved)</span>
             <input
               type="number"
-              step="1"
+              step="0.01"
               min="0"
               className="ledger-input"
               value={budgetOverallInput}
@@ -1774,7 +2053,7 @@ export function App() {
                 <span>{titleCaseCategory(key)} Limit</span>
                 <input
                   type="number"
-                  step="1"
+                  step="0.01"
                   min="0"
                   className="ledger-input"
                   value={val}
@@ -1818,7 +2097,9 @@ export function App() {
                         setCustomCatsDraft((prev) => prev.filter((c) => c !== cat));
                         setBudgetCatInputs((prev) => {
                           const next = { ...prev };
-                          delete next[cat];
+                          for (const k of Object.keys(next)) {
+                            if (k.toLowerCase() === cat.toLowerCase()) delete next[k];
+                          }
                           return next;
                         });
                       }}
@@ -1891,9 +2172,10 @@ export function App() {
               <button
                 type="button"
                 className="toast-undo-btn"
+                disabled={undoing}
                 onClick={() => void handleUndoDelete()}
               >
-                Undo
+                {undoing ? 'Restoring…' : 'Undo'}
               </button>
             )}
           </div>

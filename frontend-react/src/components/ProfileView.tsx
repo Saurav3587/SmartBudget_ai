@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Camera,
   CheckCircle2,
@@ -48,6 +48,15 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   const [email, setEmail] = useState(user.email || '');
   const [phone, setPhone] = useState(user.phone || '');
   const [savingProfile, setSavingProfile] = useState(false);
+  const [contactPassword, setContactPassword] = useState('');
+  const [photoBusy, setPhotoBusy] = useState(false);
+  const [loggingOut, setLoggingOut] = useState(false);
+  const syncedUserRef = useRef<User>(user);
+
+  const phoneDigits = (v: string) => v.replace(/\D/g, '').replace(/^91(?=\d{10}$)/, '');
+  const contactChanging =
+    email.trim().toLowerCase() !== (user.email || '').trim().toLowerCase() ||
+    phoneDigits(phone) !== phoneDigits(user.phone || '');
 
   // Email verification flow
   const [verifyingStep, setVerifyingStep] = useState<'idle' | 'code_sent'>('idle');
@@ -69,15 +78,37 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   const [deleting, setDeleting] = useState(false);
 
   useEffect(() => {
-    setName(user.name || '');
-    setEmail(user.email || '');
-    setPhone(user.phone || '');
+    // Sync only on account switch or when the form still mirrors the previous
+    // server values — never clobber in-progress typing on unrelated updates
+    // (e.g. profile-photo change creating a new user object).
+    const prev = syncedUserRef.current;
+    const accountSwitched = prev.user_id !== user.user_id;
+    if (accountSwitched || name === (prev.name || '')) setName(user.name || '');
+    if (accountSwitched || email === (prev.email || '')) setEmail(user.email || '');
+    if (accountSwitched || phone === (prev.phone || '')) setPhone(user.phone || '');
+    if (accountSwitched) {
+      setContactPassword('');
+      setCurrentPassword('');
+      setNewPassword('');
+      setConfirmNewPassword('');
+      setDeletePassword('');
+      setVerifyOtp('');
+      setVerifyingStep('idle');
+      setShowDeleteConfirm(false);
+    }
+    syncedUserRef.current = user;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [user]);
 
   const handleSaveProfile = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (savingProfile) return;
     if (!name.trim()) {
       onShowToast('Name cannot be empty');
+      return;
+    }
+    if (contactChanging && !contactPassword) {
+      onShowToast('Enter your current password to change email or phone number');
       return;
     }
     setSavingProfile(true);
@@ -89,19 +120,26 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
           name: name.trim(),
           email: email.trim(),
           phone: phone.trim(),
+          ...(contactChanging ? { current_password: contactPassword } : {}),
         }),
       });
       if (!res) return;
       const body = (await res.json().catch(() => ({}))) as User & {
         access_token?: string;
+        user?: User;
         detail?: string;
       };
       if (!res.ok) {
         onShowToast(formatApiError(body, 'Could not update profile'));
         return;
       }
-      const { access_token, ...nextUser } = body;
+      // Adopt rotated token + returned user (flat or nested shape). Contact
+      // change bumps token_version server-side, so the old token is dead.
+      const { access_token, user: nestedUser, ...flatUser } = body;
+      const nextUser = (nestedUser ?? flatUser) as User;
+      if (access_token) onTokenRotated(access_token);
       onUserUpdated(nextUser, access_token);
+      setContactPassword('');
       onShowToast(
         nextUser.pending_email
           ? 'Profile saved — verify your new email below to finalize the change'
@@ -115,6 +153,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   };
 
   const handleRequestVerifyCode = async () => {
+    if (verifyBusy) return;
     setVerifyBusy(true);
     try {
       const res = await authFetch('/api/auth/verify-contact/request', {
@@ -144,6 +183,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
 
   const handleConfirmVerifyCode = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (verifyBusy) return;
     if (!/^\d{6}$/.test(verifyOtp.trim())) {
       onShowToast('Enter the 6-digit verification code');
       return;
@@ -159,14 +199,16 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       const body = (await res.json().catch(() => ({}))) as {
         message?: string;
         user?: User;
+        access_token?: string;
         detail?: string;
       };
       if (!res.ok) {
         onShowToast(formatApiError(body, 'Invalid or expired verification code'));
         return;
       }
+      if (body.access_token) onTokenRotated(body.access_token);
       if (body.user) {
-        onUserUpdated(body.user);
+        onUserUpdated(body.user, body.access_token);
       }
       setVerifyOtp('');
       setVerifyingStep('idle');
@@ -180,6 +222,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
 
   const handleChangePassword = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (savingPassword) return;
     if (!currentPassword) {
       onShowToast('Enter your current password');
       return;
@@ -230,12 +273,15 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
 
   const handlePhotoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
-    if (!file) return;
+    e.target.value = '';
+    if (!file || photoBusy) return;
     if (file.size > 1.2 * 1024 * 1024) {
       onShowToast('Choose a profile photo under 1.2 MB');
       return;
     }
+    setPhotoBusy(true);
     const reader = new FileReader();
+    reader.onerror = () => { setPhotoBusy(false); onShowToast('Could not read that photo'); };
     reader.onload = async () => {
       const dataUrl = String(reader.result || '');
       try {
@@ -252,12 +298,16 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
         onShowToast('Profile photo updated');
       } catch {
         onShowToast('Unable to upload photo');
+      } finally {
+        setPhotoBusy(false);
       }
     };
     reader.readAsDataURL(file);
   };
 
   const handleRemovePhoto = async () => {
+    if (photoBusy) return;
+    setPhotoBusy(true);
     try {
       const res = await authFetch('/api/auth/profile-photo', { method: 'DELETE' });
       if (!res || !res.ok) {
@@ -268,10 +318,13 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       onShowToast('Profile photo removed');
     } catch {
       onShowToast('Unable to remove photo');
+    } finally {
+      setPhotoBusy(false);
     }
   };
 
   const handleRevokeAllSessions = async () => {
+    if (revokingAll) return;
     setRevokingAll(true);
     try {
       const res = await authFetch('/api/auth/revoke-sessions', { method: 'POST' });
@@ -289,6 +342,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   };
 
   const handleExportJson = async () => {
+    if (exportingJson) return;
     setExportingJson(true);
     try {
       const res = await authFetch('/api/auth/export');
@@ -297,6 +351,10 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
         return;
       }
       const blob = await res.blob();
+      if (blob.size === 0) {
+        onShowToast('Account export was empty. Nothing downloaded.');
+        return;
+      }
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
@@ -314,6 +372,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   };
 
   const handleExportCsv = async () => {
+    if (exportingCsv) return;
     setExportingCsv(true);
     const result = await downloadTransactionsCsv(null);
     setExportingCsv(false);
@@ -322,6 +381,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
 
   const handleDeleteAccount = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (deleting) return;
     if (!deletePassword) {
       onShowToast('Enter your password to confirm deletion');
       return;
@@ -384,10 +444,10 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
           <label className="ghost-pill-btn">
             <Camera size={14} />
             <span>Change Photo</span>
-            <input type="file" accept="image/*" onChange={(e) => void handlePhotoUpload(e)} hidden />
+            <input type="file" accept="image/*" disabled={photoBusy} onChange={(e) => void handlePhotoUpload(e)} hidden />
           </label>
           {profilePhoto && (
-            <button type="button" className="ghost-pill-btn danger" onClick={() => void handleRemovePhoto()}>
+            <button type="button" className="ghost-pill-btn danger" disabled={photoBusy} onClick={() => void handleRemovePhoto()}>
               Remove Photo
             </button>
           )}
@@ -419,6 +479,8 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
               <input
                 type="text"
                 inputMode="numeric"
+                autoComplete="one-time-code"
+                name="otp"
                 maxLength={6}
                 className="ledger-input"
                 placeholder="Enter 6-digit code"
@@ -478,6 +540,19 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                 onChange={(e) => setPhone(e.target.value)}
               />
             </label>
+            {contactChanging && (
+              <label className="field-label">
+                <span>Current Password (required to change email/phone)</span>
+                <input
+                  type="password"
+                  className="ledger-input"
+                  value={contactPassword}
+                  onChange={(e) => setContactPassword(e.target.value)}
+                  autoComplete="current-password"
+                  required
+                />
+              </label>
+            )}
             <button type="submit" className="primary-action-btn" disabled={savingProfile}>
               {savingProfile ? 'Saving...' : 'Save Profile'}
             </button>
@@ -567,9 +642,18 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
             <ShieldAlert size={15} />
             <span>{revokingAll ? 'Signing out...' : 'Sign Out All Devices'}</span>
           </button>
-          <button type="button" className="secondary-action-btn" onClick={onLogout}>
+          <button
+            type="button"
+            className="secondary-action-btn"
+            disabled={loggingOut}
+            onClick={() => {
+              if (loggingOut) return;
+              setLoggingOut(true);
+              onLogout();
+            }}
+          >
             <LogOut size={15} />
-            <span>Sign Out</span>
+            <span>{loggingOut ? 'Signing out...' : 'Sign Out'}</span>
           </button>
         </div>
 
@@ -604,6 +688,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                 <button
                   type="button"
                   className="secondary-action-btn"
+                  disabled={deleting}
                   onClick={() => {
                     setShowDeleteConfirm(false);
                     setDeletePassword('');

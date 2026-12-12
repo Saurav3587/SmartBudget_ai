@@ -82,7 +82,7 @@ const IGNORE_ONLY_NOISE_PHRASES = [
 ];
 
 const BALANCE_CLAUSE_RE =
-  /\b(?:avl\.?\s*bal(?:ance)?|available\s+bal(?:ance)?|clear\s+bal(?:ance)?|closing\s+bal(?:ance)?|curr(?:ent)?\s+bal(?:ance)?|total\s+bal(?:ance)?|bal(?:ance)?\s*(?:is|:))\b/i;
+  /\b(?:avl\.?\s*bal(?:ance)?|available\s+bal(?:ance)?|clear\s+bal(?:ance)?|closing\s+bal(?:ance)?|opening\s+bal(?:ance)?|curr(?:ent)?\s+bal(?:ance)?|total\s+bal(?:ance)?|ledger\s+bal(?:ance)?|effective\s+bal(?:ance)?|your\s+bal(?:ance)?|a\/c\s+bal(?:ance)?|acct?\.?\s+bal(?:ance)?|bal(?:ance)?\s*(?:is|:|=|-|of\s+(?:₹|rs\.?|inr))|bal\.?\s+(?:₹|rs\.?|inr))\b/i;
 
 const AMOUNT_PATTERNS = [
   /(?:₹|rs\.?|inr)\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)/gi,
@@ -90,7 +90,7 @@ const AMOUNT_PATTERNS = [
 ];
 
 const UTR_PATTERNS = [
-  /(?:upi\s*ref(?:\s*no\.?|\s*id)?|utr(?:\s*no\.?)?|rrn|ref(?:erence)?(?:\s*(?:no\.?|id))?|txn\s*id)\s*[:#-]?\s*([A-Za-z0-9]{8,24})/i,
+  /(?:upi\s*ref(?:erence)?(?:\s*(?:no\.?|id|number))?|utr(?:\s*(?:no\.?|id|number))?|rrn(?:\s*(?:no\.?|id))?|ref(?:erence)?(?:\s*(?:no\.?|id|number))?|txn\s*(?:id|no\.?)|transaction\s*(?:id|no\.?)|imps\s*ref(?:\s*no\.?)?|neft\s*ref(?:\s*no\.?)?)\s*[:#-]?\s*([A-Za-z0-9]{8,24})/i,
   /\bUPI\/(\d{9,16})\b/i,
 ];
 
@@ -263,8 +263,12 @@ export function parseNotificationPayload(
   const rawUtr = extractUtr(fullText);
   const utrRef = encodeStoredUtr(rawUtr);
 
+  const hasCompletedTxSignal =
+    STRONG_INCOME_PHRASES.some((phrase) => lowered.includes(phrase)) ||
+    STRONG_EXPENSE_PHRASES.some((phrase) => lowered.includes(phrase));
   for (const noise of IGNORE_ONLY_NOISE_PHRASES) {
-    if (lowered.includes(noise)) {
+    const isOtpNoise = noise.includes('otp') || noise.includes('password') || noise.includes('verification') || noise.includes('do not share');
+    if (lowered.includes(noise) && !(isOtpNoise && hasCompletedTxSignal)) {
       return {
         should_record: false as const,
         ignore_reason: `Ignored non-completed/noise alert (${noise})`,
@@ -341,16 +345,33 @@ export function parseNotificationPayload(
 
 export function redactSensitiveNotificationText(raw: string): string {
   return (raw || '')
-    .replace(/\b(otp|one[\s-]?time\s+password|verification\s+code|passcode|pin|cvv)\b([^0-9]{0,20})\d{4,8}\b/gi, '$1$2[redacted]')
+    // OTP / PIN / CVV codes in either order ("OTP is 123456", "123456 is your OTP")
+    .replace(/\b(otp|one[\s-]?time\s+password|verification\s+code|passcode|pin|cvv)\b([^0-9]{0,24})\d{4,8}\b/gi, '$1$2[redacted]')
     .replace(/\b\d{4,8}\b(?=\s*(?:is\s+your\s+)?(?:otp|verification\s+code|one[\s-]?time\s+password))/gi, '[redacted]')
+    // Full card numbers, then masked card/account tails ("card XX1234", "a/c ending 1234")
     .replace(/\b(?:\d{4}[\s-]?){3}(\d{4})\b/g, '****-****-****-$1')
-    .replace(/\b(a\/c|acct|account)\s*(?:no\.?|#|:)?\s*[Xx*]*(\d{4,16})/gi, (_, lbl, digits: string) => `${lbl} ****${digits.slice(-4)}`)
     .replace(
-      /\b(upi\s*ref(?:\s*no\.?|\s*id)?|utr(?:\s*no\.?)?|rrn|ref(?:erence)?(?:\s*(?:no\.?|id))?|txn\s*id)\s*([:#-]?)\s*([A-Za-z0-9]{8,24})/gi,
-      (_, lbl, sep, token: string) => `${lbl}${sep ? ` ${sep}` : ''} ****${token.slice(-4)}`,
+      /\b(a\/c|acct\.?|account|card)\s*(?:no\.?|number|#|:|ending(?:\s+in)?|ends\s+in)?\s*[Xx*•·-]*(\d{4,16})/gi,
+      (_, lbl: string, digits: string) => `${lbl} ****${digits.slice(-4)}`,
+    )
+    .replace(/\b[Xx*]{2,}(\d{4})\b/g, '****$1')
+    // UTR / reference numbers keep only the last 4 for reconciliation
+    .replace(
+      /\b(upi\s*ref(?:erence)?(?:\s*(?:no\.?|id|number))?|utr(?:\s*(?:no\.?|id|number))?|rrn(?:\s*(?:no\.?|id))?|ref(?:erence)?(?:\s*(?:no\.?|id|number))?|txn\s*(?:id|no\.?)|transaction\s*(?:id|no\.?)|imps\s*ref(?:\s*no\.?)?|neft\s*ref(?:\s*no\.?)?)\s*([:#-]?)\s*([A-Za-z0-9]{8,24})/gi,
+      (_, lbl: string, sep: string, token: string) => `${lbl}${sep ? ` ${sep}` : ''} ****${token.slice(-4)}`,
     )
     .replace(/\bUPI\/(\d{9,16})\b/gi, (_, digits: string) => `UPI/****${digits.slice(-4)}`)
-    .replace(/\b(?:avl\.?\s*bal(?:ance)?|available\s+bal(?:ance)?|clear\s+bal(?:ance)?|closing\s+bal(?:ance)?)\s*(?:is|:)?\s*(?:₹|rs\.?|inr)?\s*[0-9,]+(?:\.[0-9]{1,2})?/gi, 'Avl Bal [redacted]')
+    // Running balance in all common bank-SMS phrasings:
+    // "Avl Bal Rs.25,000", "Bal: INR 1,234.56", "Balance is Rs 500", "Your balance Rs.9,999",
+    // "Closing Bal- Rs.100", "A/c Bal Rs 42", "Ledger Balance: 1,00,000", "Bal Rs.25,000.00"
+    .replace(
+      /\b(?:avl\.?\s*bal(?:ance)?|available\s+bal(?:ance)?|clear\s+bal(?:ance)?|closing\s+bal(?:ance)?|opening\s+bal(?:ance)?|curr(?:ent)?\s+bal(?:ance)?|total\s+bal(?:ance)?|ledger\s+bal(?:ance)?|effective\s+bal(?:ance)?|your\s+bal(?:ance)?|a\/c\s+bal(?:ance)?|acct?\.?\s+bal(?:ance)?|bal(?:ance)?)\s*(?:is|:|=|-|of)?\s*(?:₹|rs\.?|inr)?\s*[0-9][0-9,]*(?:\.[0-9]{1,2})?(?:\s(?:cr|dr)\b)?/gi,
+      'Bal [redacted]',
+    )
+    // UPI VPAs / emails keep only a masked local part
+    .replace(/\b([A-Za-z0-9._-]{2})[A-Za-z0-9._-]*@([A-Za-z]{2,}[A-Za-z0-9]*)/g, '$1***@$2')
+    // Indian mobile numbers
+    .replace(/(?:\+91[\s-]?)?\b[6-9]\d{4}[\s-]?\d{5}\b/g, '******$&'.slice(0, 6) + '****')
     .slice(0, 600);
 }
 
@@ -375,14 +396,14 @@ function enrichExistingTransaction(
 
   if (existingCapture.tx_type === 'income') {
     const inc = db.incomes.find(
-      (i) => i.id === existingCapture.linked_tx_id && i.user_id === existingCapture.user_id,
+      (i) => String(i.id) === String(existingCapture.linked_tx_id) && i.user_id === existingCapture.user_id,
     );
     if (inc && (!inc.source || inc.source.startsWith('UPI via') || ['Other', 'Transfer', 'Gift'].includes(inc.source))) {
       inc.source = `UPI • ${newCp}`.slice(0, 95);
     }
   } else if (existingCapture.tx_type === 'expense') {
     const exp = db.expenses.find(
-      (e) => e.id === existingCapture.linked_tx_id && e.user_id === existingCapture.user_id,
+      (e) => String(e.id) === String(existingCapture.linked_tx_id) && e.user_id === existingCapture.user_id,
     );
     if (exp) {
       exp.description = `${newCp} (via ${appName}) [Auto]`.slice(0, 250);
@@ -401,10 +422,32 @@ export function processAndIngestNotification(
   options: { dryRun?: boolean } = {},
 ) {
   const dryRun = options.dryRun === true;
+  const wallNowMs = Date.now();
+  // Accept backfilled alerts up to 90 days old; clamp future timestamps to now.
   const safeEventMs =
-    Number.isFinite(nowMs) && Math.abs(Date.now() - nowMs) <= 24 * 60 * 60 * 1000
-      ? nowMs
-      : Date.now();
+    Number.isFinite(nowMs) && nowMs <= wallNowMs + 5 * 60 * 1000 && nowMs >= wallNowMs - 90 * 24 * 60 * 60 * 1000
+      ? Math.min(nowMs, wallNowMs)
+      : wallNowMs;
+  if (!dryRun) {
+    // Retention: ignored alerts 7 days, everything else 90 days, max 300 rows/user.
+    const ignoredCutoff = wallNowMs - 7 * 24 * 60 * 60 * 1000;
+    const cutoff = wallNowMs - 90 * 24 * 60 * 60 * 1000;
+    const mine = db.notifications
+      .filter((n) => n.user_id === userId)
+      .sort((a, b) => b.received_at.localeCompare(a.received_at) || String(b.id).localeCompare(String(a.id)));
+    const dropIds = new Set<string>();
+    mine.forEach((row, idx) => {
+      const recMs = new Date(row.received_at).getTime();
+      if (idx >= 300) dropIds.add(String(row.id));
+      else if (!Number.isNaN(recMs) && recMs < cutoff) dropIds.add(String(row.id));
+      else if (row.status === 'ignored' && !Number.isNaN(recMs) && recMs < ignoredCutoff) dropIds.add(String(row.id));
+    });
+    if (dropIds.size > 0) {
+      db.notifications = db.notifications.filter(
+        (n) => !(n.user_id === userId && dropIds.has(String(n.id))),
+      );
+    }
+  }
   const parsed = parseNotificationPayload(packageName, appName, title, rawText);
   const redactedRaw = redactSensitiveNotificationText(rawText);
   const redactedTitle = redactNotificationTitle(title);
@@ -412,7 +455,7 @@ export function processAndIngestNotification(
 
   const recentCandidates = db.notifications
     .filter((n) => n.user_id === userId)
-    .sort((a, b) => b.id - a.id)
+    .sort((a, b) => b.received_at.localeCompare(a.received_at) || String(b.id).localeCompare(String(a.id)))
     .slice(0, 40);
 
   // 1. Exact duplicate OS re-post guard within 10 minutes
@@ -594,7 +637,7 @@ export function processAndIngestNotification(
     };
   }
 
-  let createdTxId: number;
+  let createdTxId: number | string;
   let notifTitle: string;
   let notifBody: string;
   let txDescription: string;

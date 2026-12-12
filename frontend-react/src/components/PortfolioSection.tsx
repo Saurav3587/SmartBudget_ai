@@ -12,7 +12,7 @@ import {
   TrendingUp,
   X,
 } from 'lucide-react';
-import { authFetch } from '../services/authSession';
+import { authFetch, createIdempotencyKey, fetchAllPages } from '../services/authSession';
 
 export interface HoldingItem {
   id: number;
@@ -67,7 +67,12 @@ interface PortfolioSectionProps {
 }
 
 function normSymbol(raw: string): string {
-  return raw.trim().toUpperCase();
+  // Canonical form used for every lookup, dedupe and quote-map key.
+  return raw.trim().toUpperCase().replace(/\s+/g, '').replace(/[^A-Z0-9.^=_-]/g, '');
+}
+
+function isPlausibleSymbol(symbol: string): boolean {
+  return /^[A-Z0-9][A-Z0-9.^=_-]{0,24}$/.test(symbol);
 }
 
 function formatMoney(amount: number, currency = 'INR', hidden = false): string {
@@ -124,6 +129,17 @@ export const PortfolioSection: React.FC<PortfolioSectionProps> = ({
   const quoteAbortRef = useRef<AbortController | null>(null);
   const searchSeqRef = useRef(0);
   const quoteSeqRef = useRef(0);
+  const bulkQuoteGenRef = useRef(0);
+  const autoFetchedSymbolsRef = useRef<string>('');
+  const holdingIdemKeyRef = useRef<string | null>(null);
+  const watchlistIdemKeyRef = useRef<{ intent: string; key: string } | null>(null);
+  const [listsIncomplete, setListsIncomplete] = useState(false);
+  const [busyItemKey, setBusyItemKey] = useState<string | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  useEffect(() => {
+    const t = window.setInterval(() => setNowMs(Date.now()), 60_000);
+    return () => window.clearInterval(t);
+  }, []);
 
   // Add Holding drawer state
   const [showAddHolding, setShowAddHolding] = useState(false);
@@ -158,7 +174,8 @@ export const PortfolioSection: React.FC<PortfolioSectionProps> = ({
   const fetchQuoteForSymbol = useCallback(
     async (rawSymbol: string, setActive = false): Promise<MarketQuote | null> => {
       const symbol = normSymbol(rawSymbol);
-      if (!symbol) return null;
+      if (!symbol || !isPlausibleSymbol(symbol)) return null;
+      const bulkGen = bulkQuoteGenRef.current;
 
       let controller: AbortController | undefined;
       let seq = 0;
@@ -185,6 +202,7 @@ export const PortfolioSection: React.FC<PortfolioSectionProps> = ({
         }
         const quote = (await res.json()) as MarketQuote;
         if (setActive && seq !== quoteSeqRef.current) return null;
+        if (!setActive && bulkGen !== bulkQuoteGenRef.current) return null; // superseded refresh
 
         const canonicalKey = normSymbol(quote.symbol || symbol);
         const requestedKey = normSymbol(quote.requested_symbol || symbol);
@@ -211,25 +229,17 @@ export const PortfolioSection: React.FC<PortfolioSectionProps> = ({
     async (signal?: { cancelled: boolean }) => {
       setLoadError(null);
       try {
-        const [holdRes, wlRes] = await Promise.all([
-          authFetch('/api/holdings/'),
-          authFetch('/api/watchlist/'),
+        const [holdPage, wlPage] = await Promise.all([
+          fetchAllPages<HoldingItem>('/api/holdings/', 200),
+          fetchAllPages<WatchlistItem>('/api/watchlist/', 200),
         ]);
         if (signal?.cancelled) return;
-        let failed = false;
-        if (holdRes && holdRes.ok) {
-          const rows = (await holdRes.json()) as HoldingItem[];
-          setHoldings(Array.isArray(rows) ? rows : []);
-        } else if (holdRes) {
-          failed = true;
-        }
-        if (wlRes && wlRes.ok) {
-          const rows = (await wlRes.json()) as WatchlistItem[];
-          setWatchlist(Array.isArray(rows) ? rows : []);
-        } else if (wlRes) {
-          failed = true;
-        }
-        if (failed) {
+        if (holdPage.ok) setHoldings(holdPage.items);
+        if (wlPage.ok) setWatchlist(wlPage.items);
+        setListsIncomplete(
+          (holdPage.ok && !holdPage.complete) || (wlPage.ok && !wlPage.complete),
+        );
+        if (!holdPage.ok || !wlPage.ok) {
           setLoadError('Some portfolio data could not be loaded right now.');
         }
       } catch {
@@ -267,6 +277,7 @@ export const PortfolioSection: React.FC<PortfolioSectionProps> = ({
       return;
     }
     setRefreshingQuotes(true);
+    bulkQuoteGenRef.current += 1;
     try {
       const settled = await Promise.all(symbols.map((sym) => fetchQuoteForSymbol(sym, false)));
       const loadedCount = settled.filter(Boolean).length;
@@ -283,9 +294,26 @@ export const PortfolioSection: React.FC<PortfolioSectionProps> = ({
     }
   };
 
+  // Auto-fetch quotes when holdings/watchlist load (once per symbol set).
+  useEffect(() => {
+    if (loadingPortfolio) return;
+    const symbols = Array.from(
+      new Set([
+        ...holdings.map((h) => normSymbol(h.asset_symbol)),
+        ...watchlist.map((w) => normSymbol(w.asset_symbol || '')).filter(Boolean),
+      ]),
+    ).filter(isPlausibleSymbol);
+    const key = symbols.slice().sort().join(',');
+    if (!key || autoFetchedSymbolsRef.current === key) return;
+    autoFetchedSymbolsRef.current = key;
+    bulkQuoteGenRef.current += 1;
+    void Promise.all(symbols.map((sym) => fetchQuoteForSymbol(sym, false)));
+  }, [loadingPortfolio, holdings, watchlist, fetchQuoteForSymbol]);
+
   const handleMarketSearch = async (e: React.FormEvent) => {
     e.preventDefault();
-    const q = marketQuery.trim();
+    if (searchingMarket) return;
+    const q = marketQuery.trim().replace(/\s+/g, ' ');
     if (q.length < 2) {
       onShowToast('Enter at least 2 characters to search tickers');
       return;
@@ -329,6 +357,7 @@ export const PortfolioSection: React.FC<PortfolioSectionProps> = ({
 
   const handleAddHolding = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (savingHolding) return;
     const symbol = normSymbol(holdingSymbol);
     const name = holdingName.trim();
     const quantity = Number(holdingQty);
@@ -337,10 +366,16 @@ export const PortfolioSection: React.FC<PortfolioSectionProps> = ({
       onShowToast('Enter symbol, name, quantity > 0, and buy price > 0');
       return;
     }
+    if (!isPlausibleSymbol(symbol)) {
+      onShowToast('Enter a valid ticker symbol (e.g. RELIANCE.NS or AAPL)');
+      return;
+    }
     setSavingHolding(true);
+    if (!holdingIdemKeyRef.current) holdingIdemKeyRef.current = createIdempotencyKey();
     try {
       const res = await authFetch('/api/holdings/', {
         method: 'POST',
+        idempotencyKey: holdingIdemKeyRef.current,
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           asset_symbol: symbol,
@@ -358,7 +393,8 @@ export const PortfolioSection: React.FC<PortfolioSectionProps> = ({
         return;
       }
       const created = (await res.json()) as HoldingItem;
-      setHoldings((prev) => [created, ...prev]);
+      holdingIdemKeyRef.current = null; // next submit is a new intent
+      setHoldings((prev) => [created, ...prev.filter((h) => h.id !== created.id)]);
       setHoldingSymbol('');
       setHoldingName('');
       setHoldingCurrency('INR');
@@ -374,10 +410,13 @@ export const PortfolioSection: React.FC<PortfolioSectionProps> = ({
   };
 
   const handleSaveEditHolding = async (id: number) => {
+    if (busyItemKey) return;
+    setBusyItemKey(`edit:${id}`);
     const quantity = Number(editQty);
     const averageBuyPrice = Number(editPrice);
     if (!Number.isFinite(quantity) || quantity <= 0 || !Number.isFinite(averageBuyPrice) || averageBuyPrice <= 0) {
       onShowToast('Quantity and buy price must be greater than 0');
+      setBusyItemKey(null);
       return;
     }
     try {
@@ -398,10 +437,14 @@ export const PortfolioSection: React.FC<PortfolioSectionProps> = ({
       onShowToast(`Updated ${updated.asset_symbol}`);
     } catch {
       onShowToast('Unable to update holding');
+    } finally {
+      setBusyItemKey(null);
     }
   };
 
   const handleDeleteHolding = async (item: HoldingItem) => {
+    if (busyItemKey) return;
+    setBusyItemKey(`holding:${item.id}`);
     try {
       const res = await authFetch(`/api/holdings/${item.id}`, { method: 'DELETE' });
       if (!res || !res.ok) {
@@ -413,6 +456,8 @@ export const PortfolioSection: React.FC<PortfolioSectionProps> = ({
       onShowToast(`Removed ${item.asset_symbol}`);
     } catch {
       onShowToast('Unable to remove holding');
+    } finally {
+      setBusyItemKey(null);
     }
   };
 
@@ -421,15 +466,21 @@ export const PortfolioSection: React.FC<PortfolioSectionProps> = ({
     assetType: string,
     assetSymbol: string | null,
   ) => {
+    if (savingWatchlist) return;
     const cleanName = assetName.trim();
     if (!cleanName) {
       onShowToast('Asset name is required');
       return;
     }
     setSavingWatchlist(true);
+    const intent = `${cleanName.toLowerCase()}|${normSymbol(assetSymbol || '')}`;
+    if (watchlistIdemKeyRef.current?.intent !== intent) {
+      watchlistIdemKeyRef.current = { intent, key: createIdempotencyKey() };
+    }
     try {
       const res = await authFetch('/api/watchlist/', {
         method: 'POST',
+        idempotencyKey: watchlistIdemKeyRef.current.key,
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           asset_name: cleanName,
@@ -444,8 +495,9 @@ export const PortfolioSection: React.FC<PortfolioSectionProps> = ({
         return;
       }
       const data = (await res.json()) as { item?: WatchlistItem };
+      watchlistIdemKeyRef.current = null;
       if (data.item) {
-        setWatchlist((prev) => [data.item!, ...prev]);
+        setWatchlist((prev) => [data.item!, ...prev.filter((w) => w.id !== data.item!.id)]);
       } else {
         void refreshPortfolio();
       }
@@ -461,6 +513,8 @@ export const PortfolioSection: React.FC<PortfolioSectionProps> = ({
   };
 
   const handleDeleteWatchlist = async (item: WatchlistItem) => {
+    if (busyItemKey) return;
+    setBusyItemKey(`watchlist:${item.id}`);
     try {
       const res = await authFetch(`/api/watchlist/${item.id}`, { method: 'DELETE' });
       if (!res || !res.ok) {
@@ -472,6 +526,8 @@ export const PortfolioSection: React.FC<PortfolioSectionProps> = ({
       onShowToast(`Removed ${item.asset_name}`);
     } catch {
       onShowToast('Unable to remove watchlist item');
+    } finally {
+      setBusyItemKey(null);
     }
   };
 
@@ -550,17 +606,27 @@ export const PortfolioSection: React.FC<PortfolioSectionProps> = ({
             {lastQuotesUpdatedAt && (
               <span className="portfolio-updated-stamp">
                 Quotes updated{' '}
-                {new Date(lastQuotesUpdatedAt).toLocaleTimeString('en-IN', {
+                {new Date(lastQuotesUpdatedAt).toLocaleString('en-IN', {
+                  day: 'numeric',
+                  month: 'short',
                   hour: '2-digit',
                   minute: '2-digit',
-                })}
+                  timeZone: 'Asia/Kolkata',
+                })}{' '}
+                IST
+                {nowMs - new Date(lastQuotesUpdatedAt).getTime() > 15 * 60_000
+                  ? ' · may be stale, tap Refresh'
+                  : ''}
               </span>
             )}
           </div>
           <button
             type="button"
             className="portfolio-ghost-btn"
-            onClick={() => void handleRefreshAllQuotes()}
+            onClick={() => {
+              void refreshPortfolio();
+              void handleRefreshAllQuotes();
+            }}
             disabled={refreshingQuotes || !summary.hasRefreshableSymbol}
             title="Refresh live market quotes"
           >
@@ -568,6 +634,28 @@ export const PortfolioSection: React.FC<PortfolioSectionProps> = ({
             <span>{refreshingQuotes ? 'Updating...' : 'Refresh Quotes'}</span>
           </button>
         </div>
+
+        {(listsIncomplete || loadError) && (
+          <div className="inline-error-banner" role="alert">
+            {listsIncomplete
+              ? 'Portfolio list is incomplete — some holdings/watchlist items could not be loaded, so totals may be partial.'
+              : loadError}
+          </div>
+        )}
+        {summary.currencyEntries.some(
+          (e) => e.pricedHoldings > 0 && e.pricedHoldings < e.totalHoldings,
+        ) && (
+          <div className="analytics-scope-banner" role="status">
+            <span>
+              Partial pricing:{' '}
+              {summary.currencyEntries
+                .filter((e) => e.pricedHoldings < e.totalHoldings)
+                .map((e) => `${e.currency} ${e.pricedHoldings}/${e.totalHoldings} priced`)
+                .join(' · ')}
+              . Unpriced holdings are shown at cost basis.
+            </span>
+          </div>
+        )}
 
         <div className="portfolio-metrics-grid">
           <div className="portfolio-metric-box">
@@ -673,7 +761,12 @@ export const PortfolioSection: React.FC<PortfolioSectionProps> = ({
             <input
               type="text"
               value={marketQuery}
-              onChange={(e) => setMarketQuery(e.target.value)}
+              onChange={(e) => {
+                setMarketQuery(e.target.value);
+                setSearchResults([]);
+                searchSeqRef.current += 1;
+                searchAbortRef.current?.abort();
+              }}
               placeholder="Search RELIANCE, TCS, INFY, AAPL..."
             />
           </div>
@@ -723,7 +816,7 @@ export const PortfolioSection: React.FC<PortfolioSectionProps> = ({
 
             <div className="portfolio-quote-price-row">
               <strong className="portfolio-quote-price">
-                {formatMoney(activeQuote.price, activeQuote.currency, false)}
+                {formatMoney(activeQuote.price, activeQuote.currency, isBalanceHidden)}
               </strong>
               <span className={`portfolio-change-pill ${activeQuote.change >= 0 ? 'up' : 'down'}`}>
                 {activeQuote.change >= 0 ? <ArrowUpRight size={13} /> : <ArrowDownRight size={13} />}
@@ -734,8 +827,8 @@ export const PortfolioSection: React.FC<PortfolioSectionProps> = ({
             </div>
 
             <div className="portfolio-quote-range">
-              {activeQuote.low !== null && activeQuote.low !== undefined && <span>Day Low: {activeQuote.low}</span>}
-              {activeQuote.high !== null && activeQuote.high !== undefined && <span>Day High: {activeQuote.high}</span>}
+              {!isBalanceHidden && activeQuote.low !== null && activeQuote.low !== undefined && <span>Day Low: {activeQuote.low}</span>}
+              {!isBalanceHidden && activeQuote.high !== null && activeQuote.high !== undefined && <span>Day High: {activeQuote.high}</span>}
               {(activeQuote.market_time || activeQuote.fetched_at) && (
                 <span>
                   Market time{' '}
@@ -802,7 +895,7 @@ export const PortfolioSection: React.FC<PortfolioSectionProps> = ({
                   type="text"
                   placeholder="Symbol (e.g. RELIANCE.NS)"
                   value={holdingSymbol}
-                  onChange={(e) => setHoldingSymbol(e.target.value)}
+                  onChange={(e) => { setHoldingSymbol(e.target.value.toUpperCase()); holdingIdemKeyRef.current = null; }}
                   required
                 />
                 <select value={holdingType} onChange={(e) => setHoldingType(e.target.value)}>
@@ -951,7 +1044,7 @@ export const PortfolioSection: React.FC<PortfolioSectionProps> = ({
                         </span>
                       ) : quote && !quoteSameCurr ? (
                         <span className="portfolio-status-note">
-                          Quote: {formatMoney(quote.price, quote.currency, false)}
+                          Quote: {formatMoney(quote.price, quote.currency, isBalanceHidden)}
                         </span>
                       ) : (
                         <button
@@ -1058,7 +1151,7 @@ export const PortfolioSection: React.FC<PortfolioSectionProps> = ({
                   type="text"
                   placeholder="Symbol (optional, e.g. INFY.NS)"
                   value={wlSymbol}
-                  onChange={(e) => setWlSymbol(e.target.value)}
+                  onChange={(e) => setWlSymbol(e.target.value.toUpperCase())}
                 />
               </div>
               <button type="submit" className="portfolio-primary-btn portfolio-full-btn" disabled={savingWatchlist}>
@@ -1107,7 +1200,7 @@ export const PortfolioSection: React.FC<PortfolioSectionProps> = ({
                       {quote ? (
                         <>
                           <strong className="portfolio-item-val">
-                            {formatMoney(quote.price, quote.currency, false)}
+                            {formatMoney(quote.price, quote.currency, isBalanceHidden)}
                           </strong>
                           <span className={`portfolio-item-pnl ${quote.change >= 0 ? 'up' : 'down'}`}>
                             {quote.change_percent >= 0 ? '+' : ''}

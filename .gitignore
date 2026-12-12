@@ -52,3 +52,11 @@ frontend-react/android/build
 frontend-react/android/app/build
 frontend-react/android/app/release
 frontend-react/android/app/debug
+
+*.aab
+*.key
+local.properties
+google-services.json
+**/local.properties
+**/google-services.json
+coverage/
