@@ -1,9 +1,6 @@
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
-import './style.css';
-import './kuberix-theme.css';
 import App from './App.tsx';
-import { ErrorBoundary } from './components/ErrorBoundary.tsx';
 import { installApiBaseInterceptor } from './services/autoTrack';
 import { clearLegacyAuthStorage } from './services/authSession';
 
@@ -44,8 +41,6 @@ if (typeof window !== 'undefined' && 'serviceWorker' in navigator && window.loca
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
-    <ErrorBoundary>
-      <App />
-    </ErrorBoundary>
+    <App />
   </StrictMode>,
 );
