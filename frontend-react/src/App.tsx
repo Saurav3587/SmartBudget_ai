@@ -1544,9 +1544,13 @@ export function App() {
             onClick={() => setActiveTab('home')}
             aria-label="Go to Home"
           >
-            <span className="header-brand-mark">K</span>
+            <span className="header-brand-mark">
+              <img src="/kuberix-mark.png" alt="" draggable={false} />
+            </span>
             <div className="header-brand-text">
-              <strong>Kuberix</strong>
+              <strong>
+                kuber<b>ix</b>
+              </strong>
               <span>Hi, {firstNameOf(user.name)}</span>
             </div>
           </button>

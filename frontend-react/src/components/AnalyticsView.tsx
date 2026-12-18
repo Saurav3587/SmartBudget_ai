@@ -64,8 +64,8 @@ interface AnalyticsViewProps {
 }
 
 const CHART_PALETTE = [
-  '#a16207',
-  '#1f1b16',
+  '#ff6a3d',
+  '#1a1410',
   '#15803d',
   '#b91c1c',
   '#0f766e',
