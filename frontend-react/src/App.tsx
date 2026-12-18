@@ -142,9 +142,9 @@ export default function App() {
             {tab === 'profile' && <Profile user={user} setUser={setUser} toast={showToast} setBusy={setBusy} open={setSheet} setTab={setTab} signOut={async () => { try { await api('/api/auth/logout', { method: 'POST', body: '{}' }); } catch { /* ignore */ } clearAccessToken(); clearNativeAutoTrack().catch(() => {}); setUser(null); setWash((w) => w + 1); setView('auth'); }} />}
           </main>
           <nav className="nav">
-            {(['home', 'activity'] as Tab[]).map((t) => <button key={t} className={tab === t ? 'on' : ''} onClick={() => setTab(t)}>{t === 'home' ? 'Home' : 'Activity'}</button>)}
+            {(['home', 'activity'] as Tab[]).map((t) => <button key={t} className={tab === t ? 'on' : ''} onClick={() => setTab(t)}>{t === 'home' ? '⌂ Home' : '☰ Activity'}</button>)}
             <button className="plus" aria-label="Add entry" onClick={() => { setEditing(null); setSheet('add'); }}>+</button>
-            {(['analytics', 'profile'] as Tab[]).map((t) => <button key={t} className={tab === t ? 'on' : ''} onClick={() => setTab(t)}>{t === 'analytics' ? 'Analytics' : 'Profile'}</button>)}
+            {(['analytics', 'profile'] as Tab[]).map((t) => <button key={t} className={tab === t ? 'on' : ''} onClick={() => setTab(t)}>{t === 'analytics' ? '◔ Analytics' : '◉ Profile'}</button>)}
           </nav>
           {sheet && <Sheets sheet={sheet} close={() => { setSheet(null); setEditing(null); }} editing={editing} budgets={budgets} hidden={hidden} dash={dash} month={month} reload={() => loadAll()} toast={showToast} setBusy={setBusy} open={setSheet} setTab={setTab} user={user} />}
         </>
@@ -201,15 +201,15 @@ function AuthScreen({ onAuthed, setBusy }: { onAuthed: (d: AnyRec) => void; setB
   return (
     <main className="screen" key={mode} style={{ paddingBottom: 40 }}>
       {mode !== 'login' && <button className="iconBtn" onClick={() => switchMode('login')}>← Back</button>}
-      <div className="heroCard" style={{ marginTop: 18 }}>
+      <div className="heroCard authHero">
         <div className="row"><span className="small" style={{ color: '#FFE4D6' }}>Kuberix Balance</span><span>UPI</span></div>
-        <div style={{ fontSize: 36, fontWeight: 900, margin: '10px 0 2px' }}>₹48,250</div>
+        <div className="heroBalance">₹48,250</div><svg className="spark" viewBox="0 0 260 44" preserveAspectRatio="none"><path d="M2 36 C40 34 55 20 90 24 S150 8 185 14 S240 4 258 6" fill="none" stroke="rgba(255,255,255,.9)" strokeWidth="3" strokeLinecap="round"/></svg>
         <div style={{ fontSize: 12, opacity: .9 }}>•••• 4021 · Every rupee tracked</div>
-        <div className="chips" style={{ marginTop: 14 }}>{['+₹2,400 UPI Salary', '−₹349 Food', '+₹850 Cashback'].map((p) => <span key={p} className="chip" style={{ background: 'rgba(255,255,255,.22)', color: '#fff', border: 0 }}>{p}</span>)}</div>
+        <div className="chips" style={{ marginTop: 14 }}>{['+₹2,400 UPI Salary', '−₹349 Food delivery', '+₹850 Cashback'].map((p,i) => <span key={p} className="txPill" style={{animationDelay:`${i*2.6}s`}}>{p}</span>)}</div>
       </div>
-      <h1 style={{ fontSize: 32, lineHeight: 1.12, margin: '26px 0 6px' }}>Every rupee.<br /><span style={{ color: 'var(--primary)' }}>Fully tracked.</span></h1>
-      <p className="muted">{mode === 'login' ? 'Welcome back to your ledger.' : mode === 'register' ? 'One minute. Zero confusion.' : mode === 'forgot' ? 'We will send you a reset code.' : 'Enter the code and set a new password.'}</p>
-      <div className="card">
+      <h1 className="authHeadline">Every rupee.<br /><span>Fully tracked.</span></h1>
+      <div className="trustRow">{['Secure sign-in','No ads','30-second setup'].map(c=><span key={c} className="trustChip">{c}</span>)}</div><p className="muted authSub">{mode === 'login' ? 'Welcome back to your ledger.' : mode === 'register' ? 'One minute. Zero confusion.' : mode === 'forgot' ? 'We will send you a reset code.' : 'Enter the code and set a new password.'}</p>
+      <div className="authSheet">
         {mode === 'register' && <><label>Your name</label><input value={f.name} onChange={(e) => set('name', e.target.value)} placeholder="Saurav Kumar" autoComplete="name" />
           <label>Email</label><input value={f.email} onChange={(e) => set('email', e.target.value)} placeholder="you@example.com" autoComplete="email" />
           <label>Mobile number</label><input value={f.phone} onChange={(e) => set('phone', e.target.value)} placeholder="+91 98765 43210" inputMode="tel" autoComplete="tel" /></>}
@@ -226,7 +226,6 @@ function AuthScreen({ onAuthed, setBusy }: { onAuthed: (d: AnyRec) => void; setB
         {mode === 'login' && <div className="row" style={{ marginTop: 16 }}><button className="iconBtn" onClick={() => switchMode('forgot')}>Forgot password?</button><span className="muted">New here? <b style={{ color: 'var(--primary)', cursor: 'pointer' }} onClick={() => switchMode('register')}>Create account</b></span></div>}
         {mode === 'register' && <p className="muted" style={{ textAlign: 'center', marginTop: 16 }}>Already have an account? <b style={{ color: 'var(--primary)', cursor: 'pointer' }} onClick={() => switchMode('login')}>Sign in</b></p>}
       </div>
-      <div className="chips" style={{ marginTop: 16, justifyContent: 'center' }}>{['Secure sign-in', 'No ads', '30-second setup'].map((c) => <span key={c} className="chip">{c}</span>)}</div>
     </main>
   );
 }
@@ -248,9 +247,9 @@ function Home(p: any) {
     <div className="row"><div className="row" style={{ justifyContent: 'flex-start' }}><Logo size={38} /><div><b>kuber<span style={{ color: 'var(--primary)' }}>ix</span></b><div className="muted">Hi, {firstNameOf(p.user.name)}</div></div></div>
       <div className="row"><button className="iconBtn" onClick={p.toggleHidden} aria-label="Toggle balances">{p.hidden ? 'Show' : 'Hide'}</button><button className="iconBtn" onClick={p.refresh}>Refresh</button></div></div>
     <div className="row" style={{ marginTop: 18 }}><MonthPicker month={p.month} setMonth={p.setMonth} /><button className="iconBtn" onClick={() => p.open('tools')}>More tools</button></div>
-    <div className="heroCard" style={{ marginTop: 16, transform: 'none' }}>
+    <div className="heroCard homeHero">
       <div className="small" style={{ color: '#FFE4D6' }}>{p.month === 'all' ? 'All Time' : formatMonthLabel(p.month)} · Net Balance</div>
-      <div style={{ fontSize: 38, fontWeight: 900, margin: '8px 0' }}>{money(p.dash.balance, p.hidden)}</div>
+      <div className="heroBalance">{money(p.dash.balance, p.hidden)}</div>
       <div className="row" style={{ fontSize: 12, fontWeight: 800 }}><span>Income {money(p.dash.total_income, p.hidden)}</span><span>Expenses {money(p.dash.total_expenses, p.hidden)}</span><span>Saved {money(p.dash.savings, p.hidden)}</span></div>
     </div>
     <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4,1fr)', gap: 9, marginTop: 14, textAlign: 'center' }}>
