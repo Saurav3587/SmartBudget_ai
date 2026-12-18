@@ -1,5 +1,5 @@
 // Kuberix Service Worker
-const CACHE_NAME = 'kuberix-cache-v9';
+const CACHE_NAME = 'kuberix-cache-v10';
 const ASSETS_TO_CACHE = [
   '/',
   '/manifest.json',
@@ -8,6 +8,7 @@ const ASSETS_TO_CACHE = [
   '/icon-192.png',
   '/icon-512.png',
   '/kuberix-mark.png',
+  '/kuberix-app.js',
 ];
 
 self.addEventListener('install', (event) => {
