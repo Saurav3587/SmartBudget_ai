@@ -12,9 +12,6 @@ import {
   Mail,
   Phone,
   ShieldCheck,
-  Sparkles,
-  TrendingDown,
-  TrendingUp,
   UserRound,
 } from 'lucide-react';
 import {
@@ -44,25 +41,17 @@ interface AuthScreenProps {
 type AuthView = 'login' | 'register' | 'forgot';
 
 const CONFETTI: Array<{ tx: string; ty: string; r: string; c: string; d: string; round?: boolean }> = [
-  { tx: '-78px', ty: '-70px', r: '150deg', c: '#22C55E', d: '.58s' },
-  { tx: '74px', ty: '-76px', r: '210deg', c: '#FF6A3D', d: '.62s', round: true },
-  { tx: '-92px', ty: '8px', r: '-120deg', c: '#FFB25E', d: '.60s' },
-  { tx: '90px', ty: '14px', r: '180deg', c: '#16A34A', d: '.66s' },
-  { tx: '-54px', ty: '-92px', r: '90deg', c: '#4ADE80', d: '.64s', round: true },
-  { tx: '52px', ty: '-94px', r: '-160deg', c: '#FFB25E', d: '.58s' },
-  { tx: '-84px', ty: '52px', r: '240deg', c: '#22C55E', d: '.68s' },
-  { tx: '82px', ty: '56px', r: '-90deg', c: '#FF6A3D', d: '.70s', round: true },
-  { tx: '-28px', ty: '-104px', r: '130deg', c: '#16A34A', d: '.66s' },
-  { tx: '30px', ty: '88px', r: '200deg', c: '#4ADE80', d: '.72s' },
+  { tx: '-82px', ty: '-72px', r: '150deg', c: '#1A1310', d: '.58s' },
+  { tx: '76px', ty: '-78px', r: '210deg', c: '#FFF9F1', d: '.62s', round: true },
+  { tx: '-96px', ty: '8px', r: '-120deg', c: '#FFD166', d: '.60s' },
+  { tx: '94px', ty: '14px', r: '180deg', c: '#0C9267', d: '.66s' },
+  { tx: '-56px', ty: '-94px', r: '90deg', c: '#FFE4D6', d: '.64s', round: true },
+  { tx: '54px', ty: '-96px', r: '-160deg', c: '#1A1310', d: '.58s' },
+  { tx: '-88px', ty: '54px', r: '240deg', c: '#FFF9F1', d: '.68s' },
+  { tx: '86px', ty: '58px', r: '-90deg', c: '#FFD166', d: '.70s', round: true },
+  { tx: '-28px', ty: '-106px', r: '130deg', c: '#1A1310', d: '.66s' },
+  { tx: '32px', ty: '90px', r: '200deg', c: '#0C9267', d: '.72s' },
 ];
-
-const BG_DOTS = Array.from({ length: 10 }, (_, i) => ({
-  left: `${6 + ((i * 41) % 88)}%`,
-  top: `${8 + ((i * 53) % 84)}%`,
-  size: 4 + (i % 3) * 3,
-  delay: `${(i * 0.7).toFixed(1)}s`,
-  dur: `${7 + (i % 4) * 1.5}s`,
-}));
 
 interface FieldShellProps {
   id: string;
@@ -424,125 +413,118 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
 
   const [resetDone, setResetDone] = useState('');
 
-  const heroTitle =
-    view === 'login' ? (
-      <>
-        Welcome <em>back.</em>
-      </>
-    ) : view === 'register' ? (
-      <>
-        Start your <em>money story.</em>
-      </>
-    ) : forgotStep === 'verify' ? (
-      <>
-        Check your <em>inbox.</em>
-      </>
-    ) : (
-      <>
-        Forgot your <em>password?</em>
-      </>
-    );
+  const isRegister = view === 'register';
+  const heroFirst =
+    view === 'login'
+      ? 'Welcome'
+      : view === 'register'
+        ? 'Open your'
+        : forgotStep === 'verify'
+          ? 'Check your'
+          : 'Find your';
+  const heroSecond =
+    view === 'login'
+      ? 'back.'
+      : view === 'register'
+        ? 'ledger.'
+        : forgotStep === 'verify'
+          ? 'inbox.'
+          : 'way back.';
 
   const heroLede =
     view === 'login'
-      ? 'Sign in to pick up your ledger exactly where you left it.'
+      ? 'Your ledger, budgets, and advisor are right where you left them.'
       : view === 'register'
-        ? 'One calm place for spending, budgets, and AI guidance that actually knows your numbers.'
+        ? 'One calm place for every rupee you earn, spend, and save.'
         : forgotStep === 'verify'
-          ? `We sent a 6-digit code to ${forgotMaskedEmail}. Enter it below with a new password.`
-          : 'Tell us where to send a 6-digit reset code.';
+          ? `We sent a six-digit code to ${forgotMaskedEmail}. Add it below with your new password.`
+          : "Enter your email or phone and we'll send a six-digit code.";
 
   return (
-    <div className="auth">
-      <div className="auth__bg" aria-hidden="true">
-        <span className="auth__bg-ring auth__bg-ring--a" />
-        <span className="auth__bg-ring auth__bg-ring--b" />
-        {BG_DOTS.map((dot, idx) => (
-          <span
-            key={idx}
-            className="auth__dot"
-            style={{
-              left: dot.left,
-              top: dot.top,
-              width: dot.size,
-              height: dot.size,
-              animationDelay: dot.delay,
-              animationDuration: dot.dur,
-            }}
-          />
-        ))}
+    <div className={`auth${isRegister ? ' auth--register' : ''}`}>
+      <div className="auth__canvas" aria-hidden="true">
+        <span className="auth__rosette" />
+        <span className="auth__arc auth__arc--a" />
+        <span className="auth__arc auth__arc--b" />
       </div>
 
-      <div className="auth__main">
+      <div className="auth__stage">
         <header className="auth__top">
           <div className="auth__brand">
             <span className="auth__mark">
               <img src="/kuberix-mark.png" alt="" />
             </span>
-            <span className="wordmark">
-              Kuber<b>ix</b>
-            </span>
+            <span className="auth__word">Kuberix</span>
           </div>
-          <button type="button" className="auth__mini" onClick={onOpenTerms}>
+          <button type="button" className="auth__terms" onClick={onOpenTerms}>
             <ShieldCheck size={14} />
             <span>Terms</span>
           </button>
         </header>
 
         <div className="auth__hero" key={`${view}-${forgotStep}`}>
-          <div className="auth-art" aria-hidden="true">
-            <span className="auth-art__glow" />
-            <span className="auth-art__ring auth-art__ring--a" />
-            <span className="auth-art__ring auth-art__ring--b" />
-            <span className="auth-art__orbit-dot" />
-            <div className="auth-art__core">
-              <img src="/kuberix-mark.png" alt="" />
-            </div>
-            <div className="auth-float auth-float--out">
-              <span className="auth-float__dot">
-                <TrendingDown size={13} strokeWidth={2.6} />
+          <h1 className="display auth__title">
+            <span className="auth__line">
+              <span className="auth__line-in">{heroFirst}</span>
+            </span>
+            <span className="auth__line">
+              <span className="auth__line-in">
+                {heroSecond}
+                <span className="auth__coin" aria-hidden="true">
+                  <img src="/kuberix-mark.png" alt="" />
+                </span>
               </span>
-              <span>
-                −₹320
-                <br />
-                <small>Food · lunch</small>
-              </span>
-            </div>
-            <div className="auth-float auth-float--in">
-              <span className="auth-float__dot">
-                <TrendingUp size={13} strokeWidth={2.6} />
-              </span>
-              <span>
-                +₹12,000
-                <br />
-                <small>Freelance</small>
-              </span>
-            </div>
-            <div className="auth-float auth-float--spark">
-              <Sparkles size={13} />
-              <span>AI signal</span>
-            </div>
-          </div>
-          <h1 className="display auth__title">{heroTitle}</h1>
+            </span>
+          </h1>
           <p className="auth__lede">{heroLede}</p>
         </div>
+      </div>
 
-        <section className="auth__panel" aria-live="polite">
+      <section className="auth-sheet" aria-live="polite">
+        <div className="auth-sheet__inner">
+          {(view === 'login' || view === 'register') && (
+            <div className="auth-tabs" role="group" aria-label="Choose sign in or create account">
+              <button
+                type="button"
+                className={`auth-tab${view === 'login' ? ' is-active' : ''}`}
+                aria-pressed={view === 'login'}
+                onClick={() => switchView('login')}
+              >
+                Sign in
+              </button>
+              <button
+                type="button"
+                className={`auth-tab${view === 'register' ? ' is-active' : ''}`}
+                aria-pressed={view === 'register'}
+                onClick={() => switchView('register')}
+              >
+                Create account
+              </button>
+            </div>
+          )}
+
+          {view === 'forgot' && (
+            <button type="button" className="auth-back" onClick={() => switchView('login')}>
+              <ArrowLeft size={15} />
+              Back to sign in
+            </button>
+          )}
+
           {resetDone && view === 'login' && (
-            <div className="form-info" role="status" style={{ marginBottom: 13 }}>
+            <div className="form-info" role="status" style={{ marginBottom: 16 }}>
               <ShieldCheck size={15} />
               <span>{resetDone}</span>
             </div>
           )}
           {error && (
-            <div className="form-error" role="alert" style={{ marginBottom: 13 }}>
+            <div className="form-error" role="alert" style={{ marginBottom: 16 }}>
               <CircleAlert size={15} />
               <span>{error}</span>
             </div>
           )}
 
           {view === 'login' && (
-            <form className="form-stack" onSubmit={safeNext(handleLogin)} noValidate>
+            <form className="auth-form form-stack" onSubmit={safeNext(handleLogin)} noValidate>
               <FieldShell
                 id="auth-identifier"
                 label="Email or phone"
@@ -609,31 +591,21 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                 <span>Keep me signed in on this device</span>
               </label>
 
-              <button type="submit" className="btn btn--brand btn--block" disabled={loading}>
-                {loading ? (
-                  <>
-                    <span className="btn__spinner" aria-hidden="true" />
-                    Signing in…
-                  </>
-                ) : (
-                  <>
-                    Sign in
-                    <ArrowRight size={17} strokeWidth={2.6} />
-                  </>
-                )}
+              <button type="submit" className="auth-submit" disabled={loading}>
+                <span>{loading ? 'Signing in…' : 'Sign in'}</span>
+                <span className="auth-submit__go" aria-hidden="true">
+                  {loading ? (
+                    <span className="auth-submit__spinner" />
+                  ) : (
+                    <ArrowRight size={19} strokeWidth={2.7} />
+                  )}
+                </span>
               </button>
-
-              <p className="auth__switchnote">
-                New to Kuberix?{' '}
-                <button type="button" className="link-btn" onClick={() => switchView('register')}>
-                  Create an account
-                </button>
-              </p>
             </form>
           )}
 
           {view === 'register' && (
-            <form className="form-stack" onSubmit={safeNext(handleRegister)} noValidate>
+            <form className="auth-form form-stack" onSubmit={safeNext(handleRegister)} noValidate>
               <FieldShell id="reg-name" label="Full name" icon={<UserRound size={17} />}>
                 <input
                   id="reg-name"
@@ -759,31 +731,21 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                 </button>
               </div>
 
-              <button type="submit" className="btn btn--brand btn--block" disabled={loading}>
-                {loading ? (
-                  <>
-                    <span className="btn__spinner" aria-hidden="true" />
-                    Creating account…
-                  </>
-                ) : (
-                  <>
-                    Create my account
-                    <ArrowRight size={17} strokeWidth={2.6} />
-                  </>
-                )}
+              <button type="submit" className="auth-submit" disabled={loading}>
+                <span>{loading ? 'Creating account…' : 'Create my account'}</span>
+                <span className="auth-submit__go" aria-hidden="true">
+                  {loading ? (
+                    <span className="auth-submit__spinner" />
+                  ) : (
+                    <ArrowRight size={19} strokeWidth={2.7} />
+                  )}
+                </span>
               </button>
-
-              <p className="auth__switchnote">
-                Already have an account?{' '}
-                <button type="button" className="link-btn" onClick={() => switchView('login')}>
-                  Sign in
-                </button>
-              </p>
             </form>
           )}
 
           {view === 'forgot' && forgotStep === 'request' && (
-            <form className="form-stack" onSubmit={safeNext(handleForgotSendOtp)} noValidate>
+            <form className="auth-form form-stack" onSubmit={safeNext(handleForgotSendOtp)} noValidate>
               <FieldShell id="forgot-id" label="Email or phone" icon={<Mail size={17} />}>
                 <input
                   id="forgot-id"
@@ -797,30 +759,21 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                   required
                 />
               </FieldShell>
-              <button type="submit" className="btn btn--brand btn--block" disabled={loading}>
-                {loading ? (
-                  <>
-                    <span className="btn__spinner" aria-hidden="true" />
-                    Sending code…
-                  </>
-                ) : (
-                  <>
-                    Send reset code
-                    <ArrowRight size={17} strokeWidth={2.6} />
-                  </>
-                )}
+              <button type="submit" className="auth-submit" disabled={loading}>
+                <span>{loading ? 'Sending code…' : 'Send reset code'}</span>
+                <span className="auth-submit__go" aria-hidden="true">
+                  {loading ? (
+                    <span className="auth-submit__spinner" />
+                  ) : (
+                    <ArrowRight size={19} strokeWidth={2.7} />
+                  )}
+                </span>
               </button>
-              <div className="auth__back-row">
-                <button type="button" className="auth__back-btn" onClick={() => switchView('login')}>
-                  <ArrowLeft size={15} />
-                  Back to sign in
-                </button>
-              </div>
             </form>
           )}
 
           {view === 'forgot' && forgotStep === 'verify' && (
-            <form className="form-stack" onSubmit={safeNext(handleResetPassword)} noValidate>
+            <form className="auth-form form-stack" onSubmit={safeNext(handleResetPassword)} noValidate>
               <FieldShell
                 id="forgot-otp"
                 label="6-digit code"
@@ -889,36 +842,35 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                 </span>
               </FieldShell>
 
-              <button type="submit" className="btn btn--brand btn--block" disabled={loading}>
-                {loading ? (
-                  <>
-                    <span className="btn__spinner" aria-hidden="true" />
-                    Updating password…
-                  </>
-                ) : (
-                  <>
-                    Update password
-                    <ArrowRight size={17} strokeWidth={2.6} />
-                  </>
-                )}
+              <button type="submit" className="auth-submit" disabled={loading}>
+                <span>{loading ? 'Updating password…' : 'Update password'}</span>
+                <span className="auth-submit__go" aria-hidden="true">
+                  {loading ? (
+                    <span className="auth-submit__spinner" />
+                  ) : (
+                    <ArrowRight size={19} strokeWidth={2.7} />
+                  )}
+                </span>
               </button>
 
               <div className="auth__meta-row">
                 <button
                   type="button"
-                  className="auth__back-btn"
+                  className="auth-back auth-back--inline"
                   onClick={() => setForgotStep('request')}
                 >
                   <ArrowLeft size={15} />
-                  Change email or phone
-                </button>
-                <button type="button" className="link-btn" onClick={() => switchView('login')}>
-                  Back to sign in
+                  Use a different email or phone
                 </button>
               </div>
             </form>
           )}
-        </section>
+
+          <footer className="auth__foot">
+            <ShieldCheck size={14} />
+            <span>Private by design. Your ledger stays yours.</span>
+          </footer>
+        </div>
 
         {showServerBox && (
           <form className="auth__server" onSubmit={onSaveServerUrl}>
@@ -949,19 +901,12 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
             )}
           </form>
         )}
-
-        <footer className="auth__foot">
-          <ShieldCheck size={14} />
-          <span>Private by design</span>
-          <span aria-hidden="true">·</span>
-          <span>Your ledger stays yours</span>
-        </footer>
-      </div>
+      </section>
 
       {success && (
         <div className="auth-success" role="status" aria-live="polite">
           <div className="auth-success__inner">
-            <div className="auth-success__badge" aria-hidden="true">
+            <div className="auth-success__seal" aria-hidden="true">
               {CONFETTI.map((piece, idx) => (
                 <span
                   key={idx}
@@ -977,54 +922,35 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                   }
                 />
               ))}
-              <div className="auth-success__disc">
-                <svg viewBox="0 0 48 48" fill="none" aria-hidden="true">
+              <span className="auth-success__disc">
+                <img src="/kuberix-mark.png" alt="" />
+              </span>
+              <span className="auth-success__stamp">
+                <svg viewBox="0 0 48 48" fill="none">
                   <path
                     className="auth-success__check"
                     d="M13 25.5 20.5 33 35 17"
-                    stroke="#fff"
-                    strokeWidth="4.6"
+                    stroke="currentColor"
+                    strokeWidth="5"
                     strokeLinecap="round"
                     strokeLinejoin="round"
                   />
                 </svg>
-              </div>
+              </span>
             </div>
             <h2 className="display auth-success__title">
-              {success.isNew ? (
-                <>
-                  Welcome to <em>Kuberix</em>, {success.firstName}.
-                </>
-              ) : (
-                <>
-                  Welcome back, <em>{success.firstName}.</em>
-                </>
-              )}
+              {success.isNew ? `Welcome to Kuberix, ${success.firstName}.` : `Welcome back, ${success.firstName}.`}
             </h2>
             <p className="auth-success__text">
               {success.isNew
                 ? 'Your ledger is ready. Add your first income or expense, or ask the AI advisor anything.'
                 : "Your ledger is unlocked. Let's see where your money is going this month."}
             </p>
-            <div className="auth-success__stats">
-              {[
-                { label: 'Ledger', value: 'Synced' },
-                { label: 'AI advisor', value: 'Included' },
-                { label: 'Privacy', value: 'Yours' },
-              ].map((stat, idx) => (
-                <div
-                  key={stat.label}
-                  className="auth-success__stat"
-                  style={{ '--i': idx } as React.CSSProperties}
-                >
-                  <span>{stat.label}</span>
-                  <strong>{stat.value}</strong>
-                </div>
-              ))}
-            </div>
-            <button type="button" className="btn btn--ink" onClick={enterApp}>
-              {success.isNew ? 'Open my ledger' : 'Enter Kuberix'}
-              <ArrowRight size={17} strokeWidth={2.6} />
+            <button type="button" className="auth-submit auth-success__cta" onClick={enterApp}>
+              <span>{success.isNew ? 'Open my ledger' : 'Enter Kuberix'}</span>
+              <span className="auth-submit__go" aria-hidden="true">
+                <ArrowRight size={19} strokeWidth={2.7} />
+              </span>
             </button>
           </div>
         </div>
