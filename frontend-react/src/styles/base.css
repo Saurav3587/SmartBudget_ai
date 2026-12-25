@@ -398,10 +398,13 @@ input[type='number'] {
 }
 
 @keyframes kb-wave-up {
-  from {
+  0% {
+    transform: translateY(101%);
+  }
+  45% {
     transform: translateY(0);
   }
-  to {
+  100% {
     transform: translateY(-102%);
   }
 }
@@ -552,6 +555,10 @@ input[type='number'] {
 }
 
 .splash__skip {
+  border: 0;
+  background: none;
+  cursor: pointer;
+  font-family: inherit;
   position: absolute;
   bottom: calc(34px + var(--safe-b));
   left: 50%;
@@ -571,7 +578,7 @@ input[type='number'] {
   z-index: 2;
   background:
     radial-gradient(80% 60% at 50% 42%, #ff9a5c 0%, var(--orange) 44%, var(--orange-deep) 100%);
-  transform: translateY(0);
+  transform: translateY(101%);
   pointer-events: none;
   display: grid;
   place-items: center;
@@ -593,7 +600,7 @@ input[type='number'] {
 }
 
 .splash.is-leaving .splash__curtain::after {
-  animation: kb-pop 0.26s var(--ease-spring) forwards;
+  animation: kb-pop 0.26s var(--ease-spring) 0.22s forwards;
 }
 
 .splash.is-leaving .splash__stage,

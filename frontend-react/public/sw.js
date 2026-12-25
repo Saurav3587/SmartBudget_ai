@@ -1,5 +1,5 @@
 // Kuberix Service Worker
-const CACHE_NAME = 'kuberix-cache-v8';
+const CACHE_NAME = 'kuberix-cache-v11';
 const ASSETS_TO_CACHE = [
   '/',
   '/manifest.json',

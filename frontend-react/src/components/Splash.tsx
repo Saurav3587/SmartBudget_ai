@@ -72,7 +72,9 @@ export const Splash: React.FC<SplashProps> = ({ onDone }) => {
         </div>
         <p className="splash__tag">SmartBudget AI</p>
       </div>
-      <span className="splash__skip">Tap to continue</span>
+      <button type="button" className="splash__skip" onClick={() => setLeaving(true)}>
+        Tap to continue
+      </button>
       <div className="splash__curtain" aria-hidden="true" />
     </div>
   );
