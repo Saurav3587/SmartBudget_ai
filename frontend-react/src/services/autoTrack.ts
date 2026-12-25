@@ -40,13 +40,13 @@ const KuberixAutoTrack = registerPlugin<KuberixAutoTrackPluginInterface>('Kuberi
 const STORAGE_SERVER_URL = 'kuberix_server_url';
 const STORAGE_AUTOTRACK_ENABLED = 'kuberix_autotrack_enabled';
 const ENV_API_BASE_URL = (import.meta.env.VITE_API_BASE_URL || '').trim().replace(/\/+$/, '');
-const DEFAULT_ANDROID_SERVER_URL = 'https://smartbudget-ai-c8sf.onrender.com';
+const DEFAULT_ANDROID_SERVER_URL = 'https://smartbudgetai-murex.vercel.app';
 const IS_DEV_BUILD = Boolean((import.meta as { env?: { DEV?: boolean } }).env?.DEV);
 
 // Trusted production origins allowed for custom Android server URL configuration.
 // Matches AutoTrackPrefs.isTrustedApiBaseUrl on Android native.
 const TRUSTED_HTTPS_EXACT_HOSTS = new Set<string>([
-  'smartbudget-ai-c8sf.onrender.com',
+  'smartbudgetai-murex.vercel.app',
 ]);
 const TRUSTED_HTTPS_HOST_SUFFIXES: string[] = []; // kuberix.app removed until domain ownership is confirmed
 

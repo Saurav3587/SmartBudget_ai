@@ -719,7 +719,7 @@ export const AutoTrackModal: React.FC<AutoTrackModalProps> = ({
                       type="url"
                       value={serverUrlInput}
                       onChange={(e) => setServerUrlInput(e.target.value)}
-                      placeholder="https://smartbudget-ai-c8sf.onrender.com"
+                      placeholder="https://smartbudgetai-murex.vercel.app"
                       autoCapitalize="none"
                       spellCheck={false}
                     />

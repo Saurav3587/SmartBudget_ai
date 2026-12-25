@@ -38,7 +38,7 @@ public final class AutoTrackPrefs {
     private static final String KEY_TOKEN = "jwt_token";
     private static final String KEY_TOKEN_EXPIRES_AT = "token_expires_at_ms";
     private static final String KEY_API_BASE = "api_base_url";
-    private static final String DEFAULT_TRUSTED_HOST = "smartbudget-ai-c8sf.onrender.com";
+    private static final String DEFAULT_TRUSTED_HOST = "smartbudgetai-murex.vercel.app";
     private static final String KEYSTORE_ALIAS = "kuberix_autotrack_token_key";
     private static final String ENC_PREFIX = "enc:v1:";
     private static final int GCM_TAG_BITS = 128;

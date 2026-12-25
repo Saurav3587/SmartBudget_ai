@@ -881,7 +881,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                 type="url"
                 value={serverUrl}
                 onChange={(e) => setServerUrl(e.target.value)}
-                placeholder="https://smartbudget-ai-c8sf.onrender.com"
+                placeholder="https://smartbudgetai-murex.vercel.app"
                 autoCapitalize="none"
                 spellCheck={false}
               />

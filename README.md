@@ -2,7 +2,7 @@
 
 **Kuberix** is a full-stack personal finance, automated UPI ledger, receipt scanner, and wealth management platform built with **React 19 + TypeScript + Chart.js**, a **Node.js + Express (TypeScript)** server, **TiDB Cloud Serverless (MySQL)** persistence, **Google Gemini** AI integration, **Brevo** transactional OTP email delivery, and a native **Capacitor 8 Android app** (APK built locally / via Releases, not committed).
 
-- **Deploy:** Vercel (`vercel.json` + Build Output API v3 via `npm run build:vercel`)
+- **Live Web App:** https://smartbudgetai-murex.vercel.app/ (Vercel)
 - **Android Build:** build locally (below) or download from GitHub Releases when published — APKs are gitignored, not committed.
 
 ---
@@ -87,7 +87,7 @@ Note: Vercel Hobby has a `4.5 MB` request body limit, so statement uploads are c
 ### Build Android APK (not committed)
 ```bash
 cd frontend-react
-VITE_API_BASE_URL=https://<your-project>.vercel.app npm run build
+VITE_API_BASE_URL=https://smartbudgetai-murex.vercel.app npm run build
 npx cap sync android
 cd android && ./gradlew assembleRelease  # sign with your release keystore; never commit it
 ```
