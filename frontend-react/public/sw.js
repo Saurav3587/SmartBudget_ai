@@ -1,5 +1,5 @@
 // Kuberix Service Worker
-const CACHE_NAME = 'kuberix-cache-v7';
+const CACHE_NAME = 'kuberix-cache-v8';
 const ASSETS_TO_CACHE = [
   '/',
   '/manifest.json',
@@ -8,6 +8,8 @@ const ASSETS_TO_CACHE = [
   '/icon-192.png',
   '/icon-512.png',
   '/kuberix-mark.png',
+  '/fonts/bricolage-grotesque-latin.woff2',
+  '/fonts/manrope-latin.woff2',
 ];
 
 self.addEventListener('install', (event) => {
@@ -78,7 +80,10 @@ self.addEventListener('fetch', (event) => {
         .then((networkResponse) => {
           if (
             networkResponse.ok &&
-            (isHashedAsset || url.pathname.endsWith('.png') || url.pathname.endsWith('.svg'))
+            (isHashedAsset ||
+              url.pathname.endsWith('.png') ||
+              url.pathname.endsWith('.svg') ||
+              url.pathname.endsWith('.woff2'))
           ) {
             const copy = networkResponse.clone();
             void caches.open(CACHE_NAME).then((cache) => cache.put(event.request, copy));

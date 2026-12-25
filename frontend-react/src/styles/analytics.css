@@ -1,0 +1,444 @@
+/* ==========================================================================
+   Analytics: stat tiles, month-over-month compare, AI signals, category
+   doughnut and 6-month cashflow bars.
+   ========================================================================== */
+
+.analytics-screen {
+  padding-top: 2px;
+}
+
+.analytics-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 10px;
+  margin-bottom: 8px;
+}
+
+.analytics-mask-note {
+  display: inline-flex;
+  align-items: center;
+  padding: 5px 10px;
+  border-radius: var(--r-pill);
+  background: #fff0e4;
+  border: 1px solid rgba(255, 178, 94, 0.42);
+  font-size: 0.64rem;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--orange-deep);
+}
+
+.analytics-mask-hint {
+  margin: 0 2px 12px;
+}
+
+/* --------------------------------------------------------------------------
+   Loading skeleton
+   -------------------------------------------------------------------------- */
+
+.analytics-skeleton {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-top: 6px;
+}
+
+.analytics-skeleton__stats {
+  height: 178px;
+  border-radius: 22px;
+}
+
+.analytics-skeleton__chart {
+  height: 230px;
+  border-radius: var(--r-lg);
+}
+
+/* --------------------------------------------------------------------------
+   Body
+   -------------------------------------------------------------------------- */
+
+.analytics-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  transition: opacity 0.2s ease;
+}
+
+.analytics-body.is-refreshing {
+  opacity: 0.6;
+  pointer-events: none;
+}
+
+/* Stat tiles ---------------------------------------------------------------- */
+
+.analytics-stats {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 9px;
+}
+
+.analytics-stat {
+  --stat-bg: #f6ede3;
+  --stat-fg: var(--ink-2);
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  padding: 12px 12px 11px;
+  border-radius: 20px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  box-shadow: var(--shadow-sm);
+  overflow: hidden;
+}
+
+.analytics-stat::after {
+  content: '';
+  position: absolute;
+  top: -26px;
+  right: -26px;
+  width: 74px;
+  height: 74px;
+  border-radius: 50%;
+  background: var(--stat-bg);
+  opacity: 0.55;
+  pointer-events: none;
+}
+
+.analytics-stat--in {
+  --stat-bg: var(--green-soft);
+  --stat-fg: #0a7a55;
+}
+
+.analytics-stat--out {
+  --stat-bg: #ffece2;
+  --stat-fg: #c2410c;
+}
+
+.analytics-stat--save {
+  --stat-bg: #e8efff;
+  --stat-fg: #3558c9;
+}
+
+.analytics-stat--rate {
+  --stat-bg: #efe9fd;
+  --stat-fg: #6643d8;
+}
+
+.analytics-stat__ico {
+  position: relative;
+  z-index: 1;
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  margin-bottom: 6px;
+  border-radius: 10px;
+  background: var(--stat-bg);
+  color: var(--stat-fg);
+}
+
+.analytics-stat__label {
+  position: relative;
+  z-index: 1;
+  font-size: 0.64rem;
+  font-weight: 800;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+  color: var(--ink-3);
+}
+
+.analytics-stat__value {
+  position: relative;
+  z-index: 1;
+  font-family: var(--font-display);
+  font-size: 1.06rem;
+  font-weight: 700;
+  letter-spacing: -0.025em;
+  line-height: 1.15;
+  color: var(--ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.analytics-meta-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 10px;
+  padding: 0 3px;
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: var(--ink-3);
+}
+
+.analytics-meta-line b {
+  font-weight: 800;
+  color: var(--ink-2);
+}
+
+/* Month-over-month compare ------------------------------------------------- */
+
+.analytics-compare {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  margin: 0;
+  padding: 14px;
+  border-radius: 22px;
+  background: linear-gradient(135deg, #fff8f1, #ffffff);
+  border: 1px solid rgba(255, 178, 94, 0.36);
+}
+
+.analytics-compare__ico {
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  width: 38px;
+  height: 38px;
+  border-radius: 13px;
+  background: var(--surface-3);
+  color: var(--ink-2);
+}
+
+.analytics-compare__ico.is-up {
+  background: var(--red-soft);
+  color: #b23a22;
+}
+
+.analytics-compare__ico.is-down {
+  background: var(--green-soft);
+  color: #0a7a55;
+}
+
+.analytics-compare__body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1;
+  min-width: 0;
+}
+
+.analytics-compare__kicker {
+  font-size: 0.63rem;
+  font-weight: 800;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--ink-3);
+}
+
+.analytics-compare__title {
+  font-family: var(--font-display);
+  font-size: 1.02rem;
+  font-weight: 700;
+  letter-spacing: -0.025em;
+  line-height: 1.16;
+  color: var(--ink);
+}
+
+.analytics-compare__sub {
+  font-size: 0.75rem;
+  line-height: 1.45;
+  color: var(--ink-3);
+}
+
+/* Empty period card -------------------------------------------------------- */
+
+.analytics-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  padding: 22px 16px 20px;
+  text-align: center;
+}
+
+.analytics-empty .chip-row {
+  margin-top: 12px;
+}
+
+/* AI signals --------------------------------------------------------------- */
+
+.analytics-section {
+  display: flex;
+  flex-direction: column;
+}
+
+.analytics-section .section-head {
+  margin-bottom: 10px;
+}
+
+.analytics-insights {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.analytics-insight {
+  margin-top: 0;
+  padding: 12px 13px;
+  border-radius: 18px;
+}
+
+.analytics-insight .insight-card__icon {
+  width: 34px;
+  height: 34px;
+  border-radius: 12px;
+}
+
+.analytics-muted-note {
+  padding: 11px 13px;
+  border-radius: 16px;
+  border: 1px dashed var(--line-strong);
+  background: rgba(255, 255, 255, 0.6);
+  font-size: 0.78rem;
+  line-height: 1.45;
+  color: var(--ink-3);
+}
+
+/* Chart cards -------------------------------------------------------------- */
+
+.analytics-chart-card {
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+  padding: 16px 14px 14px;
+  border-radius: var(--r-lg);
+  overflow: hidden;
+}
+
+.analytics-chart-card .section-head {
+  align-items: flex-start;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.analytics-chart-card .section-head .badge {
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+.analytics-donut-wrap {
+  position: relative;
+  width: 100%;
+  max-width: 264px;
+  height: 228px;
+  margin: 2px auto 12px;
+}
+
+.analytics-bars-wrap {
+  position: relative;
+  width: 100%;
+  height: 238px;
+  margin-top: 4px;
+}
+
+.analytics-donut-wrap canvas,
+.analytics-bars-wrap canvas {
+  display: block;
+  width: 100% !important;
+  height: 100% !important;
+}
+
+.analytics-cat-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 4px;
+}
+
+.analytics-cat {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.analytics-cat__swatch {
+  flex-shrink: 0;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+}
+
+.analytics-cat .tx-row__icon {
+  flex-shrink: 0;
+  width: 32px;
+  height: 32px;
+  border-radius: 11px;
+}
+
+.analytics-cat__main {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  flex: 1;
+  min-width: 0;
+}
+
+.analytics-cat__name {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.analytics-cat__name strong {
+  font-size: 0.8rem;
+  font-weight: 800;
+  letter-spacing: -0.012em;
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.analytics-cat__name em {
+  flex-shrink: 0;
+  font-style: normal;
+  font-size: 0.7rem;
+  font-weight: 800;
+  color: var(--ink-3);
+  font-variant-numeric: tabular-nums;
+}
+
+.analytics-cat__amt {
+  flex-shrink: 0;
+  font-size: 0.8rem;
+  font-weight: 800;
+  letter-spacing: -0.01em;
+  color: var(--ink);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.analytics-chart-card .empty {
+  padding: 16px 8px 12px;
+}
+
+.analytics-footnote {
+  margin: 0 6px;
+  font-size: 0.69rem;
+  line-height: 1.45;
+  text-align: center;
+  color: var(--ink-4);
+}
+
+/* Keep the 2x2 stat grid on normal phones; only stack on very narrow screens. */
+@media (max-width: 319px) {
+  .analytics-stats {
+    grid-template-columns: 1fr;
+  }
+
+  .analytics-donut-wrap {
+    max-width: 224px;
+    height: 200px;
+  }
+}

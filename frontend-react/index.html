@@ -12,8 +12,22 @@
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png" />
     <link rel="apple-touch-icon" sizes="192x192" href="/icon-192.png" />
-    <!-- System font stack only: no external font request to block first
-         paint, break offline PWA use, or leak to a third party. -->
+    <!-- Self-hosted fonts: no external requests, so first paint stays fast,
+         offline PWA use works, and nothing leaks to a third party. -->
+    <link
+      rel="preload"
+      href="/fonts/bricolage-grotesque-latin.woff2"
+      as="font"
+      type="font/woff2"
+      crossorigin
+    />
+    <link
+      rel="preload"
+      href="/fonts/manrope-latin.woff2"
+      as="font"
+      type="font/woff2"
+      crossorigin
+    />
     <meta name="color-scheme" content="light" />
     <link rel="canonical" href="https://smartbudget-ai-c8sf.onrender.com/" />
     <title>Kuberix — SmartBudget AI</title>

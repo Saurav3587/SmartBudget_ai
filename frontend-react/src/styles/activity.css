@@ -1,0 +1,230 @@
+/* ==========================================================================
+   Activity: searchable, filterable, day-grouped transaction ledger.
+   ========================================================================== */
+
+.activity-screen {
+  padding-top: 2px;
+}
+
+.activity-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 10px;
+  margin-bottom: 10px;
+}
+
+.activity-month {
+  height: 36px;
+}
+
+.activity-total {
+  font-size: 0.74rem;
+  font-weight: 600;
+  color: var(--ink-3);
+  font-variant-numeric: tabular-nums;
+}
+
+.activity-total b {
+  font-weight: 800;
+  color: var(--ink);
+}
+
+.activity-search {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  height: 48px;
+  padding: 0 10px 0 14px;
+  border-radius: 16px;
+  background: var(--surface);
+  border: 1.5px solid var(--line);
+  box-shadow: var(--shadow-sm);
+  transition:
+    border-color 0.18s ease,
+    box-shadow 0.18s ease;
+}
+
+.activity-search:focus-within {
+  border-color: var(--orange);
+  box-shadow: 0 0 0 4px rgba(255, 106, 61, 0.12);
+}
+
+.activity-search > svg {
+  flex-shrink: 0;
+  color: var(--ink-3);
+}
+
+.activity-search input {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  border: 0;
+  outline: none;
+  background: transparent;
+  font-size: 0.86rem;
+  font-weight: 600;
+  color: var(--ink);
+  -webkit-appearance: none;
+  appearance: none;
+}
+
+.activity-search input::placeholder {
+  color: var(--ink-4);
+  font-weight: 500;
+}
+
+.activity-search input::-webkit-search-cancel-button,
+.activity-search input::-webkit-search-decoration {
+  -webkit-appearance: none;
+  display: none;
+}
+
+.activity-search__clear {
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  background: var(--surface-3);
+  color: var(--ink-2);
+  transition: transform 0.16s var(--ease-spring);
+}
+
+.activity-search__clear:active {
+  transform: scale(0.9);
+}
+
+.activity-filters {
+  margin-top: 10px;
+  margin-bottom: 12px;
+}
+
+.activity-clear {
+  color: var(--ink-3);
+  border-style: dashed;
+}
+
+/* --------------------------------------------------------------------------
+   Loading skeleton
+   -------------------------------------------------------------------------- */
+
+.activity-skeleton {
+  display: flex;
+  flex-direction: column;
+  padding: 5px 14px;
+  border-radius: 22px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  box-shadow: var(--shadow-sm);
+}
+
+.activity-skeleton__row {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  padding: 11px 0;
+}
+
+.activity-skeleton__row + .activity-skeleton__row {
+  border-top: 1px solid var(--line);
+}
+
+.activity-skeleton__ico {
+  flex-shrink: 0;
+  width: 42px;
+  height: 42px;
+  border-radius: 14px;
+}
+
+.activity-skeleton__lines {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  flex: 1;
+  min-width: 0;
+}
+
+/* --------------------------------------------------------------------------
+   Empty & error states
+   -------------------------------------------------------------------------- */
+
+.activity-empty,
+.activity-error {
+  margin-top: 14px;
+  padding: 24px 16px 20px;
+  border-radius: var(--r-lg);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  box-shadow: var(--shadow-sm);
+}
+
+/* --------------------------------------------------------------------------
+   Day groups
+   -------------------------------------------------------------------------- */
+
+.activity-groups {
+  display: flex;
+  flex-direction: column;
+  gap: 15px;
+  margin-top: 4px;
+  transition: opacity 0.2s ease;
+}
+
+.activity-groups.is-refreshing {
+  opacity: 0.55;
+  pointer-events: none;
+}
+
+.activity-day-card {
+  padding: 2px 14px;
+  border-radius: 22px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  box-shadow: var(--shadow-sm);
+}
+
+.tx-row--btn {
+  width: calc(100% + 12px);
+  margin: 0 -6px;
+  padding: 10px 6px;
+  border-radius: 14px;
+  text-align: left;
+  color: inherit;
+  transition:
+    background 0.16s ease,
+    transform 0.16s var(--ease-spring);
+}
+
+.tx-row--btn:hover {
+  background: var(--surface-2);
+}
+
+.tx-row--btn:active {
+  transform: scale(0.985);
+  background: var(--surface-3);
+}
+
+.activity-day-card .tx-row--btn + .tx-row--btn {
+  border-top-color: var(--line);
+}
+
+/* --------------------------------------------------------------------------
+   Footer / load more
+   -------------------------------------------------------------------------- */
+
+.activity-foot {
+  display: flex;
+  justify-content: center;
+  margin-top: 16px;
+  text-align: center;
+}
+
+.activity-end {
+  padding: 6px 0;
+  font-size: 0.73rem;
+  font-weight: 600;
+  color: var(--ink-4);
+}
