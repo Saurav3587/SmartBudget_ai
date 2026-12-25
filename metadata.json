@@ -1,5 +1,5 @@
 {
-  "name": "Kuberix — SmartBudget AI",
+  "name": "Kuberix",
   "description": "Intelligent personal finance, automated UPI ledger, receipt scanner, and AI financial advisor.",
   "requestFramePermissions": ["camera", "microphone"]
 }

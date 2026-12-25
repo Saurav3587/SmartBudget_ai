@@ -1,6 +1,6 @@
-# SmartBudget AI — Kuberix 🪙
+# Kuberix 🪙
 
-**SmartBudget AI (Kuberix)** is a full-stack personal finance, automated UPI ledger, receipt scanner, and wealth management platform built with **React 19 + TypeScript + Chart.js**, a **Node.js + Express (TypeScript)** server, **TiDB Cloud Serverless (MySQL)** persistence, **Google Gemini** AI integration, **Brevo** transactional OTP email delivery, and a native **Capacitor 8 Android app** (APK built locally / via Releases, not committed).
+**Kuberix** is a full-stack personal finance, automated UPI ledger, receipt scanner, and wealth management platform built with **React 19 + TypeScript + Chart.js**, a **Node.js + Express (TypeScript)** server, **TiDB Cloud Serverless (MySQL)** persistence, **Google Gemini** AI integration, **Brevo** transactional OTP email delivery, and a native **Capacitor 8 Android app** (APK built locally / via Releases, not committed).
 
 - **Live Web App:** https://smartbudget-ai-c8sf.onrender.com/
 - **Android Build:** build locally (below) or download from GitHub Releases when published — APKs are gitignored, not committed.

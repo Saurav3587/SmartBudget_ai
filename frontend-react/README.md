@@ -1,6 +1,6 @@
 # Kuberix — Frontend Workspace
 
-React + TypeScript + Vite frontend for **Kuberix (SmartBudget AI)**, paired with the Node.js + Express backend in the repository root and Capacitor Android wrapper in `android/`.
+React + TypeScript + Vite frontend for **Kuberix**, paired with the Node.js + Express backend in the repository root and Capacitor Android wrapper in `android/`.
 
 ## Core Modules
 

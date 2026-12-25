@@ -863,7 +863,7 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
 
       <p className="profile-foot">
         <Sparkles size={13} aria-hidden="true" />
-        Kuberix · SmartBudget AI · Private by design
+        Kuberix · Private by design
       </p>
 
       {/* ------------------------------ Edit profile ------------------------------ */}

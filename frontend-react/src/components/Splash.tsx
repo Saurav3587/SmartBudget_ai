@@ -70,7 +70,6 @@ export const Splash: React.FC<SplashProps> = ({ onDone }) => {
             </span>
           ))}
         </div>
-        <p className="splash__tag">SmartBudget AI</p>
       </div>
       <button type="button" className="splash__skip" onClick={() => setLeaving(true)}>
         Tap to continue

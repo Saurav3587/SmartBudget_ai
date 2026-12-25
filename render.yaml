@@ -1,6 +1,6 @@
 services:
   - type: web
-    name: smartbudget-ai
+    name: kuberix
     env: node
     plan: free
     numInstances: 1
