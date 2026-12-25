@@ -2,7 +2,7 @@
 
 **Kuberix** is a full-stack personal finance, automated UPI ledger, receipt scanner, and wealth management platform built with **React 19 + TypeScript + Chart.js**, a **Node.js + Express (TypeScript)** server, **TiDB Cloud Serverless (MySQL)** persistence, **Google Gemini** AI integration, **Brevo** transactional OTP email delivery, and a native **Capacitor 8 Android app** (APK built locally / via Releases, not committed).
 
-- **Live Web App:** https://smartbudget-ai-c8sf.onrender.com/
+- **Deploy:** Vercel (`vercel.json` + Build Output API v3 via `npm run build:vercel`)
 - **Android Build:** build locally (below) or download from GitHub Releases when published — APKs are gitignored, not committed.
 
 ---
@@ -18,7 +18,7 @@
 | Database | TiDB Cloud Serverless MySQL (`mysql2` over TLS `port 4000`), with JSON file (`data/kuberix-data.json`) and in-memory fallback |
 | AI & Imports | Google Gemini (`x-goog-api-key`) for financial chat, UPI/receipt OCR, and PDF/CSV/TXT statement parsing + deterministic fallback engine |
 | Market Data | Yahoo Finance quotes & symbol search |
-| Deploy | Render Node Web Service (`render.yaml`) |
+| Deploy | Vercel (static `frontend-react/dist` + Node 22 serverless Express function via `vercel.json`) |
 
 ---
 
@@ -42,7 +42,8 @@
 │   │   ├── components/AuthScreen.tsx # Sunset Peach authentication & OTP UI
 │   │   └── services/autoTrack.ts     # Native Android bridge & API origin resolver
 │   └── android/                      # Capacitor 8 native Android project
-├── render.yaml                       # Render deployment blueprint
+├── scripts/build-vercel.mjs          # Generates Vercel Build Output API v3 (.vercel/output)
+├── vercel.json                       # Vercel deployment configuration
 └── .env.example                      # Environment variable template
 ```
 
@@ -54,7 +55,7 @@
 - **Node.js 20+** (`.nvmrc` pins Node `22`)
 - **npm**
 
-> **Database note:** TiDB persistence is row-level — mutations journal only touched rows and commit them in one version-checked transaction with a `store_changes` change-log append; other instances replay changed rows (including delete tombstones) and writes serialize on a MySQL advisory lock, so a stale instance cannot overwrite or resurrect rows. `render.yaml` still sets `numInstances: 1` because rate limiters, the idempotency cache, and the global AI quota counter are process-local.
+> **Database note:** TiDB persistence is row-level — mutations journal only touched rows and commit them in one version-checked transaction with a `store_changes` change-log append; other instances replay changed rows (including delete tombstones) and writes serialize on a MySQL advisory lock, so a stale instance cannot overwrite or resurrect rows. On Vercel serverless, rate limiters, the idempotency cache, and the global AI quota ceiling reset on cold starts and are process-local per instance; the per-user daily AI cap is persisted in TiDB.
 
 ### Run Locally
 ```bash
@@ -75,10 +76,18 @@ npm test               # Runs server/logic.test.ts (unit + Express HTTP E2E test
 npm run lint           # Runs oxlint across frontend-react and server.ts / server/
 ```
 
+### Build & Deploy to Vercel
+```bash
+npm run build:vercel   # Builds frontend-react/dist + bundles server/vercel-entry.ts -> .vercel/output
+```
+Import the repo in Vercel and configure your environment variables (`DATABASE_URL`, `SECRET_KEY`, `GEMINI_API_KEY`, `BREVO_API_KEY`, `BREVO_SENDER_EMAIL`, `BREVO_SENDER_NAME`, `ACCESS_TOKEN_EXPIRE_MINUTES=60`, `AI_DAILY_USER_LIMIT=40`, `AI_DAILY_GLOBAL_LIMIT=500`, and optional `ALLOWED_ORIGINS`). Vercel's exact project host (`VERCEL_PROJECT_PRODUCTION_URL` / `VERCEL_URL`) is automatically allowlisted for CORS.
+
+Note: Vercel Hobby has a `4.5 MB` request body limit, so statement uploads are capped at `3 MB` client-side.
+
 ### Build Android APK (not committed)
 ```bash
 cd frontend-react
-VITE_API_BASE_URL=https://smartbudget-ai-c8sf.onrender.com npm run build
+VITE_API_BASE_URL=https://<your-project>.vercel.app npm run build
 npx cap sync android
 cd android && ./gradlew assembleRelease  # sign with your release keystore; never commit it
 ```
@@ -96,7 +105,7 @@ Create `.env` in the repository root (see [`.env.example`](./.env.example)):
 | `ACCESS_TOKEN_EXPIRE_MINUTES` | No | Default JWT lifetime (`60`). Access tokens last 60 minutes; `remember_me: true` extends the refresh-session cap and scoped Auto-Track ingestion token to 30 days. |
 | `GEMINI_API_KEY` | No | Enables Gemini financial advisor, UPI/receipt image OCR, and PDF bank statement parsing. |
 | `BREVO_API_KEY`, `BREVO_SENDER_EMAIL`, `BREVO_SENDER_NAME` | No | Enables 6-digit password-reset and email-verification OTP emails via Brevo. |
-| `ALLOWED_ORIGINS` | No | Explicit comma-separated CORS origins alongside Capacitor WebView and configured Render origin (shared public suffixes like `.onrender.com` are rejected). |
+| `ALLOWED_ORIGINS` | No | Explicit comma-separated CORS origins alongside Capacitor WebView and exact Vercel deployment origins (`VERCEL_PROJECT_PRODUCTION_URL` / `VERCEL_URL`; shared public suffixes like `.vercel.app` or `.onrender.com` are rejected). |
 
 ---
 

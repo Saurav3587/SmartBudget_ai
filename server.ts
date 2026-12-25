@@ -159,13 +159,18 @@ export async function createConfiguredApp(options: { skipFrontend?: boolean } = 
         'http://127.0.0.1:19006',
       ];
 
+  const vercelOrigins = [process.env.VERCEL_PROJECT_PRODUCTION_URL, process.env.VERCEL_URL]
+    .map((raw) => (raw || '').trim().toLowerCase().replace(/^https?:\/\//, '').replace(/\/+$/, ''))
+    .filter((host) => /^[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(host))
+    .map((host) => `https://${host}`);
+
   const allowedOrigins = new Set<string>([
     ...envAllowedOrigins,
+    ...vercelOrigins,
     ...devOrigins,
     'capacitor://localhost',
     'ionic://localhost',
     'https://localhost',
-    'https://smartbudget-ai-c8sf.onrender.com',
   ]);
   const allowedSuffixes = envAllowedSuffixes;
 
@@ -594,7 +599,7 @@ async function main(): Promise<void> {
   });
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
+if (process.argv[1] && path.resolve(process.argv[1]) === __filename && !process.env.VERCEL) {
   main().catch((err) => {
     console.error('Failed to start Kuberix server:', err);
     process.exit(1);

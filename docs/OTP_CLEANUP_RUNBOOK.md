@@ -3,15 +3,14 @@
 The cleanup script is **manual by design** — deploying code does not scrub old
 rows. Run it once against production TiDB, in this exact order:
 
-1. **Pause the Render service** (or deploy during a quiet window) so no writes
+1. **Run during a quiet window** (or pause Vercel deployments/traffic) so no writes
    race the cleanup. The store is row-level and version-checked, but a quiet
-   window keeps the backup/export spot-checks unambiguous. Keep
-   `numInstances: 1` for now — rate limiters/idempotency are process-local.
+   window keeps the backup/export spot-checks unambiguous.
 2. **Take a separate TiDB backup** in the TiDB Cloud console. Do not rely only
    on the script's local JSON backup (it contains password hashes + old OTPs).
 3. Set the production environment (`DATABASE_URL`, `SECRET_KEY`, `NODE_ENV=production`)
    in the shell that will run the script. Confirm `SECRET_KEY` and Brevo
-   (`BREVO_API_KEY`, `BREVO_SENDER_EMAIL`) are set in Render — production now
+   (`BREVO_API_KEY`, `BREVO_SENDER_EMAIL`) are set in Vercel — production now
    refuses to boot without `SECRET_KEY`, and the email-verification gate stays
    closed if Brevo is missing.
 4. Dry run first (zero writes; exit 2 means leaks found, 0 means clean):

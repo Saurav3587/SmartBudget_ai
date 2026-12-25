@@ -21,7 +21,7 @@ npm run lint
 npm run build
 ```
 
-Set `VITE_API_BASE_URL=https://smartbudget-ai-c8sf.onrender.com` before `npm run build` when bundling for the Android Capacitor APK.
+Set `VITE_API_BASE_URL=https://<your-project>.vercel.app` before `npm run build` when bundling for the Android Capacitor APK.
 
 ## Frontend invariants
 

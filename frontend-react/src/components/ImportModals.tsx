@@ -198,8 +198,8 @@ export const ImportModals: React.FC<ImportModalsProps> = ({
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file || parsingStmt) return;
-    if (file.size > 10 * 1024 * 1024) {
-      onShowToast('Please select a statement file under 10 MB');
+    if (file.size > 3 * 1024 * 1024) {
+      onShowToast('Please select a statement file under 3 MB');
       return;
     }
     setParsingStmt(true);
@@ -510,7 +510,7 @@ export const ImportModals: React.FC<ImportModalsProps> = ({
                     ? 'Upload a different statement'
                     : 'Choose a bank statement'}
               </strong>
-              <small>CSV, TXT or PDF · up to 10 MB · max 150 rows per import</small>
+              <small>CSV, TXT or PDF · up to 3 MB · max 150 rows per import</small>
             </span>
             <input
               type="file"
